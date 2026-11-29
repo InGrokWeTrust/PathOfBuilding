@@ -1223,34 +1223,48 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	local now = os.time()
 	if self.aiAnalysisPollAt and now >= self.aiAnalysisPollAt and now - self.aiAnalysisPollAt < 5 then return end
 	self.aiAnalysisPollAt = now
-	if self.aiBridgeBusy or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext
-		and self.tradeQueryGenerator.calcContext.co) then return end
 	local root = os.getenv("LOCALAPPDATA")
 	if not root or root == "" then return end
 	local dir = root .. "/PoBTradeBridge/"
+	-- Local-only, bounded diagnostic: retain the latest changed processing state.
+	local function state(message)
+		message = tostring(message):gsub("[\r\n]", " "):sub(1, 512)
+		if self.aiAnalysisState == message then return end
+		local log = io.open(dir .. "analysis-status.txt", "w")
+		if log then
+			log:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. message .. "\n")
+			log:close()
+			self.aiAnalysisState = message
+		end
+	end
+	if self.aiBridgeBusy or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext
+		and self.tradeQueryGenerator.calcContext.co) then state("Waiting: trade calculation busy"); return end
 	local enabled = io.open(dir .. "auto-analysis.enabled", "r")
-	if not enabled then return end
+	if not enabled then state("Waiting: local analysis opt-in missing"); return end
 	enabled:close()
 	local file = io.open(dir .. "request.json", "r")
-	if not file then return end
+	if not file then state("Waiting: request missing or unreadable"); return end
 	local raw = file:read(16385)
 	file:close()
-	if not raw or #raw > 16384 then return end
+	if not raw or #raw > 16384 then state("Rejected: request size"); return end
 	local ok, request = pcall(dkjson.decode, raw)
 	if not ok or type(request) ~= "table" or request.version ~= 1 or request.kind ~= "analysis"
 		or type(request.id) ~= "string" or #request.id < 1 or #request.id > 64
 		or not request.id:match("^[%w_-]+$") or type(request.league) ~= "string"
-		or #request.league < 1 or #request.league > 100 then return end
+		or #request.league < 1 or #request.league > 100 then state("Waiting: request is not a valid offline analysis"); return end
 	for key in pairs(request) do
-		if key ~= "version" and key ~= "kind" and key ~= "id" and key ~= "league" then return end
+		if key ~= "version" and key ~= "kind" and key ~= "id" and key ~= "league" then state("Rejected: unexpected request field"); return end
 	end
 	local path = dir .. "result-" .. request.id .. ".json"
 	local existing = io.open(path, "r")
-	if existing then existing:close(); return end
+	if existing then existing:close(); state("Result exists: " .. request.id); return end
 	local build = self.itemsTab.build
-	if not build or build.buildFlag or not build.calcsTab or not build.calcsTab.miscCalculator then return end
+	if not build or build.buildFlag or not build.calcsTab or not build.calcsTab.miscCalculator then
+		state("Waiting: build calculations not ready"); return
+	end
+	state("Calculating: " .. request.id)
 	local report = { version = 1, kind = "analysis", id = request.id, league = request.league, generatedAt = now }
-	local success = pcall(function()
+	local success, calcError = pcall(function()
 		local _, output = build.calcsTab:GetMiscCalculator()
 		assert(type(output) == "table" and type(output.Life) == "number", "missing baseline")
 		report.baseline = bridgeSnapshot(output)
@@ -1272,16 +1286,21 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	if success then
 		report.status = "ok"
 	else
+		state("Calculation error: " .. tostring(calcError))
 		report.baseline, report.skills, report.skillCount = nil, nil, nil
 		report.status, report.reason = "error", "offline calculation unavailable"
 	end
 	local encodedOk, encoded = pcall(dkjson.encode, report, { indent = true })
-	if not encodedOk then return end
+	if not encodedOk or type(encoded) ~= "string" then state("Encoding error: " .. tostring(encoded)); return end
 	local result = io.open(path .. ".tmp", "w")
-	if not result then return end
+	if not result then state("Unable to open temporary result file"); return end
 	local written = result:write(encoded)
 	local closed = result:close()
-	if written and closed then os.rename(path .. ".tmp", path) end
+	if written and closed then
+		local renamed, renameError = os.rename(path .. ".tmp", path)
+		if renamed then state("Published locally: " .. request.id .. " (" .. report.status .. ")")
+		else state("Unable to rename result: " .. tostring(renameError)) end
+	else state("Unable to write or close result file") end
 end
 
 function TradeQueryClass:RunAITradeRequest()
