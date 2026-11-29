@@ -646,6 +646,11 @@ Highest Weight - Displays the order retrieved from trade]]
 	self.controls.scrollBar.shown = function() return scrollBarShown end
 
 	self.controls.fullPrice = new("LabelControl"):LabelControl({"BOTTOM", nil, "BOTTOM"}, {0, -row_height - pane_margins_vertical - row_vertical_padding, pane_width - 2 * pane_margins_horizontal, row_height}, "")
+	self.controls.aiSearch = new("ButtonControl"):ButtonControl({"BOTTOMLEFT", nil, "BOTTOMLEFT"}, {pane_margins_horizontal, -pane_margins_vertical, 125, row_height}, "AI Search (local)", function()
+		self:RunAITradeRequest()
+	end)
+	self.controls.aiSearch.tooltipText = "Run one local request from %LOCALAPPDATA%/PoBTradeBridge/request.json. Results stay local. No equipment is purchased or equipped."
+	self.controls.aiSearch.enabled = function() return not self.aiBridgeBusy end
 	self.controls.close = new("ButtonControl"):ButtonControl({"BOTTOM", nil, "BOTTOM"}, {0, -pane_margins_vertical, 90, row_height}, "Done", function()
 		main:ClosePopup()
 	end)
@@ -1112,6 +1117,163 @@ function TradeQueryClass:FilterToSafeItems(itemEntries, slotName)
 	end
 	return itemsSafe
 end
+-- Local, opt-in AI trade bridge. No network transport or credentials are added.
+-- Uses the existing Trader's OAuth session, query generator and rate limiter.
+local bridgeStats = {
+	"CombinedDPS", "TotalDPS", "TotalEHP", "Life", "LifeUnreserved", "Str", "Dex", "Int",
+	"FireResist", "ColdResist", "LightningResist", "ChaosResist", "Armour",
+	"PhysicalMaximumHitTaken", "ChaosMaximumHitTaken", "CritChance", "HitChance",
+}
+local bridgeSlots = { ["Weapon 2"] = true, ["Ring 1"] = true, ["Ring 2"] = true,
+	Amulet = true, Belt = true, Gloves = true, ["Body Armour"] = true }
+local bridgeResistanceIds = {
+	fire = "pseudo.pseudo_total_fire_resistance",
+	cold = "pseudo.pseudo_total_cold_resistance",
+	lightning = "pseudo.pseudo_total_lightning_resistance",
+	chaos = "pseudo.pseudo_total_chaos_resistance",
+}
+local function bridgeSnapshot(output)
+	local result = {}
+	for _, stat in ipairs(bridgeStats) do
+		local value = output[stat]
+		if type(value) == "number" and value == value and math.abs(value) < math.huge then
+			result[stat] = value
+		end
+	end
+	return result
+end
+
+function TradeQueryClass:RunAITradeRequest()
+	local function notice(message)
+		self:SetNotice(self.controls.pbNotice, message)
+	end
+	if self.aiBridgeBusy or (self.tradeQueryGenerator.calcContext and self.tradeQueryGenerator.calcContext.co) then
+		return notice("AI search: another request is running.")
+	end
+	if not main.api or not main.api.authToken or not self.pbLeague then
+		return notice("AI search: authenticate and select a league first.")
+	end
+	local root = os.getenv("LOCALAPPDATA")
+	if not root or root == "" then return notice("AI search: LOCALAPPDATA unavailable.") end
+	local dir = root .. "/PoBTradeBridge/"
+	MakeDir(dir)
+	local input = io.open(dir .. "request.json", "r")
+	if not input then return notice("AI search: request.json missing.") end
+	local raw = input:read(16385)
+	input:close()
+	if not raw or #raw > 16384 then return notice("AI search: invalid request size.") end
+	local request = dkjson.decode(raw)
+	if type(request) ~= "table" or request.version ~= 1
+		or type(request.id) ~= "string" or #request.id > 64 or not request.id:match("^[%w_-]+$")
+		or not bridgeSlots[request.slot] or request.league ~= self.pbLeague
+		or type(request.maxChaos) ~= "number" or request.maxChaos < 1 or request.maxChaos > 10000
+		or type(request.maxLevel) ~= "number" or request.maxLevel < 1 or request.maxLevel > 100
+		or request.maxLevel % 1 ~= 0 then
+		return notice("AI search: invalid request or league mismatch.")
+	end
+	local path = dir .. "result-" .. request.id .. ".json"
+	local existing = io.open(path, "r")
+	if existing then existing:close(); return notice("AI search: request already completed.") end
+	local slot = self.itemsTab.slots[request.slot]
+	local equipped = slot and self.itemsTab.items[slot.selItemId]
+	-- Core unique slots are not accepted. Also refuse any unique equipped in an allowed slot.
+	if not equipped or equipped.rarity == "UNIQUE" then
+		return notice("AI search: requires an equipped non-unique item.")
+	end
+	local requiredMods = {}
+	if request.minResistance ~= nil then
+		if type(request.minResistance) ~= "table" then return notice("AI search: invalid resistance filters.") end
+		for element, value in pairs(request.minResistance) do
+			if not bridgeResistanceIds[element] or type(value) ~= "number" or value < 0 or value > 200 then
+				return notice("AI search: invalid resistance filter.")
+			end
+			if value > 0 then t_insert(requiredMods, { tradeId = bridgeResistanceIds[element], value = value }) end
+		end
+	end
+	local weights = {
+		{ label = "Combined DPS", stat = "CombinedDPS", weightMult = 1 },
+		{ label = "Effective Hit Pool", stat = "TotalEHP", weightMult = 1 },
+		{ label = "Life", stat = "Life", weightMult = 0.5 },
+	}
+	local realm, league, itemId = self.pbRealm, self.pbLeague, slot.selItemId
+	local setAtStart = self.itemsTab.activeItemSet
+	local buildAtStart = self.itemsTab.build
+	local generator = self.tradeQueryGenerator
+	local report = { version = 1, id = request.id, slot = request.slot, league = league,
+		realm = realm, maxChaos = request.maxChaos, candidates = {}, generatedAt = os.time() }
+	self.aiBridgeBusy = true
+	local function finish(status, reason)
+		report.status, report.reason = status, reason
+		self.aiBridgeBusy = false
+		local ok, encoded = pcall(dkjson.encode, report, { indent = true })
+		if not ok then return notice("AI search: JSON encoding failed.") end
+		local file = io.open(path .. ".tmp", "w")
+		if not file then return notice("AI search: cannot write result.") end
+		local written = file:write(encoded)
+		local closed = file:close()
+		if not written or not closed or not os.rename(path .. ".tmp", path) then
+			return notice("AI search: result write failed.")
+		end
+		notice("AI search: " .. status .. "; result saved.")
+	end
+	generator.requesterContext = {}
+	generator.requesterCallback = function(_, query, errMsg)
+		if errMsg or not query then return finish("error", "query generation failed") end
+		local queryId
+		local body = dkjson.encode({ query = query, sort = { ["statgroup.0"] = "desc" }, engine = "new" })
+		self.tradeQueryRequests:SearchWithQuery(realm, league, body, function(items, searchError)
+			if searchError or not items then return finish("error", "trade search failed or no matching results") end
+			if self.itemsTab.build ~= buildAtStart or self.itemsTab.activeItemSet ~= setAtStart
+				or slot.selItemId ~= itemId then
+				return finish("error", "build or equipment changed during search")
+			end
+			local ok = pcall(function()
+				local calcFunc, base = buildAtStart.calcsTab:GetMiscCalculator()
+				report.baseline = bridgeSnapshot(base)
+				if queryId and queryId:match("^[%w_-]+$") then
+					report.searchUrl = self.tradeQueryRequests:buildUrl(self.hostName .. "trade/search", realm, league, queryId)
+				end
+				for _, entry in ipairs(self:FilterToSafeItems(items, request.slot)) do
+					if entry.currency == "chaos" and type(entry.amount) == "number" and entry.amount > 0
+						and entry.amount <= request.maxChaos then
+						local item = new("Item"):Item(entry.item_string)
+						local output = calcFunc({ repSlotName = request.slot, repItem = item })
+						local score = generator.WeightedRatioOutputs(base, output, weights)
+						local candidate = {
+							itemText = entry.item_string, amount = entry.amount, currency = entry.currency,
+							stats = bridgeSnapshot(output),
+						}
+						if type(score) == "number" and score == score and math.abs(score) < math.huge then
+							candidate.score = score
+							t_insert(report.candidates, candidate)
+						end
+					end
+				end
+				t_sort(report.candidates, function(a, b)
+					if a.score == b.score then return a.amount < b.amount end
+					return a.score > b.score
+				end)
+			end)
+			if not ok then return finish("error", "candidate evaluation failed") end
+			finish("ok")
+		end, { callbackQueryId = function(id) queryId = id end })
+	end
+	-- Set price/level explicitly: StartQuery otherwise reuses the last manual values.
+	local oldPrice, oldType, oldLevel = generator.lastMaxPrice, generator.lastMaxPriceTypeIndex, generator.lastMaxLevel
+	generator.lastMaxPrice, generator.lastMaxPriceTypeIndex, generator.lastMaxLevel = nil, nil, nil
+	generator.tradeTypeIndex = self.controls.tradeTypeSelection.selIndex
+	local ok = pcall(function()
+		generator:StartQuery(slot, {
+			statWeights = weights, maxPrice = request.maxChaos, maxPriceType = "chaos",
+			maxLevel = request.maxLevel, includeMirrored = false, includeCorrupted = false,
+			requiredMods = requiredMods,
+		})
+	end)
+	generator.lastMaxPrice, generator.lastMaxPriceTypeIndex, generator.lastMaxLevel = oldPrice, oldType, oldLevel
+	if not ok or not generator.calcContext.co then return finish("error", "could not start weighted query") end
+	notice("AI search: generating weighted query.")
+end
+
 -- Method to generate pane elements for each item slot
 function TradeQueryClass:PriceItemRowDisplay(row_idx, top_pane_alignment_ref, row_vertical_padding, row_height)
 	local controls = self.controls
