@@ -11,7 +11,7 @@ This branch adds an opt-in local request runner to PoB's existing Trader. It use
    git clone --single-branch --branch feature/ai-trade-bridge https://github.com/InGrokWeTrust/PathOfBuilding.git PathOfBuilding-AI
    cd PathOfBuilding-AI
    ```
-2. Launch `runtime\Path of Building.exe` from the checkout, as described in CONTRIBUTING.md. Import a copy of your build, select Sunder, and open Items > Trade for these items. Authorise PoB through its normal official website flow if required. Select PC and your actual league; set trade type and Fetch Pages (2 initially).
+2. Launch `runtime\Path{space}of{space}Building.exe` from the checkout, as described in CONTRIBUTING.md. Import a copy of your build, select Sunder, and open Items > Trade for these items. Authorise PoB through its normal official website flow if required. Select PC and your actual league; set trade type and Fetch Pages (2 initially).
 3. In PowerShell in the checkout, using the latest verified build's requirements as an example:
    ```powershell
    python tools/ai_trade_bridge.py request --slot "Weapon 2" --league Covens --chaos 10 --level 75 --min-lightning 45 --min-cold 2 --min-fire 12
@@ -43,3 +43,56 @@ Use a dedicated private exchange repository or another authorized private transp
 - Compare one candidate's stats against PoB's regular Trader under the same build configuration.
 - Duplicate completed request rejected; no items purchased or equipped.
 - Check no private data or tokens are present in the report.
+
+## Phase 2 — private GitHub mailbox (experimental)
+
+The helper `tools/ai_trade_mailbox.py` stages one request from a dedicated
+**private** GitHub repository and returns its completed JSON report to that same repository.
+It does not execute trade searches. It checks the repository visibility before each
+exchange, validates request IDs, league, slots, level and locally approved budget,
+and refuses to replace an outstanding local request.
+
+1. Create `InGrokWeTrust/pob-trade-exchange` as a **private** repository, initialized
+   with a README. Grant the existing ChatGPT GitHub connection access to this new
+   repository only as needed. Do not put exchange data in the public source fork.
+2. Install GitHub CLI locally if missing: `winget install --id GitHub.cli -e`.
+   In a new terminal, use `gh auth login --hostname github.com --web` and complete
+   the official sign-in flow. Never send tokens to ChatGPT or commit them to GitHub.
+   A dedicated, appropriately scoped local credential is preferable where available.
+3. Pull the updated source branch. From the existing checkout run:
+   ```powershell
+   git pull --ff-only
+   python tools/ai_trade_mailbox.py --league Covens --level 75 --max-chaos 3 --watch
+   ```
+   Change the league, level and local maximum budget to match your current build.
+4. The assistant writes a validated version-1 request to the private repository's
+   default branch as `request.json`. Every new request must have a unique ID.
+   Only one request may be outstanding. Do not change a request until its
+   corresponding result has been returned.
+5. When the helper stages it, review the request and click **AI Search (local)**
+   in the authenticated Trader. The mailbox checks for the matching completed report
+   every 30 seconds and uploads it as `results/result-<id>.json` to the private repository.
+   ChatGPT can fetch that file through its GitHub connection, if granted access.
+   No purchase or equip operation occurs. Stop the helper with Ctrl+C.
+
+Example request schema (fictional ID; do not reuse):
+```json
+{
+  "version": 1,
+  "id": "example-shield-001",
+  "slot": "Weapon 2",
+  "league": "Covens",
+  "maxChaos": 3,
+  "maxLevel": 75,
+  "minResistance": {"lightning": 45, "fire": 12, "cold": 2}
+}
+```
+
+This phase is not yet tested end to end. It uses no new GGG endpoints and does
+not expose PoE authentication. The private repository retains uploaded reports
+in Git history; do not change its visibility. The helper stops on errors and
+does not retry trade calls. GGG's published developer docs do not establish that
+third-party forks or unattended trade automation are approved under PoB's OAuth
+registration. Confirm permission before expanding that functionality. This
+mailbox automates transport only; it intentionally preserves manual user
+initiation of the existing PoB trade search.
