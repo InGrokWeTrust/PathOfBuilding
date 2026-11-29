@@ -416,10 +416,45 @@ function calcs.buildOutput(build, mode)
 	env.player.output.FullDotDPS = fullDPS.TotalDotDPS
 
 	if mode == "MAIN" then
+		-- Snapshot the same native per-skill outputs used by PoB affordability checks.
+		-- No extra calculation passes or changes to selected skills are needed.
+		env.aiSkillResources = { }
 		for _, skill in ipairs(env.player.activeSkillList) do
 			local uuid = cacheSkillUUID(skill, env)
 			if not GlobalCache.cachedData[mode][uuid] then
 				calcs.buildActiveSkill(env, mode, skill, uuid)
+			end
+			local cached = GlobalCache.cachedData[mode][uuid]
+			local row = {
+				name = skill.activeEffect.grantedEffect.name,
+				main = skill == env.player.mainSkill and 1 or 0,
+				calculated = 0,
+				stats = { },
+			}
+			if #env.aiSkillResources < 100 then
+				t_insert(env.aiSkillResources, row)
+			end
+			if cached and cached.Env and cached.Env.player and cached.Env.player.output then
+				local skillOutput = cached.Env.player.output
+				local cachedSkill = cached.Env.player.mainSkill
+				row.calculated = 1
+				if cachedSkill and cachedSkill.skillData then
+					row.triggered = cachedSkill.skillData.triggered and 1 or 0
+				end
+				if skill.skillTypes then
+					row.movement = skill.skillTypes[SkillType.Movement] and 1 or 0
+				end
+				for _, stat in ipairs({
+					"ManaCost", "ManaPerSecondCost", "ManaPercentCost", "ManaPercentPerSecondCost",
+					"LifeCost", "LifePerSecondCost", "LifePercentCost", "LifePercentPerSecondCost",
+					"ESCost", "ESPerSecondCost", "RageCost", "RagePerSecondCost", "SoulCost",
+					"ManaCostPayablePool", "Speed", "Cooldown", "GemLevel",
+				}) do
+					local v = skillOutput[stat]
+					if type(v) == "number" and v == v and math.abs(v) < math.huge then
+						row.stats[stat] = v
+					end
+				end
 			end
 			if GlobalCache.cachedData[mode][uuid] then
 				output.EnergyShieldProtectsMana = env.modDB:Flag(nil, "EnergyShieldProtectsMana")
