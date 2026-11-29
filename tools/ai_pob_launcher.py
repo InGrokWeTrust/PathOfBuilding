@@ -1,0 +1,85 @@
+"""Quiet Windows launcher for the custom PoB and its read-only AI mailbox."""
+import argparse
+import ctypes
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import subprocess
+
+from ai_trade_mailbox import BridgeError, acquire_mailbox_lock, cycle
+
+
+def run_session(root, pob_root, args, logger):
+    exe = pob_root / "runtime" / "Path{space}of{space}Building.exe"
+    if not exe.is_file():
+        raise BridgeError("Custom Path of Building executable not found.")
+    with acquire_mailbox_lock(root):
+        process = subprocess.Popen(
+            [str(exe)], cwd=str(pob_root),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        logger.info("PoB and quiet mailbox started.")
+        previous = None
+        try:
+            while process.poll() is None:
+                try:
+                    message = cycle(root, args)
+                except BridgeError as exc:
+                    logger.error("Mailbox paused: %s", exc)
+                    break
+                except Exception as exc:
+                    logger.error("Mailbox paused: %s. See visible launcher for diagnosis.", type(exc).__name__)
+                    break
+                if message != previous:
+                    logger.info("%s", message)
+                    previous = message
+                try:
+                    process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    pass
+            # A mailbox failure must not terminate the user's open build.
+            if process.poll() is None:
+                logger.info("Waiting for PoB to close; mailbox polling is stopped.")
+                process.wait()
+        finally:
+            logger.info("Quiet mailbox session ended.")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--league", required=True)
+    parser.add_argument("--level", required=True, type=int, choices=range(1, 101))
+    parser.add_argument("--max-chaos", required=True, type=int, choices=range(1, 10001))
+    args = parser.parse_args()
+    logger = logging.getLogger("pob-ai-quiet")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    try:
+        local = os.environ.get("LOCALAPPDATA")
+        if not local:
+            raise BridgeError("LOCALAPPDATA unavailable.")
+        root = Path(local) / "PoBTradeBridge"
+        root.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            root / "mailbox.log", maxBytes=262144, backupCount=2, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logger.addHandler(handler)
+        return run_session(root, Path(__file__).resolve().parent.parent, args, logger)
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, BridgeError) else "Launcher failed: " + type(exc).__name__
+        if logger.handlers:
+            logger.error("%s", message)
+        if os.name == "nt":
+            ctypes.windll.user32.MessageBoxW(None, message, "PoB AI Quiet Launcher", 0x10)
+        return 1
+    finally:
+        for handler in list(logger.handlers):
+            handler.close()
+            logger.removeHandler(handler)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
