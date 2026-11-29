@@ -1218,6 +1218,29 @@ local function bridgeSnapshot(output)
 	return result
 end
 
+-- Resource checks are advisory: sum of native rates is not a gameplay rotation.
+local function bridgeResourceProbe(build, override, mainOutput, stats)
+	local calcs = build.calcsTab.calcs
+	local ok, values = pcall(function()
+		return calcs.getAIResourceProbe(build, override, mainOutput)
+	end)
+	stats.AIResourceManaComplete, stats.AIResourceLifeComplete = 0, 0
+	if ok and type(values) == "table" then
+		for key, value in pairs(values) do
+			if type(value) == "number" and value == value and math.abs(value) < math.huge then
+				stats[key] = value
+			end
+		end
+	end
+end
+
+local function bridgeResourceRank(stats)
+	if stats.AIResourceManaComplete ~= 1 or stats.AIManaFullPoolBurstMargin == nil
+		or stats.AIManaAllRatesCombatMargin == nil then return 1 end
+	if stats.AIManaFullPoolBurstMargin < 0 or stats.AIManaAllRatesCombatMargin < 0 then return 0 end
+	return 2
+end
+
 -- Read-only offline analysis. Explicit local opt-in; never calls trade APIs.
 function TradeQueryClass:PollAIBuildAnalysis()
 	local now = os.time()
@@ -1269,6 +1292,31 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		assert(type(output) == "table" and type(output.Life) == "number", "missing baseline")
 		report.baseline = bridgeSnapshot(output)
 		report.baseline.CharacterLevel = build.characterLevel
+		-- Exercise the same candidate probe offline without changing equipped gear.
+		bridgeResourceProbe(build, {}, output, report.baseline)
+		local slot = self.itemsTab.slots["Amulet"]
+		local equipped = slot and self.itemsTab.items[slot.selItemId]
+		if equipped then
+			local calcFunc = build.calcsTab:GetMiscCalculator()
+			local override = { repSlotName = "Amulet", repItem = equipped }
+			local sameOutput = calcFunc(override)
+			local sameStats = {}
+			bridgeResourceProbe(build, override, sameOutput, sameStats)
+			local checked, matches = 0, true
+			for _, key in ipairs({ "AIResourceManaComplete", "AIResourceLifeComplete",
+				"AIResourceSkillCount", "AIResourceCalculatedCount", "AIManaOneUseEach",
+				"AIManaSumNativeRates", "AIManaFullPoolBurstMargin", "AIManaAllRatesCombatMargin",
+				"AILifeOneUseEach", "AILifeSumNativeRates" }) do
+				local a, b = report.baseline[key], sameStats[key]
+				if a ~= nil and b ~= nil then
+					checked = checked + 1
+					if math.abs(a - b) > 1e-6 * math.max(1, math.abs(a)) then matches = false end
+				elseif a ~= b then matches = false end
+			end
+			report.baseline.AISameAmuletResourceFieldsChecked = checked
+			report.baseline.AISameAmuletResourceMatches = report.baseline.AIResourceManaComplete == 1
+				and sameStats.AIResourceManaComplete == 1 and matches and 1 or 0
+		end
 		local env = build.calcsTab.mainEnv
 		if env and env.aiSkillResources and env.player and env.player.activeSkillList then
 			report.skillCount = #env.player.activeSkillList
@@ -1390,6 +1438,7 @@ function TradeQueryClass:RunAITradeRequest()
 			local ok = pcall(function()
 				local calcFunc, base = buildAtStart.calcsTab:GetMiscCalculator()
 				report.baseline = bridgeSnapshot(base)
+				bridgeResourceProbe(buildAtStart, {}, base, report.baseline)
 				if queryId and queryId:match("^[%w_-]+$") then
 					report.searchUrl = self.tradeQueryRequests:buildUrl(self.hostName .. "trade/search", realm, league, queryId)
 				end
@@ -1419,11 +1468,34 @@ function TradeQueryClass:RunAITradeRequest()
 					if attr == 1 and mana == 1 and resist == 1 then return 2 end
 					return 1
 				end
-				t_sort(report.candidates, function(a, b)
+				local function baseRank(a, b)
 					local ar, br = validationRank(a), validationRank(b)
 					if ar ~= br then return ar > br end
 					if a.score == b.score then return a.amount < b.amount end
 					return a.score > b.score
+				end
+				t_sort(report.candidates, baseRank)
+				-- Only probe the best eight fully valid rows to bound expensive native passes.
+				-- Others remain explicitly unknown; keep hard validation ahead of resource scenarios.
+				local probed = 0
+				for _, candidate in ipairs(report.candidates) do
+					candidate.stats.AIResourceProbeAttempted = 0
+					if probed < 8 and validationRank(candidate) == 2 then
+						probed = probed + 1
+						candidate.stats.AIResourceProbeAttempted = 1
+						local item = new("Item"):Item(candidate.itemText)
+						local override = { repSlotName = request.slot, repItem = item }
+						local output = calcFunc(override)
+						bridgeResourceProbe(buildAtStart, override, output, candidate.stats)
+					end
+					candidate.stats.AIResourceScenarioRank = bridgeResourceRank(candidate.stats)
+				end
+				t_sort(report.candidates, function(a, b)
+					local ar, br = validationRank(a), validationRank(b)
+					if ar ~= br then return ar > br end
+					local ra, rb = a.stats.AIResourceScenarioRank, b.stats.AIResourceScenarioRank
+					if ra ~= rb then return ra > rb end
+					return baseRank(a, b)
 				end)
 			end)
 			if not ok then return finish("error", "candidate evaluation failed") end
