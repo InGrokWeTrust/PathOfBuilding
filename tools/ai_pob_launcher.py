@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 
 from ai_trade_mailbox import BridgeError, acquire_mailbox_lock, cycle
+from ai_bridge_health import HealthReporter, mailbox_state, error_state
 
 
 def run_session(root, pob_root, args, logger):
@@ -21,29 +22,47 @@ def run_session(root, pob_root, args, logger):
         )
         logger.info("PoB and quiet mailbox started.")
         previous = None
+        failures = 0
+        health = HealthReporter(root, pob_root)
+        def publish(state, force=False):
+            try:
+                health.publish(state, failures, force=force)
+            except Exception as exc:
+                # Diagnostics must not stop processing or leak arbitrary errors.
+                logger.warning("Health report unavailable: %s", type(exc).__name__)
         try:
             while process.poll() is None:
+                delay = 30
                 try:
                     message = cycle(root, args)
+                    failures = 0
+                    state = mailbox_state(message)
+                    if message != previous:
+                        logger.info("%s", message)
+                        previous = message
                 except BridgeError as exc:
-                    logger.error("Mailbox paused: %s", exc)
-                    break
+                    failures += 1
+                    state = error_state(exc)
+                    delay = min(300, 30 * 2 ** min(failures - 1, 4))
+                    logger.warning("Mailbox retry in %ss: %s", delay, exc)
+                    previous = None
                 except Exception as exc:
-                    logger.error("Mailbox paused: %s. See visible launcher for diagnosis.", type(exc).__name__)
-                    break
-                if message != previous:
-                    logger.info("%s", message)
-                    previous = message
+                    failures += 1
+                    state = "internal_error"
+                    delay = min(300, 30 * 2 ** min(failures - 1, 4))
+                    logger.warning("Mailbox retry in %ss: %s", delay, type(exc).__name__)
+                    previous = None
+                if process.poll() is None:
+                    publish(state)
                 try:
-                    process.wait(timeout=30)
+                    process.wait(timeout=delay)
                 except subprocess.TimeoutExpired:
                     pass
-            # A mailbox failure must not terminate the user's open build.
-            if process.poll() is None:
-                logger.info("Waiting for PoB to close; mailbox polling is stopped.")
-                process.wait()
         finally:
             logger.info("Quiet mailbox session ended.")
+            # Best effort only; never restart PoB or modify its saved build.
+            if process.poll() is not None:
+                publish("stopped", force=True)
     return 0
 
 
