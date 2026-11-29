@@ -118,14 +118,19 @@ def snapshot(root, commit, state, failures):
 class HealthReporter:
     def __init__(self, root, pob_root):
         self.root = root
+        self.pob_root = pob_root
         self.commit = version_at_start(pob_root)
         self.last_signature = None
         self.last_sent = None
 
-    def publish(self, state, failures=0, force=False):
+    def publish(self, state, failures=0, force=False, update_state=None):
         if not (self.root / "auto-analysis.enabled").is_file():
             return
         report = snapshot(self.root, self.commit, state, failures)
+        report["autoUpdateEnabled"] = (self.root / "auto-update.enabled").is_file()
+        if update_state is not None:
+            report["updateState"] = update_state
+            report["installedCommit"] = version_at_start(self.pob_root)
         signature = {k: v for k, v in report.items() if k != "requestAgeSeconds"}
         now = time.monotonic()
         if not force and signature == self.last_signature and self.last_sent is not None and now - self.last_sent < HEARTBEAT_SECONDS:
