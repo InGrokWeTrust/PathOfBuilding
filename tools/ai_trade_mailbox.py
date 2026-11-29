@@ -31,7 +31,8 @@ def api(path, method="GET", payload=None, missing_ok=False):
         data = json.dumps(payload)
     try:
         proc = subprocess.run(args, input=data, capture_output=True,
-                              text=True, encoding="utf-8", timeout=60)
+                              text=True, encoding="utf-8", timeout=60,
+                              creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     except FileNotFoundError:
         raise BridgeError("Install GitHub CLI (gh) and authenticate locally.") from None
     except subprocess.TimeoutExpired:
@@ -215,6 +216,32 @@ def cycle(root, args):
     atomic_write(request_path, job)
     return "New offline analysis staged. No click required." if analysis else "New request staged. Review it and click AI Search (local) once in PoB."
 
+def acquire_mailbox_lock(root):
+    """Hold the first byte of a persistent lock file until the session exits."""
+    stream = (root / "mailbox.lock").open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            if stream.tell() == 0:
+                stream.write(b"\0")
+                stream.flush()
+            stream.seek(0)
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                raise BridgeError("A mailbox session is already running.") from None
+        else:
+            import fcntl
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise BridgeError("A mailbox session is already running.") from None
+        return stream
+    except BaseException:
+        stream.close()
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--league", required=True)
@@ -229,6 +256,11 @@ def main():
         parser.error("LOCALAPPDATA unavailable; use Windows.")
     root = Path(local) / "PoBTradeBridge"
     root.mkdir(parents=True, exist_ok=True)
+    try:
+        lock = acquire_mailbox_lock(root)
+    except (BridgeError, OSError) as exc:
+        print("Mailbox stopped: " + str(exc), flush=True)
+        return 1
     previous = None
     try:
         while True:
@@ -247,6 +279,8 @@ def main():
     except KeyboardInterrupt:
         print("Mailbox stopped.")
         return 0
+    finally:
+        lock.close()
 
 if __name__ == "__main__":
     raise SystemExit(main())
