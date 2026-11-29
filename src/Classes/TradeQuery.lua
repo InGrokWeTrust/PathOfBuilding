@@ -1249,15 +1249,18 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	local root = os.getenv("LOCALAPPDATA")
 	if not root or root == "" then return end
 	local dir = root .. "/PoBTradeBridge/"
-	-- Local-only, bounded diagnostic: retain the latest changed processing state.
+	-- Local-only, bounded diagnostic: refresh unchanged state every 15 seconds.
+	-- Its file timestamp distinguishes an inactive build frame loop from a busy calculation gate.
 	local function state(message)
 		message = tostring(message):gsub("[\r\n]", " "):sub(1, 512)
-		if self.aiAnalysisState == message then return end
+		if self.aiAnalysisState == message and self.aiAnalysisStateWrittenAt
+			and now >= self.aiAnalysisStateWrittenAt and now - self.aiAnalysisStateWrittenAt < 15 then return end
 		local log = io.open(dir .. "analysis-status.txt", "w")
 		if log then
 			log:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. message .. "\n")
 			log:close()
 			self.aiAnalysisState = message
+			self.aiAnalysisStateWrittenAt = now
 		end
 	end
 	if self.aiBridgeBusy or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext
