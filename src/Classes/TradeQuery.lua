@@ -1218,6 +1218,59 @@ local function bridgeSnapshot(output)
 	return result
 end
 
+-- Read-only offline analysis. Explicit local opt-in; never calls trade APIs.
+function TradeQueryClass:PollAIBuildAnalysis()
+	local now = os.time()
+	if self.aiAnalysisPollAt and now >= self.aiAnalysisPollAt and now - self.aiAnalysisPollAt < 5 then return end
+	self.aiAnalysisPollAt = now
+	if self.aiBridgeBusy or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext
+		and self.tradeQueryGenerator.calcContext.co) then return end
+	local root = os.getenv("LOCALAPPDATA")
+	if not root or root == "" then return end
+	local dir = root .. "/PoBTradeBridge/"
+	local enabled = io.open(dir .. "auto-analysis.enabled", "r")
+	if not enabled then return end
+	enabled:close()
+	local file = io.open(dir .. "request.json", "r")
+	if not file then return end
+	local raw = file:read(16385)
+	file:close()
+	if not raw or #raw > 16384 then return end
+	local ok, request = pcall(dkjson.decode, raw)
+	if not ok or type(request) ~= "table" or request.version ~= 1 or request.kind ~= "analysis"
+		or type(request.id) ~= "string" or #request.id < 1 or #request.id > 64
+		or not request.id:match("^[%w_-]+$") or type(request.league) ~= "string"
+		or #request.league < 1 or #request.league > 100 then return end
+	for key in pairs(request) do
+		if key ~= "version" and key ~= "kind" and key ~= "id" and key ~= "league" then return end
+	end
+	local path = dir .. "result-" .. request.id .. ".json"
+	local existing = io.open(path, "r")
+	if existing then existing:close(); return end
+	local build = self.itemsTab.build
+	if not build or build.buildFlag or not build.calcsTab or not build.calcsTab.miscCalculator then return end
+	local report = { version = 1, kind = "analysis", id = request.id, league = request.league, generatedAt = now }
+	local success = pcall(function()
+		local _, output = build.calcsTab:GetMiscCalculator()
+		assert(type(output) == "table" and type(output.Life) == "number", "missing baseline")
+		report.baseline = bridgeSnapshot(output)
+		report.baseline.CharacterLevel = build.characterLevel
+	end)
+	if success then
+		report.status = "ok"
+	else
+		report.baseline = nil
+		report.status, report.reason = "error", "offline calculation unavailable"
+	end
+	local encodedOk, encoded = pcall(dkjson.encode, report, { indent = true })
+	if not encodedOk then return end
+	local result = io.open(path .. ".tmp", "w")
+	if not result then return end
+	local written = result:write(encoded)
+	local closed = result:close()
+	if written and closed then os.rename(path .. ".tmp", path) end
+end
+
 function TradeQueryClass:RunAITradeRequest()
 	local function notice(message)
 		self:SetNotice(self.controls.pbNotice, message)
