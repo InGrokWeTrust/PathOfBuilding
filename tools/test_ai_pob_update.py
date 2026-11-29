@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ai_pob_update import allowed_paths, update_after_close
+from ai_pob_update import UpdateError, allowed_paths, update_after_close, wait_for_pob_close
 
 
 class UpdatePolicyTests(unittest.TestCase):
@@ -30,6 +30,29 @@ class UpdatePolicyTests(unittest.TestCase):
             with patch("ai_pob_update.run") as command:
                 self.assertEqual(update_after_close(root, root), "disabled")
                 command.assert_not_called()
+
+    def test_transient_pob_process(self):
+        with patch("ai_pob_update.pob_closed", side_effect=[UpdateError("pob_still_running"), None]) as check, \
+             patch("ai_pob_update.time.monotonic", side_effect=[0, 1]), \
+             patch("ai_pob_update.time.sleep") as sleep:
+            wait_for_pob_close(Path("."), timeout=20)
+            self.assertEqual(check.call_count, 2)
+            sleep.assert_called_once_with(1)
+
+    def test_persistent_pob_process(self):
+        with patch("ai_pob_update.pob_closed", side_effect=UpdateError("pob_still_running")), \
+             patch("ai_pob_update.time.monotonic", side_effect=[0, 20]), \
+             patch("ai_pob_update.time.sleep") as sleep:
+            with self.assertRaisesRegex(UpdateError, "pob_still_running"):
+                wait_for_pob_close(Path("."), timeout=20)
+            sleep.assert_not_called()
+
+    def test_process_check_failure_not_ignored(self):
+        with patch("ai_pob_update.pob_closed", side_effect=UpdateError("process_check_failed")), \
+             patch("ai_pob_update.time.sleep") as sleep:
+            with self.assertRaisesRegex(UpdateError, "process_check_failed"):
+                wait_for_pob_close(Path("."))
+            sleep.assert_not_called()
 
 
 if __name__ == "__main__":
