@@ -1271,6 +1271,10 @@ function buildMode:OnFrame(inputEvents)
 		self:RefreshStatList()
 		self.configTab.calcFunc, self.configTab.calcBase = self.calcsTab:GetMiscCalculator()
 	end
+	-- Offline AI requests run only after the active build's calculations are current.
+	if self.itemsTab and self.itemsTab.tradeQuery then
+		self.itemsTab.tradeQuery:PollAIBuildAnalysis()
+	end
 	if main.showThousandsSeparators ~= self.lastShowThousandsSeparators then
 		self:RefreshStatList()
 	end
