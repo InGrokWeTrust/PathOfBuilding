@@ -6,6 +6,7 @@ reads game files, or transfers PoB authentication credentials.
 import argparse
 import base64
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -71,6 +72,16 @@ def read_remote(path, branch, limit):
         raise BridgeError("Invalid remote JSON.") from None
 
 def validate_request(job, league, level, budget):
+    if isinstance(job, dict) and job.get("kind") == "analysis":
+        if set(job) != {"version", "kind", "id", "league"}:
+            raise BridgeError("Invalid offline analysis request fields.")
+        if type(job["version"]) is not int or job["version"] != 1:
+            raise BridgeError("Unsupported analysis request version.")
+        if not isinstance(job["id"], str) or not ID.fullmatch(job["id"]):
+            raise BridgeError("Invalid analysis request ID.")
+        if job["league"] != league:
+            raise BridgeError("Analysis league mismatch.")
+        return job
     if not isinstance(job, dict) or set(job) - {"version", "id", "slot", "league", "maxChaos", "maxLevel", "minResistance"}:
         raise BridgeError("Invalid request fields.")
     if type(job.get("version")) is not int or job["version"] != 1:
@@ -106,6 +117,30 @@ def atomic_write(path, obj):
     os.replace(temporary, path)
 
 def validate_report(report, job):
+    if job.get("kind") == "analysis":
+        allowed = {"version", "kind", "id", "league", "generatedAt", "status", "baseline", "reason"}
+        if not isinstance(report, dict) or set(report) - allowed:
+            raise BridgeError("Unexpected offline analysis result fields.")
+        if type(report.get("version")) is not int or report["version"] != 1 or any(
+            report.get(k) != job[k] for k in ("kind", "id", "league")
+        ):
+            raise BridgeError("Offline analysis result does not match request.")
+        if type(report.get("generatedAt")) is not int or report["generatedAt"] <= 0:
+            raise BridgeError("Invalid analysis timestamp.")
+        if report.get("status") == "ok":
+            baseline = report.get("baseline")
+            if "reason" in report or not isinstance(baseline, dict) or not baseline or any(
+                type(v) not in (int, float) or not math.isfinite(v) for v in baseline.values()
+            ):
+                raise BridgeError("Invalid offline analysis baseline.")
+            if type(baseline.get("CharacterLevel")) is not int or not 1 <= baseline["CharacterLevel"] <= 100:
+                raise BridgeError("Invalid analysed character level.")
+        elif report.get("status") == "error":
+            if "baseline" in report or report.get("reason") != "offline calculation unavailable":
+                raise BridgeError("Unexpected offline analysis error.")
+        else:
+            raise BridgeError("Offline analysis has not completed.")
+        return report
     if not isinstance(report, dict) or report.get("id") != job["id"] or report.get("version") != 1:
         raise BridgeError("Result does not match the current request.")
     if any(report.get(k) != job[v] for k, v in (("slot", "slot"), ("league", "league"), ("maxChaos", "maxChaos"))):
@@ -143,10 +178,13 @@ def cycle(root, args):
     if job is None:
         return "No request in private mailbox."
     job = validate_request(job, args.league, args.level, args.max_chaos)
+    analysis = job.get("kind") == "analysis"
     filename = "result-" + job["id"] + ".json"
     remote_path = "results/" + filename
     if read_remote(remote_path, branch, MAX_REPORT) is not None:
         return "Request " + job["id"] + " already returned."
+    if analysis and not (root / "auto-analysis.enabled").is_file():
+        return "Offline analysis paused. Local opt-in marker is missing."
     local_report = root / filename
     if local_report.exists():
         report = validate_report(read_local(local_report, MAX_REPORT), job)
@@ -157,7 +195,7 @@ def cycle(root, args):
         if len(encoded) > MAX_REPORT:
             raise BridgeError("Report too large.")
         api("repos/" + REPO + "/contents/" + remote_path, "PUT", {
-            "message": "Return PoB trade result " + job["id"],
+            "message": "Return PoB analysis result " + job["id"] if analysis else "Return PoB trade result " + job["id"],
             "content": base64.b64encode(encoded).decode("ascii"),
             "branch": branch,
         })
@@ -171,11 +209,11 @@ def cycle(root, args):
         if current_id == job["id"]:
             if current != job:
                 raise BridgeError("Remote request changed without a new ID.")
-            return "Request ready. Click AI Search (local) once in PoB."
+            return "Offline analysis ready. PoB will process it automatically." if analysis else "Request ready. Click AI Search (local) once in PoB."
         if not (root / ("result-" + current_id + ".json")).exists():
             return "A different local request is still outstanding; complete it first."
     atomic_write(request_path, job)
-    return "New request staged. Review it and click AI Search (local) once in PoB."
+    return "New offline analysis staged. No click required." if analysis else "New request staged. Review it and click AI Search (local) once in PoB."
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
