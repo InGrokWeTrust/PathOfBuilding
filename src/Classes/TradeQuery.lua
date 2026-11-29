@@ -1255,11 +1255,24 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		assert(type(output) == "table" and type(output.Life) == "number", "missing baseline")
 		report.baseline = bridgeSnapshot(output)
 		report.baseline.CharacterLevel = build.characterLevel
+		local env = build.calcsTab.mainEnv
+		if env and env.aiSkillResources and env.player and env.player.activeSkillList then
+			report.skillCount = #env.player.activeSkillList
+			report.skills = setmetatable({}, { __jsontype = "array" })
+			for _, row in ipairs(env.aiSkillResources) do
+				local stats = setmetatable({}, { __jsontype = "object" })
+				for stat, value in pairs(row.stats) do stats[stat] = value end
+				t_insert(report.skills, {
+					name = row.name, main = row.main, calculated = row.calculated,
+					triggered = row.triggered, movement = row.movement, stats = stats,
+				})
+			end
+		end
 	end)
 	if success then
 		report.status = "ok"
 	else
-		report.baseline = nil
+		report.baseline, report.skills, report.skillCount = nil, nil, nil
 		report.status, report.reason = "error", "offline calculation unavailable"
 	end
 	local encodedOk, encoded = pcall(dkjson.encode, report, { indent = true })
