@@ -399,6 +399,84 @@ function calcs.buildActiveSkill(env, mode, skill, targetUUID, limitedProcessingF
 	ConPrintf("[calcs.buildActiveSkill] Failed to process skill: " .. skill.activeEffect.grantedEffect.name)
 end
 
+-- AI candidate resource probe: isolated CALCULATOR cache, never changes selected skills.
+-- Limit the number of native passes and explicitly mark incomplete results.
+function calcs.getAIResourceProbe(build, override, expectedMain)
+	local priorCache = GlobalCache.cachedData["CALCULATOR"]
+	local ok, result = pcall(function()
+		GlobalCache.cachedData["CALCULATOR"] = { }
+		local env = calcs.initEnv(build, "CALCULATOR", override or { })
+		local skills = env.player.activeSkillList
+		local totals = {
+			AIResourceSkillCount = #skills, AIResourceCalculatedCount = 0,
+			AIResourceManaComplete = 0, AIResourceLifeComplete = 0,
+		}
+		if #skills == 0 or #skills > 24 then return totals end
+		local manaComplete, lifeComplete, ordinaryMana = true, true, true
+		local manaCost, manaRate, lifeCost, lifeRate = 0, 0, 0, 0
+		local mainRate
+		local function valid(v)
+			return type(v) == "number" and v == v and v >= 0 and v < 1e12
+		end
+		for _, skill in ipairs(skills) do
+			local uuid = cacheSkillUUID(skill, env)
+			-- Do not trust another item's cached skill output.
+			GlobalCache.cachedData["CALCULATOR"] = { }
+			local probe = calcs.initEnv(build, "CALCULATOR", override or { })
+			local selected
+			for _, target in ipairs(probe.player.activeSkillList) do
+				if cacheSkillUUID(target, probe) == uuid then
+					if selected then return totals end
+					selected = target
+				end
+			end
+			if not selected then return totals end
+			probe.player.mainSkill = selected
+			probe.triggerSourceCache = { }
+			if calcs.perform(probe, true) == false then return totals end
+			local out = probe.player.output
+			if type(out) ~= "table" then return totals end
+			totals.AIResourceCalculatedCount = totals.AIResourceCalculatedCount + 1
+			if valid(out.ManaCost) and valid(out.ManaPerSecondCost) then
+				manaCost, manaRate = manaCost + out.ManaCost, manaRate + out.ManaPerSecondCost
+			else manaComplete = false end
+			if not valid(out.ManaPercentCost) or out.ManaPercentCost ~= 0
+				or not valid(out.ManaPercentPerSecondCost) or out.ManaPercentPerSecondCost ~= 0
+				or not valid(out.ManaCostPayablePool) or out.ManaCostPayablePool ~= expectedMain.ManaUnreserved then
+				ordinaryMana = false
+			end
+			if valid(out.LifeCost) and valid(out.LifePerSecondCost)
+				and out.LifePercentCost == 0 and out.LifePercentPerSecondCost == 0 then
+				lifeCost, lifeRate = lifeCost + out.LifeCost, lifeRate + out.LifePerSecondCost
+			else lifeComplete = false end
+			if skill == env.player.mainSkill then mainRate = out.ManaPerSecondCost end
+		end
+		if lifeComplete then
+			totals.AIResourceLifeComplete = 1
+			totals.AILifeOneUseEach, totals.AILifeSumNativeRates = lifeCost, lifeRate
+		end
+		if manaComplete and ordinaryMana and valid(expectedMain.ManaUnreserved)
+			and expectedMain.ManaCostPayablePool == expectedMain.ManaUnreserved
+			and valid(mainRate) and valid(expectedMain.ManaPerSecondCost)
+			and math.abs(mainRate - expectedMain.ManaPerSecondCost) <= 1e-6 * math.max(1, mainRate) then
+			totals.AIResourceManaComplete = 1
+			totals.AIManaOneUseEach, totals.AIManaSumNativeRates = manaCost, manaRate
+			totals.AIManaFullPoolBurstMargin = expectedMain.ManaUnreserved - manaCost
+			local regen = expectedMain.NetManaRegen or expectedMain.ManaRegenRecovery
+			if type(regen) == "number" and regen == regen and math.abs(regen) < 1e12 then
+				totals.AIManaAllRatesRegenOnlyMargin = regen - manaRate
+				if valid(expectedMain.ManaLeechGainRate) then
+					totals.AIManaAllRatesCombatMargin = regen + expectedMain.ManaLeechGainRate - manaRate
+				end
+			end
+		end
+		return totals
+	end)
+	GlobalCache.cachedData["CALCULATOR"] = priorCache
+	if ok then return result end
+	return { AIResourceManaComplete = 0, AIResourceLifeComplete = 0 }
+end
+
 -- Build output for display in the side bar or calcs tab
 function calcs.buildOutput(build, mode)
 	-- Build output for selected main skill
