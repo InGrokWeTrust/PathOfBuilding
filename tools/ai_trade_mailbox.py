@@ -117,9 +117,42 @@ def atomic_write(path, obj):
     temporary.write_text(json.dumps(obj, indent=2, allow_nan=False), encoding="utf-8")
     os.replace(temporary, path)
 
+SKILL_RESOURCE_STATS = {
+    "ManaCost", "ManaPerSecondCost", "ManaPercentCost", "ManaPercentPerSecondCost",
+    "LifeCost", "LifePerSecondCost", "LifePercentCost", "LifePercentPerSecondCost",
+    "ESCost", "ESPerSecondCost", "RageCost", "RagePerSecondCost", "SoulCost",
+    "ManaCostPayablePool", "Speed", "Cooldown", "GemLevel",
+}
+
+
+def validate_skill_resources(report):
+    # Old analysis reports remain valid; new ones must supply both fields.
+    if "skills" not in report and "skillCount" not in report:
+        return
+    rows, count = report.get("skills"), report.get("skillCount")
+    if type(count) is not int or count < 0 or not isinstance(rows, list) or len(rows) != min(count, 100):
+        raise BridgeError("Invalid skill resource count.")
+    for row in rows:
+        if not isinstance(row, dict) or set(row) - {"name", "main", "calculated", "triggered", "movement", "stats"}:
+            raise BridgeError("Unexpected skill resource fields.")
+        if not isinstance(row.get("name"), str) or not 1 <= len(row["name"]) <= 256:
+            raise BridgeError("Invalid skill name.")
+        for key in ("main", "calculated", "triggered", "movement"):
+            if key in ("main", "calculated") or key in row:
+                if type(row.get(key)) is not int or row[key] not in (0, 1):
+                    raise BridgeError("Invalid skill resource flag.")
+        stats = row.get("stats")
+        if not isinstance(stats, dict) or set(stats) - SKILL_RESOURCE_STATS or any(
+            type(v) not in (int, float) or not math.isfinite(v) for v in stats.values()
+        ):
+            raise BridgeError("Invalid skill resource statistics.")
+        if row["calculated"] == 0 and (stats or "triggered" in row or "movement" in row):
+            raise BridgeError("Uncalculated skill has resource data.")
+
+
 def validate_report(report, job):
     if job.get("kind") == "analysis":
-        allowed = {"version", "kind", "id", "league", "generatedAt", "status", "baseline", "reason"}
+        allowed = {"version", "kind", "id", "league", "generatedAt", "status", "baseline", "reason", "skills", "skillCount"}
         if not isinstance(report, dict) or set(report) - allowed:
             raise BridgeError("Unexpected offline analysis result fields.")
         if type(report.get("version")) is not int or report["version"] != 1 or any(
@@ -136,8 +169,9 @@ def validate_report(report, job):
                 raise BridgeError("Invalid offline analysis baseline.")
             if type(baseline.get("CharacterLevel")) is not int or not 1 <= baseline["CharacterLevel"] <= 100:
                 raise BridgeError("Invalid analysed character level.")
+            validate_skill_resources(report)
         elif report.get("status") == "error":
-            if "baseline" in report or report.get("reason") != "offline calculation unavailable":
+            if any(key in report for key in ("baseline", "skills", "skillCount")) or report.get("reason") != "offline calculation unavailable":
                 raise BridgeError("Unexpected offline analysis error.")
         else:
             raise BridgeError("Offline analysis has not completed.")
