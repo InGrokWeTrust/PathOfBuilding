@@ -1123,6 +1123,9 @@ local bridgeStats = {
 	"CombinedDPS", "TotalDPS", "TotalEHP", "Life", "LifeUnreserved", "Str", "Dex", "Int",
 	"FireResist", "ColdResist", "LightningResist", "ChaosResist", "Armour",
 	"PhysicalMaximumHitTaken", "ChaosMaximumHitTaken", "CritChance", "HitChance",
+	"Omni", "Mana", "ManaUnreserved", "ManaCost", "ManaCostPayablePool", "ManaPerSecondCost",
+	"ManaRegenRecovery", "NetManaRegen", "ManaLeechRate", "ManaOnHitRate", "ManaLeechGainRate",
+	"EnergyShield", "ESCost", "ESPerSecondCost", "LifeCost", "LifePerSecondCost", "Speed",
 }
 local bridgeSlots = { ["Weapon 2"] = true, ["Ring 1"] = true, ["Ring 2"] = true,
 	Amulet = true, Belt = true, Gloves = true, ["Body Armour"] = true }
@@ -1138,6 +1141,53 @@ local function bridgeSnapshot(output)
 		local value = output[stat]
 		if type(value) == "number" and value == value and math.abs(value) < math.huge then
 			result[stat] = value
+		end
+	end
+	-- Numeric-only diagnostics preserve compatibility with the private mailbox.
+	-- Check PoB's aggregate requirements, not hardcoded character-specific floors.
+	-- 1 = passes, 0 = fails, -1 = not established by this calculation.
+	local attrStatus = 1
+	for _, attr in ipairs({ "Str", "Dex", "Int", "Omni" }) do
+		local reqKey = "Req" .. attr
+		local req = output[reqKey]
+		if req == nil and output[reqKey .. "String"] ~= nil then req = 0 end
+		if type(req) == "number" and req == req and math.abs(req) < math.huge then
+			result[reqKey] = req
+			if req > 0 then
+				if type(result[attr]) ~= "number" then
+					if attrStatus ~= 0 then attrStatus = -1 end
+				elseif result[attr] < req then
+					attrStatus = 0
+				end
+			end
+		elseif attr ~= "Omni" and attrStatus ~= 0 then
+			attrStatus = -1
+		end
+	end
+	result.AttributeRequirementsMet = attrStatus
+	-- These costs are for the selected main skill, not the sum of every skill.
+	-- Do not treat missing calculations as zero-cost or proof of sustain.
+	local manaCost = result.ManaCost
+	if manaCost == nil and output.ManaHasCost == false then
+		manaCost = 0
+		result.ManaCost = 0
+	end
+	local pool = result.ManaCostPayablePool
+	local manaStatus = -1
+	if manaCost == 0 then
+		manaStatus = 1
+	elseif manaCost and pool then
+		manaStatus = pool >= manaCost and 1 or 0
+	end
+	result.MainSkillManaAffordable = manaStatus
+	-- On-hit/leech recovery is conditional on hitting enemies; expose both
+	-- the regen-only and configured combat estimates as advisory margins.
+	local regen = result.NetManaRegen or result.ManaRegenRecovery
+	local perSecond = result.ManaPerSecondCost
+	if regen and perSecond then
+		result.MainSkillManaRegenMargin = regen - perSecond
+		if result.ManaLeechGainRate then
+			result.MainSkillManaCombatMargin = regen + result.ManaLeechGainRate - perSecond
 		end
 	end
 	return result
@@ -1249,7 +1299,18 @@ function TradeQueryClass:RunAITradeRequest()
 						end
 					end
 				end
+				-- Keep invalid/unknown rows visible for diagnosis, but rank known
+				-- unusable replacements below checked and incomplete candidates.
+				local function validationRank(candidate)
+					local attr = candidate.stats.AttributeRequirementsMet
+					local mana = candidate.stats.MainSkillManaAffordable
+					if attr == 0 or mana == 0 then return 0 end
+					if attr == 1 and mana == 1 then return 2 end
+					return 1
+				end
 				t_sort(report.candidates, function(a, b)
+					local ar, br = validationRank(a), validationRank(b)
+					if ar ~= br then return ar > br end
 					if a.score == b.score then return a.amount < b.amount end
 					return a.score > b.score
 				end)
