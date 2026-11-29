@@ -82,6 +82,7 @@ def snapshot(root, commit, state, failures):
         "consecutiveFailures": min(failures, 1000000),
         "pobState": "unavailable", "requestId": None,
         "localResultExists": False, "requestAgeSeconds": None,
+        "analysisPollAgeSeconds": None, "analysisPollFreshness": "unknown",
     }
     request_path = root / "request.json"
     try:
@@ -96,9 +97,14 @@ def snapshot(root, commit, state, failures):
         status_path = root / "analysis-status.txt"
         if job.get("kind") != "analysis":
             result["pobState"] = "manual_trade"
-        elif status_path.stat().st_mtime < request_mtime:
-            result["pobState"] = "stale"
         else:
+            status_mtime = status_path.stat().st_mtime
+            age = min(max(0, int(time.time() - status_mtime)), 31536000)
+            result["analysisPollAgeSeconds"] = age
+            result["analysisPollFreshness"] = "recent" if age <= 45 else "delayed"
+            if status_mtime < request_mtime:
+                result["pobState"] = "stale"
+                return result
             with status_path.open("rb") as stream:
                 raw = stream.read(1025)
             if len(raw) > 1024:
@@ -131,7 +137,7 @@ class HealthReporter:
         if update_state is not None:
             report["updateState"] = update_state
             report["installedCommit"] = version_at_start(self.pob_root)
-        signature = {k: v for k, v in report.items() if k != "requestAgeSeconds"}
+        signature = {k: v for k, v in report.items() if k not in ("requestAgeSeconds", "analysisPollAgeSeconds")}
         now = time.monotonic()
         if not force and signature == self.last_signature and self.last_sent is not None and now - self.last_sent < HEARTBEAT_SECONDS:
             return
