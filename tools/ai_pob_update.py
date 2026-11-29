@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 
 BRANCH = "feature/ai-trade-bridge"
 ORIGIN = "https://github.com/InGrokWeTrust/PathOfBuilding.git"
@@ -61,6 +62,22 @@ def pob_closed(root):
         raise UpdateError("pob_still_running")
 
 
+def wait_for_pob_close(root, timeout=20, interval=1):
+    """Allow transient process teardown; never bypass or kill a running process."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            pob_closed(root)
+            return
+        except UpdateError as exc:
+            if str(exc) != "pob_still_running":
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(interval, remaining))
+
+
 def allowed_paths(paths):
     return bool(paths) and all(
         SOURCE.fullmatch(path) and all(part not in ("", ".", "..") for part in path.split("/"))
@@ -72,7 +89,7 @@ def update_after_close(bridge_root, root):
     if not (bridge_root / "auto-update.enabled").is_file():
         return "disabled"
     try:
-        pob_closed(root)
+        wait_for_pob_close(root)
         clean_checkout(root)
         old = git(root, "rev-parse", "HEAD").strip()
         if not SHA.fullmatch(old):
