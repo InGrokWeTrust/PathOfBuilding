@@ -13,6 +13,8 @@ import re
 import subprocess
 import time
 
+from ai_resource_summary import summarize
+
 REPO = "InGrokWeTrust/pob-trade-exchange"
 SLOTS = {"Weapon 2", "Ring 1", "Ring 2", "Amulet", "Belt", "Gloves", "Body Armour"}
 ELEMENTS = {"fire", "cold", "lightning", "chaos"}
@@ -223,6 +225,10 @@ def cycle(root, args):
     local_report = root / filename
     if local_report.exists():
         report = validate_report(read_local(local_report, MAX_REPORT), job)
+        if analysis:
+            summary = summarize(report)
+            if summary is not None:
+                report["resourceSummary"] = summary
         # Recheck privacy before publishing; remote results are immutable per ID.
         if verify_private() != branch:
             raise BridgeError("Mailbox default branch changed.")
