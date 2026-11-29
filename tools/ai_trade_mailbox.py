@@ -1,0 +1,214 @@
+"""Private GitHub mailbox for PoB AI Trader, using the local GitHub CLI login.
+
+Only transfers JSON requests/results. Never invokes trade, launches the game,
+reads game files, or transfers PoB authentication credentials.
+"""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+
+REPO = "InGrokWeTrust/pob-trade-exchange"
+SLOTS = {"Weapon 2", "Ring 1", "Ring 2", "Amulet", "Belt", "Gloves", "Body Armour"}
+ELEMENTS = {"fire", "cold", "lightning", "chaos"}
+ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+MAX_REQUEST = 16384
+MAX_REPORT = 1024 * 1024
+
+class BridgeError(Exception):
+    pass
+
+def api(path, method="GET", payload=None, missing_ok=False):
+    args = ["gh", "api", "--hostname", "github.com", "--method", method, path]
+    data = None
+    if payload is not None:
+        args += ["--input", "-"]
+        data = json.dumps(payload)
+    try:
+        proc = subprocess.run(args, input=data, capture_output=True,
+                              text=True, encoding="utf-8", timeout=60)
+    except FileNotFoundError:
+        raise BridgeError("Install GitHub CLI (gh) and authenticate locally.") from None
+    except subprocess.TimeoutExpired:
+        raise BridgeError("GitHub request timed out.") from None
+    if proc.returncode:
+        if missing_ok and "HTTP 404" in proc.stderr:
+            return None
+        raise BridgeError("GitHub request failed; check local gh login and repository access.")
+    try:
+        return json.loads(proc.stdout)
+    except ValueError:
+        raise BridgeError("Unexpected GitHub response.") from None
+
+def verify_private():
+    meta = api("repos/" + REPO)
+    if not isinstance(meta, dict) or meta.get("private") is not True or meta.get("visibility") != "private":
+        raise BridgeError("Refusing to exchange data: repository is not private.")
+    if str(meta.get("full_name", "")).lower() != REPO.lower():
+        raise BridgeError("Unexpected repository identity.")
+    if meta.get("archived") or meta.get("disabled"):
+        raise BridgeError("Exchange repository is not writable.")
+    return meta["default_branch"]
+
+def read_remote(path, branch, limit):
+    entry = api("repos/" + REPO + "/contents/" + path + "?ref=" + branch, missing_ok=True)
+    if entry is None:
+        return None
+    if not isinstance(entry, dict) or entry.get("type") != "file" or entry.get("encoding") != "base64":
+        raise BridgeError("Unexpected remote file format.")
+    if not isinstance(entry.get("size"), int) or entry["size"] > limit:
+        raise BridgeError("Remote file too large.")
+    try:
+        data = base64.b64decode(entry["content"].replace("\n", ""), validate=True)
+        if len(data) > limit:
+            raise ValueError("too large")
+        return json.loads(data)
+    except (ValueError, KeyError, TypeError):
+        raise BridgeError("Invalid remote JSON.") from None
+
+def validate_request(job, league, level, budget):
+    if not isinstance(job, dict) or set(job) - {"version", "id", "slot", "league", "maxChaos", "maxLevel", "minResistance"}:
+        raise BridgeError("Invalid request fields.")
+    if type(job.get("version")) is not int or job["version"] != 1:
+        raise BridgeError("Unsupported request version.")
+    if not isinstance(job.get("id"), str) or not ID.fullmatch(job["id"]):
+        raise BridgeError("Invalid request ID.")
+    if not isinstance(job.get("slot"), str) or job["slot"] not in SLOTS or job.get("league") != league:
+        raise BridgeError("Unsupported slot or league mismatch.")
+    if type(job.get("maxChaos")) is not int or not 1 <= job["maxChaos"] <= budget:
+        raise BridgeError("Request exceeds locally approved chaos budget.")
+    if type(job.get("maxLevel")) is not int or not 1 <= job["maxLevel"] <= level:
+        raise BridgeError("Request exceeds locally approved level.")
+    minimums = job.get("minResistance", {})
+    if not isinstance(minimums, dict) or set(minimums) - ELEMENTS:
+        raise BridgeError("Invalid resistance filters.")
+    if any(type(v) is not int or not 0 <= v <= 200 for v in minimums.values()):
+        raise BridgeError("Invalid resistance amount.")
+    return job
+
+def read_local(path, limit):
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise BridgeError("Local JSON file too large.")
+    try:
+        return json.loads(data)
+    except ValueError:
+        raise BridgeError("Local JSON is invalid; check PoB output.") from None
+
+def atomic_write(path, obj):
+    temporary = path.with_suffix(".mailbox.tmp")
+    temporary.write_text(json.dumps(obj, indent=2, allow_nan=False), encoding="utf-8")
+    os.replace(temporary, path)
+
+def validate_report(report, job):
+    if not isinstance(report, dict) or report.get("id") != job["id"] or report.get("version") != 1:
+        raise BridgeError("Result does not match the current request.")
+    if any(report.get(k) != job[v] for k, v in (("slot", "slot"), ("league", "league"), ("maxChaos", "maxChaos"))):
+        raise BridgeError("Result slot, league or budget mismatch.")
+    if report.get("status") not in {"ok", "error"}:
+        raise BridgeError("Result has not completed.")
+    # Explicit output schema: never send settings, tokens, seller fields or raw API payloads.
+    allowed = {"version", "id", "slot", "league", "realm", "maxChaos", "candidates",
+               "generatedAt", "status", "reason", "baseline", "searchUrl"}
+    if set(report) - allowed:
+        raise BridgeError("Unrecognized result fields; refusing upload.")
+    rows = report.get("candidates")
+    if not isinstance(rows, list) or len(rows) > 100:
+        raise BridgeError("Invalid candidate list.")
+    for row in rows:
+        if not isinstance(row, dict) or set(row) - {"itemText", "amount", "currency", "stats", "score"}:
+            raise BridgeError("Unexpected candidate fields; refusing upload.")
+        if row.get("currency") != "chaos" or type(row.get("amount")) not in (int, float) or not 0 < row["amount"] <= job["maxChaos"]:
+            raise BridgeError("Candidate price outside requested budget.")
+        if not isinstance(row.get("itemText"), str) or len(row["itemText"]) > 32768:
+            raise BridgeError("Invalid item text.")
+        if not isinstance(row.get("stats"), dict) or any(type(v) not in (int, float) for v in row["stats"].values()):
+            raise BridgeError("Invalid candidate stats.")
+    baseline = report.get("baseline", {})
+    if not isinstance(baseline, dict) or any(type(v) not in (int, float) for v in baseline.values()):
+        raise BridgeError("Invalid baseline.")
+    url = report.get("searchUrl")
+    if url is not None and (not isinstance(url, str) or not url.startswith("https://www.pathofexile.com/trade/search/")):
+        raise BridgeError("Unexpected search URL.")
+    return report
+
+def cycle(root, args):
+    branch = verify_private()
+    job = read_remote("request.json", branch, MAX_REQUEST)
+    if job is None:
+        return "No request in private mailbox."
+    job = validate_request(job, args.league, args.level, args.max_chaos)
+    filename = "result-" + job["id"] + ".json"
+    remote_path = "results/" + filename
+    if read_remote(remote_path, branch, MAX_REPORT) is not None:
+        return "Request " + job["id"] + " already returned."
+    local_report = root / filename
+    if local_report.exists():
+        report = validate_report(read_local(local_report, MAX_REPORT), job)
+        # Recheck privacy before publishing; remote results are immutable per ID.
+        if verify_private() != branch:
+            raise BridgeError("Mailbox default branch changed.")
+        encoded = json.dumps(report, indent=2, allow_nan=False).encode("utf-8")
+        if len(encoded) > MAX_REPORT:
+            raise BridgeError("Report too large.")
+        api("repos/" + REPO + "/contents/" + remote_path, "PUT", {
+            "message": "Return PoB trade result " + job["id"],
+            "content": base64.b64encode(encoded).decode("ascii"),
+            "branch": branch,
+        })
+        return "Returned result " + job["id"] + " to private GitHub mailbox."
+    request_path = root / "request.json"
+    if request_path.exists():
+        current = read_local(request_path, MAX_REQUEST)
+        current_id = current.get("id") if isinstance(current, dict) else None
+        if not isinstance(current_id, str) or not ID.fullmatch(current_id):
+            raise BridgeError("Existing local request is invalid; inspect it manually.")
+        if current_id == job["id"]:
+            if current != job:
+                raise BridgeError("Remote request changed without a new ID.")
+            return "Request ready. Click AI Search (local) once in PoB."
+        if not (root / ("result-" + current_id + ".json")).exists():
+            return "A different local request is still outstanding; complete it first."
+    atomic_write(request_path, job)
+    return "New request staged. Review it and click AI Search (local) once in PoB."
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--league", required=True)
+    parser.add_argument("--level", required=True, type=int, choices=range(1, 101), metavar="1-100")
+    parser.add_argument("--max-chaos", required=True, type=int, metavar="N")
+    parser.add_argument("--watch", action="store_true", help="Poll private mailbox every 30 seconds until Ctrl+C.")
+    args = parser.parse_args()
+    if not 1 <= args.max_chaos <= 10000:
+        parser.error("max-chaos must be between 1 and 10000")
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        parser.error("LOCALAPPDATA unavailable; use Windows.")
+    root = Path(local) / "PoBTradeBridge"
+    root.mkdir(parents=True, exist_ok=True)
+    previous = None
+    try:
+        while True:
+            try:
+                message = cycle(root, args)
+            except (BridgeError, OSError, ValueError) as exc:
+                message = "Mailbox stopped: " + str(exc)
+                print(message, flush=True)
+                return 1
+            if message != previous:
+                print(message, flush=True)
+                previous = message
+            if not args.watch:
+                return 0
+            time.sleep(30)
+    except KeyboardInterrupt:
+        print("Mailbox stopped.")
+        return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
