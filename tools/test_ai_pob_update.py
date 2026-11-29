@@ -1,0 +1,36 @@
+"""Unit tests for the source-only PoB update policy (no network or live changes)."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from ai_pob_update import allowed_paths, update_after_close
+
+
+class UpdatePolicyTests(unittest.TestCase):
+    def test_source_paths_allowed(self):
+        self.assertTrue(allowed_paths(["src/Modules/Calcs.lua", "tools/ai_pob_update.py"]))
+
+    def test_runtime_and_settings_rejected(self):
+        for path in ("runtime/Path{space}of{space}Building.exe", "Settings.xml", "Builds/Juggernaut.xml", ".gitignore"):
+            with self.subTest(path=path):
+                self.assertFalse(allowed_paths([path]))
+
+    def test_path_traversal_rejected(self):
+        self.assertFalse(allowed_paths(["src/../outside.lua"]))
+        self.assertFalse(allowed_paths(["src//Calcs.lua"]))
+        self.assertFalse(allowed_paths([]))
+
+    def test_mixed_changes_rejected(self):
+        self.assertFalse(allowed_paths(["src/Modules/Calcs.lua", "runtime/test.exe"]))
+
+    def test_disabled_does_not_run_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch("ai_pob_update.run") as command:
+                self.assertEqual(update_after_close(root, root), "disabled")
+                command.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
