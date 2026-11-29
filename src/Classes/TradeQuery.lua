@@ -1317,6 +1317,60 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			report.baseline.AISameAmuletResourceMatches = report.baseline.AIResourceManaComplete == 1
 				and sameStats.AIResourceManaComplete == 1 and matches and 1 or 0
 		end
+		-- Fixed diagnostic fixture: not a trade listing, not an equip operation.
+		-- Only run for this explicit offline validation request, not ordinary analyses.
+		if request.id == "jug-resource-fixture-20261129-01" then
+			report.baseline.AIFixtureResourceTest = -1
+			local fixtureOK = pcall(function()
+				local calcFunc = build.calcsTab:GetMiscCalculator()
+				local function fixture(mod)
+					local raw = table.concat({ "Rarity: RARE", "AI Resource Fixture", "Amber Amulet",
+						"--------", "Item Level: 75", "--------", "+20 to Strength (implicit)",
+						"--------", "+100 to maximum Mana", mod }, "\n")
+					local item = new("Item"):Item(raw)
+					local override = { repSlotName = "Amulet", repItem = item }
+					local native = calcFunc(override)
+					local stats = bridgeSnapshot(native)
+					bridgeResourceProbe(build, override, native, stats)
+					return stats
+				end
+				local low = fixture("50% reduced Mana Cost of Skills")
+				local high = fixture("100% increased Mana Cost of Skills")
+				for _, pair in ipairs({ { "Low", low }, { "High", high } }) do
+					local prefix, stats = "AIFixture" .. pair[1], pair[2]
+					for _, key in ipairs({ "ManaCost", "ManaUnreserved", "ManaPerSecondCost",
+						"AIResourceManaComplete", "AIResourceCalculatedCount", "AIResourceSkillCount",
+						"AIManaOneUseEach", "AIManaSumNativeRates", "AIManaFullPoolBurstMargin",
+						"AIManaAllRatesCombatMargin", "AIResourceLifeComplete", "AILifeOneUseEach",
+						"AILifeSumNativeRates", "AttributeRequirementsMet", "ElementalResistanceCapsMet",
+						"MainSkillManaAffordable" }) do
+						report.baseline[prefix .. key] = stats[key]
+					end
+					report.baseline[prefix .. "ScenarioRank"] = bridgeResourceRank(stats)
+				end
+				if low.AIResourceManaComplete == 1 and high.AIResourceManaComplete == 1 then
+					local samePool = low.ManaUnreserved == high.ManaUnreserved
+					local sameCount = low.AIResourceSkillCount == high.AIResourceSkillCount
+					local costChanged = low.ManaCost < high.ManaCost
+						and low.AIManaOneUseEach < high.AIManaOneUseEach
+						and low.AIManaSumNativeRates < high.AIManaSumNativeRates
+					local restored = self.itemsTab.slots["Amulet"] == slot
+						and slot and self.itemsTab.items[slot.selItemId] == equipped
+					report.baseline.AIFixtureEquipmentUnchanged = restored and 1 or 0
+					report.baseline.AIFixtureResourceTest = samePool and sameCount and costChanged
+						and restored and 1 or 0
+				end
+				-- Verify the actual resource-ranking helper independently of fixture thresholds.
+				local good = { AIResourceManaComplete = 1, AIManaFullPoolBurstMargin = 1, AIManaAllRatesCombatMargin = 1 }
+				local badBurst = { AIResourceManaComplete = 1, AIManaFullPoolBurstMargin = -1, AIManaAllRatesCombatMargin = 1 }
+				local badSustain = { AIResourceManaComplete = 1, AIManaFullPoolBurstMargin = 1, AIManaAllRatesCombatMargin = -1 }
+				local unknown = { AIResourceManaComplete = 0 }
+				report.baseline.AIFixtureScenarioRankingTest = bridgeResourceRank(good) == 2
+					and bridgeResourceRank(unknown) == 1 and bridgeResourceRank(badBurst) == 0
+					and bridgeResourceRank(badSustain) == 0 and 1 or 0
+			end)
+			if not fixtureOK then report.baseline.AIFixtureResourceTest = -1 end
+		end
 		local env = build.calcsTab.mainEnv
 		if env and env.aiSkillResources and env.player and env.player.activeSkillList then
 			report.skillCount = #env.player.activeSkillList
