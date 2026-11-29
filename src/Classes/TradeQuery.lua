@@ -1122,6 +1122,9 @@ end
 local bridgeStats = {
 	"CombinedDPS", "TotalDPS", "TotalEHP", "Life", "LifeUnreserved", "Str", "Dex", "Int",
 	"FireResist", "ColdResist", "LightningResist", "ChaosResist", "Armour",
+	"MissingFireResist", "MissingColdResist", "MissingLightningResist", "MissingChaosResist",
+	"FireResistTotal", "ColdResistTotal", "LightningResistTotal", "ChaosResistTotal",
+	"FireResistOverCap", "ColdResistOverCap", "LightningResistOverCap", "ChaosResistOverCap",
 	"PhysicalMaximumHitTaken", "ChaosMaximumHitTaken", "CritChance", "HitChance",
 	"Omni", "Mana", "ManaUnreserved", "ManaCost", "ManaCostPayablePool", "ManaPerSecondCost",
 	"ManaRegenRecovery", "NetManaRegen", "ManaLeechRate", "ManaOnHitRate", "ManaLeechGainRate",
@@ -1135,6 +1138,27 @@ local bridgeResistanceIds = {
 	lightning = "pseudo.pseudo_total_lightning_resistance",
 	chaos = "pseudo.pseudo_total_chaos_resistance",
 }
+local function addResistanceValidation(result)
+	-- Native Missing*Resist values already account for dynamic maximum resistance.
+	local elementalStatus = 1
+	for _, elem in ipairs({ "Fire", "Cold", "Lightning", "Chaos" }) do
+		local missing = result["Missing" .. elem .. "Resist"]
+		local status = -1
+		if missing and missing >= 0 then
+			status = missing == 0 and 1 or 0
+		end
+		result[elem .. "ResistanceCapMet"] = status
+		if elem ~= "Chaos" then
+			if status == 0 then
+				elementalStatus = 0
+			elseif status == -1 and elementalStatus ~= 0 then
+				elementalStatus = -1
+			end
+		end
+	end
+	result.ElementalResistanceCapsMet = elementalStatus
+end
+
 local function bridgeSnapshot(output)
 	local result = {}
 	for _, stat in ipairs(bridgeStats) do
@@ -1165,6 +1189,7 @@ local function bridgeSnapshot(output)
 		end
 	end
 	result.AttributeRequirementsMet = attrStatus
+	addResistanceValidation(result)
 	-- These costs are for the selected main skill, not the sum of every skill.
 	-- Do not treat missing calculations as zero-cost or proof of sustain.
 	local manaCost = result.ManaCost
@@ -1304,8 +1329,9 @@ function TradeQueryClass:RunAITradeRequest()
 				local function validationRank(candidate)
 					local attr = candidate.stats.AttributeRequirementsMet
 					local mana = candidate.stats.MainSkillManaAffordable
-					if attr == 0 or mana == 0 then return 0 end
-					if attr == 1 and mana == 1 then return 2 end
+					local resist = candidate.stats.ElementalResistanceCapsMet
+					if attr == 0 or mana == 0 or resist == 0 then return 0 end
+					if attr == 1 and mana == 1 and resist == 1 then return 2 end
 					return 1
 				end
 				t_sort(report.candidates, function(a, b)
