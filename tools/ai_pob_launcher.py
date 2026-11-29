@@ -9,6 +9,7 @@ import subprocess
 
 from ai_trade_mailbox import BridgeError, acquire_mailbox_lock, cycle
 from ai_bridge_health import HealthReporter, mailbox_state, error_state
+from ai_pob_update import update_after_close
 
 
 def run_session(root, pob_root, args, logger):
@@ -24,9 +25,9 @@ def run_session(root, pob_root, args, logger):
         previous = None
         failures = 0
         health = HealthReporter(root, pob_root)
-        def publish(state, force=False):
+        def publish(state, force=False, update_state=None):
             try:
-                health.publish(state, failures, force=force)
+                health.publish(state, failures, force=force, update_state=update_state)
             except Exception as exc:
                 # Diagnostics must not stop processing or leak arbitrary errors.
                 logger.warning("Health report unavailable: %s", type(exc).__name__)
@@ -60,9 +61,18 @@ def run_session(root, pob_root, args, logger):
                     pass
         finally:
             logger.info("Quiet mailbox session ended.")
-            # Best effort only; never restart PoB or modify its saved build.
+            # Apply source updates only after a normal exit, under the mailbox lock.
+            # The next launch imports the new modules; no in-place hot reload.
             if process.poll() is not None:
-                publish("stopped", force=True)
+                update_state = "abnormal_exit"
+                if process.returncode == 0:
+                    try:
+                        update_state = update_after_close(root, pob_root)
+                    except Exception as exc:
+                        update_state = "internal_error"
+                        logger.warning("Updater error: %s", type(exc).__name__)
+                logger.info("Automatic update: %s", update_state)
+                publish("stopped", force=True, update_state=update_state)
     return 0
 
 
