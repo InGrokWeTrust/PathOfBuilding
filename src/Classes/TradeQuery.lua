@@ -1492,6 +1492,100 @@ local function bridgeSocketFixture(stats)
 	stats.AISocketFixtureTest = passed == #cases and 1 or 0
 end
 
+-- Native recovery rates are scenario-specific. Never treat leech, recharge,
+-- recoup or event gains as guaranteed passive recovery or sum unlike pools.
+local bridgeRecoveryFields = {
+	"TotalBuildDegen", "TotalDegen", "LifeRegenRecovery", "NetLifeRegen",
+	"EnergyShieldRegenRecovery", "NetEnergyShieldRegen",
+	"ComprehensiveNetLifeRegen", "ComprehensiveNetEnergyShieldRegen",
+	"LifeLeechRate", "LifeOnHitRate", "LifeLeechGainRate", "MaxLifeLeechRate",
+	"EnergyShieldLeechRate", "EnergyShieldOnHitRate", "EnergyShieldLeechGainRate",
+	"MaxEnergyShieldLeechRate", "LifeOnKill", "EnergyShieldOnKill",
+	"LifeOnBlock", "EnergyShieldOnBlock", "EnergyShieldOnSpellBlock",
+	"LifeOnSuppress", "EnergyShieldOnSuppress", "LifeRecoupRecoveryAvg",
+	"EnergyShieldRecoupRecoveryAvg", "LifeLossLostAvg",
+	"EnergyShieldRecharge", "EnergyShieldRechargeDelay", "LifeRecharge",
+	"LifeRecoveryRateMod", "EnergyShieldRecoveryRateMod",
+}
+local function bridgeRecoveryNumber(value)
+	return type(value) == "number" and value == value and math.abs(value) < math.huge and value or nil
+end
+local function bridgeRecoverySnapshot(output, stats)
+	stats.AIRecoveryVersion = 1
+	for _, key in ipairs(bridgeRecoveryFields) do
+		local value = bridgeRecoveryNumber(output[key])
+		if value ~= nil then stats["AIRecovery" .. key] = value end
+	end
+	for _, pool in ipairs({ "Life", "EnergyShield" }) do
+		local prefix = "AIRecovery" .. pool
+		local net = bridgeRecoveryNumber(output["Net" .. pool .. "Regen"])
+		-- CalcDefence explicitly clears TotalBuildDegen if no build degen
+		-- exists. In that case Net*Regen is omitted and gross equals net.
+		if net == nil and output.TotalBuildDegen == nil then
+			net = bridgeRecoveryNumber(output[pool .. "RegenRecovery"])
+		end
+		local gain = bridgeRecoveryNumber(output[pool .. "LeechGainRate"])
+		local costKey = pool == "Life" and "LifePerSecondCost" or "ESPerSecondCost"
+		local cost = bridgeRecoveryNumber(output[costKey])
+		stats[prefix .. "PassiveKnown"] = net ~= nil and 1 or 0
+		stats[prefix .. "CombatKnown"] = net ~= nil and gain ~= nil and 1 or 0
+		if net ~= nil then
+			stats[prefix .. "PassiveRate"] = net
+			if cost ~= nil and cost >= 0 then stats[prefix .. "MainCostPassiveMargin"] = net - cost end
+			if gain ~= nil then
+				-- LeechGainRate already includes gain on hit.
+				stats[prefix .. "CombatRate"] = net + gain
+				if cost ~= nil and cost >= 0 then stats[prefix .. "MainCostCombatMargin"] = net + gain - cost end
+			end
+		end
+	end
+	-- Worst-case all-native-rates expenditure is not an actual rotation.
+	-- Only use the existing complete same-equipment resource probe.
+	if stats.AIResourceLifeComplete == 1 then
+		local cost = bridgeRecoveryNumber(stats.AILifeSumNativeRates)
+		if cost ~= nil and cost >= 0 then
+			if stats.AIRecoveryLifePassiveRate ~= nil then
+				stats.AIRecoveryLifeAllRatesPassiveMargin = stats.AIRecoveryLifePassiveRate - cost
+			end
+			if stats.AIRecoveryLifeCombatRate ~= nil then
+				stats.AIRecoveryLifeAllRatesCombatMargin = stats.AIRecoveryLifeCombatRate - cost
+			end
+		end
+	end
+end
+local function bridgeRecoveryFixture(stats)
+	local cases = {
+		{ { LifeRegenRecovery = 100, LifeLeechGainRate = 200, LifeOnHitRate = 50,
+			LifePerSecondCost = 20 }, {}, "AIRecoveryLifeMainCostCombatMargin", 280 },
+		{ { LifeRegenRecovery = 100, NetLifeRegen = -30, TotalBuildDegen = 130,
+			LifeLeechGainRate = 0, LifePerSecondCost = 10 }, {}, "AIRecoveryLifeMainCostPassiveMargin", -40 },
+		{ { LifeRegenRecovery = 100, TotalBuildDegen = 50, LifeLeechGainRate = 200 },
+			{}, "AIRecoveryLifePassiveKnown", 0 },
+		{ { LifeRegenRecovery = 100, LifeLeechGainPerHit = 20 },
+			{}, "AIRecoveryLifeCombatKnown", 0 },
+		{ { EnergyShieldRegenRecovery = 10, EnergyShieldLeechGainRate = 20,
+			EnergyShieldRecharge = 100, ESPerSecondCost = 5 }, {}, "AIRecoveryEnergyShieldMainCostCombatMargin", 25 },
+		{ { LifeRegenRecovery = 100, LifeLeechGainRate = 200, LifeOnBlock = 50,
+			LifeOnKill = 40, LifeRecoupRecoveryAvg = 30 }, {}, "AIRecoveryLifeCombatRate", 300 },
+		{ { NetLifeRegen = 50, LifeLeechGainRate = 100 },
+			{ AIResourceLifeComplete = 1, AILifeSumNativeRates = 80 }, "AIRecoveryLifeAllRatesPassiveMargin", -30 },
+		{ { NetLifeRegen = 50, LifeLeechGainRate = 100 },
+			{ AIResourceLifeComplete = 1, AILifeSumNativeRates = 80 }, "AIRecoveryLifeAllRatesCombatMargin", 70 },
+		{ { NetLifeRegen = 50, LifeLeechGainRate = 100 },
+			{ AIResourceLifeComplete = 0, AILifeSumNativeRates = 80 }, "AIRecoveryLifeAllRatesCombatMargin", nil },
+		{ { LifeRegenRecovery = math.huge, LifeLeechGainRate = 0 },
+			{}, "AIRecoveryLifePassiveKnown", 0 },
+	}
+	local passed = 0
+	for _, case in ipairs(cases) do
+		bridgeRecoverySnapshot(case[1], case[2])
+		if case[2][case[3]] == case[4] then passed = passed + 1 end
+	end
+	stats.AIRecoveryFixtureCases = #cases
+	stats.AIRecoveryFixturePassed = passed
+	stats.AIRecoveryFixtureTest = passed == #cases and 1 or 0
+end
+
 -- Resource checks are advisory: sum of native rates is not a gameplay rotation.
 local function bridgeResourceProbe(build, override, mainOutput, stats)
 	local calcs = build.calcsTab.calcs
@@ -1676,6 +1770,10 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		end
 		-- Exercise the same candidate probe offline without changing equipped gear.
 		bridgeResourceProbe(build, {}, output, report.baseline)
+		bridgeRecoverySnapshot(output, report.baseline)
+		if request.id == "jug-recovery-validation-20261130-01" then
+			bridgeRecoveryFixture(report.baseline)
+		end
 		local slot = self.itemsTab.slots["Amulet"]
 		local equipped = slot and self.itemsTab.items[slot.selItemId]
 		if equipped then
@@ -1684,6 +1782,23 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			local sameOutput = calcFunc(override)
 			local sameStats = {}
 			bridgeResourceProbe(build, override, sameOutput, sameStats)
+			bridgeRecoverySnapshot(sameOutput, sameStats)
+			local recoveryChecked, recoveryMatches = 0, true
+			for key, a in pairs(report.baseline) do
+				if key:match("^AIRecovery") and not key:match("^AIRecoveryFixture") then
+					local b = sameStats[key]
+					if b == nil then recoveryMatches = false
+					else
+						recoveryChecked = recoveryChecked + 1
+						if math.abs(a - b) > 1e-6 * math.max(1, math.abs(a), math.abs(b)) then recoveryMatches = false end
+					end
+				end
+			end
+			for key in pairs(sameStats) do
+				if key:match("^AIRecovery") and report.baseline[key] == nil then recoveryMatches = false end
+			end
+			report.baseline.AIRecoverySameAmuletFields = recoveryChecked
+			report.baseline.AIRecoverySameAmuletMatches = recoveryChecked > 0 and recoveryMatches and 1 or 0
 			local checked, matches = 0, true
 			for _, key in ipairs({ "AIResourceManaComplete", "AIResourceLifeComplete",
 				"AIResourceSkillCount", "AIResourceCalculatedCount", "AIManaOneUseEach",
@@ -1881,6 +1996,7 @@ function TradeQueryClass:RunAITradeRequest()
 				report.baseline = bridgeSnapshot(base)
 				bridgeSocketSnapshot(buildAtStart, report.baseline)
 				bridgeResourceProbe(buildAtStart, {}, base, report.baseline)
+				bridgeRecoverySnapshot(base, report.baseline)
 				if queryId and queryId:match("^[%w_-]+$") then
 					report.searchUrl = self.tradeQueryRequests:buildUrl(self.hostName .. "trade/search", realm, league, queryId)
 				end
@@ -1895,6 +2011,7 @@ function TradeQueryClass:RunAITradeRequest()
 							stats = bridgeSnapshot(output),
 						}
 						bridgeSocketCandidate(buildAtStart, request.slot, item, entry.item_string, candidate.stats)
+						bridgeRecoverySnapshot(output, candidate.stats)
 						if type(score) == "number" and score == score and math.abs(score) < math.huge then
 							candidate.score = score
 							t_insert(report.candidates, candidate)
@@ -1906,6 +2023,7 @@ function TradeQueryClass:RunAITradeRequest()
 					local override = { repSlotName = request.slot, repItem = item }
 					local output = calcFunc(override)
 					bridgeResourceProbe(buildAtStart, override, output, candidate.stats)
+					bridgeRecoverySnapshot(output, candidate.stats)
 				end)
 			end)
 			if not ok then return finish("error", "candidate evaluation failed") end
