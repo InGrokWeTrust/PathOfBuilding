@@ -1241,6 +1241,103 @@ local function bridgeResourceRank(stats)
 	return 2
 end
 
+-- Shared production and offline validation path. Hard requirements take
+-- precedence over advisory combined resource scenarios.
+local function bridgeValidationRank(candidate)
+	local attr = candidate.stats.AttributeRequirementsMet
+	local mana = candidate.stats.MainSkillManaAffordable
+	local resist = candidate.stats.ElementalResistanceCapsMet
+	if attr == 0 or mana == 0 or resist == 0 then return 0 end
+	if attr == 1 and mana == 1 and resist == 1 then return 2 end
+	return 1
+end
+
+local function bridgeBaseRank(a, b)
+	local ar, br = bridgeValidationRank(a), bridgeValidationRank(b)
+	if ar ~= br then return ar > br end
+	if a.score == b.score then return a.amount < b.amount end
+	return a.score > b.score
+end
+
+local function bridgeSortCandidates(candidates, probe)
+	t_sort(candidates, bridgeBaseRank)
+	local probed = 0
+	for _, candidate in ipairs(candidates) do
+		candidate.stats.AIResourceProbeAttempted = 0
+		if probed < 8 and bridgeValidationRank(candidate) == 2 then
+			probed = probed + 1
+			candidate.stats.AIResourceProbeAttempted = 1
+			probe(candidate)
+		end
+		candidate.stats.AIResourceScenarioRank = bridgeResourceRank(candidate.stats)
+	end
+	t_sort(candidates, function(a, b)
+		local ar, br = bridgeValidationRank(a), bridgeValidationRank(b)
+		if ar ~= br then return ar > br end
+		local ra, rb = a.stats.AIResourceScenarioRank, b.stats.AIResourceScenarioRank
+		if ra ~= rb then return ra > rb end
+		return bridgeBaseRank(a, b)
+	end)
+end
+
+-- Fixed offline fixture covers hard validation, budget of eight probes,
+-- good/unknown/negative resource outcomes, score and price tie breaking.
+local function bridgeCandidateSortFixture(stats)
+	local rows, expectedProbes = {}, { "burst", "sustain", "unknown", "goodCheap",
+		"goodDear", "goodLower", "badLower", "probeUnknown" }
+	local function add(id, score, amount, attr, mana, resist, scenario)
+		t_insert(rows, { id = id, score = score, amount = amount, scenario = scenario,
+			stats = { AttributeRequirementsMet = attr, MainSkillManaAffordable = mana,
+				ElementalResistanceCapsMet = resist } })
+	end
+	add("invalidAttr", 1000, 1, 0, 1, 1)
+	add("unprobedLow", 10, 1, 1, 1, 1)
+	add("goodDear", 70, 5, 1, 1, 1, "good")
+	add("unknownHard", 999, 1, -1, 1, 1)
+	add("sustain", 90, 1, 1, 1, 1, "sustain")
+	add("goodLower", 60, 1, 1, 1, 1, "good")
+	add("invalidMana", 900, 1, 1, 0, 1)
+	add("probeUnknown", 40, 1, 1, 1, 1)
+	add("burst", 100, 1, 1, 1, 1, "burst")
+	add("unprobedHigh", 30, 1, 1, 1, 1)
+	add("invalidResist", 800, 1, 1, 1, 0)
+	add("goodCheap", 70, 2, 1, 1, 1, "good")
+	add("badLower", 50, 1, 1, 1, 1, "burst")
+	add("unknown", 80, 1, 1, 1, 1)
+	local actualProbes = {}
+	bridgeSortCandidates(rows, function(row)
+		t_insert(actualProbes, row.id)
+		local kind = row.scenario
+		if kind then
+			row.stats.AIResourceManaComplete = 1
+			row.stats.AIManaFullPoolBurstMargin = kind == "burst" and -1 or 1
+			row.stats.AIManaAllRatesCombatMargin = kind == "sustain" and -1 or 1
+		end
+	end)
+	local expected = { "goodCheap", "goodDear", "goodLower", "unknown",
+		"probeUnknown", "unprobedHigh", "unprobedLow", "burst", "sustain",
+		"badLower", "unknownHard", "invalidAttr", "invalidMana", "invalidResist" }
+	local orderOK, flagsOK = #rows == #expected, true
+	local probeSet = {}
+	for _, id in ipairs(expectedProbes) do probeSet[id] = true end
+	for i, row in ipairs(rows) do
+		if row.id ~= expected[i] then orderOK = false end
+		if row.stats.AIResourceProbeAttempted ~= (probeSet[row.id] and 1 or 0)
+			or row.stats.AIResourceScenarioRank ~= (row.scenario == "good" and 2
+				or row.scenario and 0 or 1) then flagsOK = false end
+	end
+	local probeOK = #actualProbes == #expectedProbes
+	for i, id in ipairs(actualProbes) do
+		if id ~= expectedProbes[i] then probeOK = false end
+	end
+	stats.AICandidateSortRowsChecked = #rows
+	stats.AICandidateSortProbeCount = #actualProbes
+	stats.AICandidateSortOrderPassed = orderOK and 1 or 0
+	stats.AICandidateSortProbePassed = probeOK and 1 or 0
+	stats.AICandidateSortFlagsPassed = flagsOK and 1 or 0
+	stats.AICandidateSortTest = orderOK and probeOK and flagsOK and 1 or 0
+end
+
 -- Read-only offline analysis. Explicit local opt-in; never calls trade APIs.
 function TradeQueryClass:PollAIBuildAnalysis()
 	local now = os.time()
@@ -1373,6 +1470,11 @@ function TradeQueryClass:PollAIBuildAnalysis()
 					and bridgeResourceRank(badSustain) == 0 and 1 or 0
 			end)
 			if not fixtureOK then report.baseline.AIFixtureResourceTest = -1 end
+		end
+		if request.id == "jug-candidate-sort-fixture-20261130-01" then
+			report.baseline.AICandidateSortTest = -1
+			local fixtureOK = pcall(bridgeCandidateSortFixture, report.baseline)
+			if not fixtureOK then report.baseline.AICandidateSortTest = -1 end
 		end
 		local env = build.calcsTab.mainEnv
 		if env and env.aiSkillResources and env.player and env.player.activeSkillList then
@@ -1515,44 +1617,11 @@ function TradeQueryClass:RunAITradeRequest()
 						end
 					end
 				end
-				-- Keep invalid/unknown rows visible for diagnosis, but rank known
-				-- unusable replacements below checked and incomplete candidates.
-				local function validationRank(candidate)
-					local attr = candidate.stats.AttributeRequirementsMet
-					local mana = candidate.stats.MainSkillManaAffordable
-					local resist = candidate.stats.ElementalResistanceCapsMet
-					if attr == 0 or mana == 0 or resist == 0 then return 0 end
-					if attr == 1 and mana == 1 and resist == 1 then return 2 end
-					return 1
-				end
-				local function baseRank(a, b)
-					local ar, br = validationRank(a), validationRank(b)
-					if ar ~= br then return ar > br end
-					if a.score == b.score then return a.amount < b.amount end
-					return a.score > b.score
-				end
-				t_sort(report.candidates, baseRank)
-				-- Only probe the best eight fully valid rows to bound expensive native passes.
-				-- Others remain explicitly unknown; keep hard validation ahead of resource scenarios.
-				local probed = 0
-				for _, candidate in ipairs(report.candidates) do
-					candidate.stats.AIResourceProbeAttempted = 0
-					if probed < 8 and validationRank(candidate) == 2 then
-						probed = probed + 1
-						candidate.stats.AIResourceProbeAttempted = 1
-						local item = new("Item"):Item(candidate.itemText)
-						local override = { repSlotName = request.slot, repItem = item }
-						local output = calcFunc(override)
-						bridgeResourceProbe(buildAtStart, override, output, candidate.stats)
-					end
-					candidate.stats.AIResourceScenarioRank = bridgeResourceRank(candidate.stats)
-				end
-				t_sort(report.candidates, function(a, b)
-					local ar, br = validationRank(a), validationRank(b)
-					if ar ~= br then return ar > br end
-					local ra, rb = a.stats.AIResourceScenarioRank, b.stats.AIResourceScenarioRank
-					if ra ~= rb then return ra > rb end
-					return baseRank(a, b)
+				bridgeSortCandidates(report.candidates, function(candidate)
+					local item = new("Item"):Item(candidate.itemText)
+					local override = { repSlotName = request.slot, repItem = item }
+					local output = calcFunc(override)
+					bridgeResourceProbe(buildAtStart, override, output, candidate.stats)
 				end)
 			end)
 			if not ok then return finish("error", "candidate evaluation failed") end
