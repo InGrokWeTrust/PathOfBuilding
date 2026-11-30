@@ -1218,6 +1218,74 @@ local function bridgeSnapshot(output)
 	return result
 end
 
+-- Comprehensive character analysis is read-only and uses the native MAIN
+-- output displayed by PoB. Preserve the CALCULATOR baseline for comparisons.
+-- Keep finite numeric fields in the existing mailbox schema; absent stats are
+-- unknown, not zero. Do not toggle configuration, equipment or skill groups.
+local bridgeCharacterStats = {
+	"FullDPS", "FullDotDPS", "TotalDotDPS", "AverageDamage", "HitSpeed", "Accuracy",
+	"AccuracyHitChance", "CritMultiplier", "PreEffectiveCritChance", "DoubleDamageChance",
+	"TripleDamageChance", "ActionSpeedMod", "MovementSpeedMod", "EffectiveMovementSpeedMod",
+	"LifeReserved", "LifeReservedPercent", "ManaReserved", "ManaReservedPercent",
+	"EnergyShieldRecoveryCap", "Evasion", "Ward", "BlockChance", "BlockChanceMax",
+	"SpellBlockChance", "SpellBlockChanceMax", "EffectiveBlockChance",
+	"EffectiveSpellBlockChance", "EvadeChance", "SpellSuppressionChance",
+	"EffectiveSpellSuppressionChance", "SpellSuppressionEffect", "StunAvoidChance",
+	"FireMaximumHitTaken", "ColdMaximumHitTaken", "LightningMaximumHitTaken",
+	"SecondMinimalMaximumHitTaken", "LifeRegen", "NetLifeRegen", "LifeRegenRecovery",
+	"NetEnergyShieldRegen", "EnergyShieldRegenRecovery", "LifeLeechGainRate",
+	"LifeLeechRate", "MaxLifeLeechRate", "EnergyShieldLeechGainRate", "LifeOnBlock",
+	"EnergyShieldOnBlock", "PowerCharges", "PowerChargesMax", "FrenzyCharges",
+	"FrenzyChargesMax", "EnduranceCharges", "EnduranceChargesMax", "Rage",
+	"MaximumRage", "RageEffect", "InherentRageLossDelay",
+}
+local function bridgeCharacterSnapshot(build, baseline)
+	baseline.AICharacterSnapshotVersion = 1
+	baseline.AICharacterMainAvailable = 0
+	local tab = build.calcsTab
+	local env = tab.mainEnv
+	local output = env and env.player and env.player.output
+	if type(output) ~= "table" or output ~= tab.mainOutput then return end
+	local snapshot = bridgeSnapshot(output)
+	for _, key in ipairs(bridgeCharacterStats) do
+		local value = output[key]
+		if type(value) == "number" and value == value and math.abs(value) < math.huge then
+			snapshot[key] = value
+		end
+	end
+	local count = 0
+	for key, value in pairs(snapshot) do
+		baseline["AICharacterMain" .. key] = value
+		count = count + 1
+	end
+	baseline.AICharacterMainStatCount = count
+	baseline.AICharacterMainAvailable = 1
+	-- The native environment contains applied flask objects, including any
+	-- automatic conditional effects. This is not a measured in-game uptime.
+	if type(env.flasks) == "table" then
+		local active = 0
+		for _, applied in pairs(env.flasks) do
+			if applied then active = active + 1 end
+		end
+		baseline.AICharacterMainActiveFlaskCount = active
+	end
+	-- Compare, never assume the displayed and candidate calculation modes
+	-- are identical. Differences are surfaced, not treated as failed stats.
+	local compared, matched = 0, 0
+	for _, key in ipairs({ "CombinedDPS", "TotalDPS", "TotalEHP", "Life",
+		"Armour", "ManaUnreserved", "CritChance", "Speed", "Str", "Dex", "Int" }) do
+		local a, b = baseline[key], snapshot[key]
+		if type(a) == "number" and type(b) == "number" then
+			compared = compared + 1
+			if math.abs(a - b) <= 1e-6 * math.max(1, math.abs(a), math.abs(b)) then
+				matched = matched + 1
+			end
+		end
+	end
+	baseline.AICharacterMainComparedFields = compared
+	baseline.AICharacterMainMatchingFields = matched
+end
+
 -- Resource checks are advisory: sum of native rates is not a gameplay rotation.
 local function bridgeResourceProbe(build, override, mainOutput, stats)
 	local calcs = build.calcsTab.calcs
@@ -1392,6 +1460,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		assert(type(output) == "table" and type(output.Life) == "number", "missing baseline")
 		report.baseline = bridgeSnapshot(output)
 		report.baseline.CharacterLevel = build.characterLevel
+		bridgeCharacterSnapshot(build, report.baseline)
 		-- Exercise the same candidate probe offline without changing equipped gear.
 		bridgeResourceProbe(build, {}, output, report.baseline)
 		local slot = self.itemsTab.slots["Amulet"]
