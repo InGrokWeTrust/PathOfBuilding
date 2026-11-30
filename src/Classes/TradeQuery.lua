@@ -1560,10 +1560,10 @@ end
 local function bridgeCandidateSortFixture(stats)
 	local rows, expectedProbes = {}, { "burst", "sustain", "unknown", "goodCheap",
 		"goodDear", "goodLower", "badLower", "probeUnknown" }
-	local function add(id, score, amount, attr, mana, resist, scenario)
+	local function add(id, score, amount, attr, mana, resist, scenario, sockets)
 		t_insert(rows, { id = id, score = score, amount = amount, scenario = scenario,
 			stats = { AttributeRequirementsMet = attr, MainSkillManaAffordable = mana,
-				ElementalResistanceCapsMet = resist, AISocketRequirementsMet = 1 } })
+				ElementalResistanceCapsMet = resist, AISocketRequirementsMet = sockets == nil and 1 or sockets } })
 	end
 	add("invalidAttr", 1000, 1, 0, 1, 1)
 	add("unprobedLow", 10, 1, 1, 1, 1)
@@ -1576,6 +1576,8 @@ local function bridgeCandidateSortFixture(stats)
 	add("burst", 100, 1, 1, 1, 1, "burst")
 	add("unprobedHigh", 30, 1, 1, 1, 1)
 	add("invalidResist", 800, 1, 1, 1, 0)
+	add("invalidSockets", 700, 1, 1, 1, 1, nil, 0)
+	add("unknownSockets", 998, 1, 1, 1, 1, nil, -1)
 	add("goodCheap", 70, 2, 1, 1, 1, "good")
 	add("badLower", 50, 1, 1, 1, 1, "burst")
 	add("unknown", 80, 1, 1, 1, 1)
@@ -1591,7 +1593,7 @@ local function bridgeCandidateSortFixture(stats)
 	end)
 	local expected = { "goodCheap", "goodDear", "goodLower", "unknown",
 		"probeUnknown", "unprobedHigh", "unprobedLow", "burst", "sustain",
-		"badLower", "unknownHard", "invalidAttr", "invalidMana", "invalidResist" }
+		"badLower", "unknownHard", "unknownSockets", "invalidAttr", "invalidMana", "invalidResist", "invalidSockets" }
 	local orderOK, flagsOK = #rows == #expected, true
 	local probeSet = {}
 	for _, id in ipairs(expectedProbes) do probeSet[id] = true end
@@ -1751,7 +1753,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			end)
 			if not fixtureOK then report.baseline.AIFixtureResourceTest = -1 end
 		end
-		if request.id == "jug-candidate-sort-fixture-20261130-01" then
+		if request.id == "jug-candidate-sort-fixture-20261130-01" or request.id == "jug-socket-validation-20261130-01" then
 			report.baseline.AICandidateSortTest = -1
 			local fixtureOK = pcall(bridgeCandidateSortFixture, report.baseline)
 			if not fixtureOK then report.baseline.AICandidateSortTest = -1 end
@@ -1877,6 +1879,7 @@ function TradeQueryClass:RunAITradeRequest()
 			local ok = pcall(function()
 				local calcFunc, base = buildAtStart.calcsTab:GetMiscCalculator()
 				report.baseline = bridgeSnapshot(base)
+				bridgeSocketSnapshot(buildAtStart, report.baseline)
 				bridgeResourceProbe(buildAtStart, {}, base, report.baseline)
 				if queryId and queryId:match("^[%w_-]+$") then
 					report.searchUrl = self.tradeQueryRequests:buildUrl(self.hostName .. "trade/search", realm, league, queryId)
