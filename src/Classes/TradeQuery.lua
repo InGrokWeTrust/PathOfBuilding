@@ -1286,6 +1286,212 @@ local function bridgeCharacterSnapshot(build, baseline)
 	baseline.AICharacterMainMatchingFields = matched
 end
 
+-- Socket fit is a separate physical constraint; the native calculator can
+-- evaluate hypothetical gems even when the item cannot hold them.
+-- Tri-state: 1 fits, 0 does not fit, -1 incomplete information.
+local bridgeGemColours = { "R", "G", "B" }
+local function bridgeSocketFit(groups, item, explicitSockets)
+	local stats = { AISocketGroupsChecked = #groups, AISocketGemsRequired = 0,
+		AISocketCapacityMet = -1, AISocketLinksMet = -1, AISocketColoursMet = -1,
+		AISocketRequirementsMet = -1 }
+	for _, group in ipairs(groups) do
+		stats.AISocketGemsRequired = stats.AISocketGemsRequired + #group
+	end
+	if #groups == 0 then
+		stats.AISocketCapacityMet, stats.AISocketLinksMet, stats.AISocketColoursMet = 1, 1, 1
+		stats.AISocketRequirementsMet = 1
+		return stats
+	end
+	if not item or type(item.sockets) ~= "table" or explicitSockets == false
+		or #item.sockets > 12 or #groups > 12 then return stats end
+	local clusters, byId, available, unknown = {}, {}, 0, false
+	for _, socket in ipairs(item.sockets) do
+		local colour = socket.color
+		if colour == "R" or colour == "G" or colour == "B" or colour == "W" then
+			if type(socket.group) ~= "number" then return stats end
+			local cluster = byId[socket.group]
+			if not cluster then
+				cluster = {}
+				byId[socket.group] = cluster
+				t_insert(clusters, cluster)
+			end
+			t_insert(cluster, colour)
+			available = available + 1
+		elseif colour ~= "A" then unknown = true end
+	end
+	if unknown then return stats end
+	stats.AISocketGemsAvailable = available
+	stats.AISocketCapacityMet = available >= stats.AISocketGemsRequired and 1 or 0
+	if stats.AISocketCapacityMet == 0 then
+		stats.AISocketLinksMet, stats.AISocketColoursMet, stats.AISocketRequirementsMet = 0, 0, 0
+		return stats
+	end
+	-- Assign each configured group to a distinct physical linked cluster.
+	-- White and colour-independent sockets fit any ordinary gem. The bounded
+	-- matching does not mutate the item's sockets or the configured gem order.
+	local function fits(group, cluster, checkColours)
+		if #group > #cluster then return false end
+		if not checkColours or item.sockets.colourAlwaysMatches then return true end
+		local have, need = { R = 0, G = 0, B = 0, W = 0 }, { R = 0, G = 0, B = 0 }
+		for _, colour in ipairs(cluster) do have[colour] = have[colour] + 1 end
+		for _, colour in ipairs(group) do
+			if need[colour] == nil then return false end
+			need[colour] = need[colour] + 1
+		end
+		local deficit = 0
+		for colour, count in pairs(need) do deficit = deficit + math.max(0, count - have[colour]) end
+		return deficit <= have.W
+	end
+	local function matching(checkColours)
+		local assigned = {}
+		local function visit(index, seen)
+			for i, cluster in ipairs(clusters) do
+				if not seen[i] and fits(groups[index], cluster, checkColours) then
+					seen[i] = true
+					if not assigned[i] or visit(assigned[i], seen) then
+						assigned[i] = index
+						return true
+					end
+				end
+			end
+			return false
+		end
+		for i = 1, #groups do if not visit(i, {}) then return false end end
+		return true
+	end
+	stats.AISocketLinksMet = matching(false) and 1 or 0
+	local knownColours = true
+	for _, group in ipairs(groups) do
+		for _, colour in ipairs(group) do if colour == "?" then knownColours = false end end
+	end
+	if knownColours or item.sockets.colourAlwaysMatches then
+		stats.AISocketColoursMet = matching(true) and 1 or 0
+	end
+	if stats.AISocketLinksMet == 0 or stats.AISocketColoursMet == 0 then
+		stats.AISocketRequirementsMet = 0
+	elseif stats.AISocketLinksMet == 1 and stats.AISocketColoursMet == 1 then
+		stats.AISocketRequirementsMet = 1
+	end
+	return stats
+end
+
+local function bridgeSocketGroups(build)
+	local bySlot, unassigned = {}, 0
+	local env = build.calcsTab.mainEnv
+	local mainGroup = env and env.mainSocketGroup
+	for i, group in ipairs(build.skillsTab.socketGroupList) do
+		if not group.source and (i == mainGroup or (group.enabled and group.slotEnabled ~= false)) then
+			local colours = {}
+			for _, gem in ipairs(group.gemList) do
+				if gem.gemData then
+					local effect = gem.gemData.grantedEffect
+					t_insert(colours, effect and bridgeGemColours[effect.color] or "?")
+				elseif gem.enabled and gem.nameSpec and gem.nameSpec:match("%S") then
+					t_insert(colours, "?")
+				end
+			end
+			if #colours > 0 then
+				if group.slot then
+					local slotName = group.slot:gsub(" Swap", "")
+					bySlot[slotName] = bySlot[slotName] or {}
+					t_insert(bySlot[slotName], colours)
+				else unassigned = unassigned + 1 end
+			end
+		end
+	end
+	return bySlot, unassigned
+end
+
+local function bridgeSocketSnapshot(build, stats)
+	local bySlot, unassigned = bridgeSocketGroups(build)
+	local env = build.calcsTab.mainEnv
+	local items = env and env.player and env.player.itemList or {}
+	stats.AISocketValidationVersion = 1
+	stats.AISocketUnassignedGroups = unassigned
+	stats.AISocketSlotsChecked, stats.AISocketSlotsFailed, stats.AISocketSlotsUnknown = 0, 0, 0
+	stats.AISocketRequirementsMet = unassigned > 0 and -1 or 1
+	for slot, groups in pairs(bySlot) do
+		local fit = bridgeSocketFit(groups, items[slot])
+		stats.AISocketSlotsChecked = stats.AISocketSlotsChecked + 1
+		if fit.AISocketRequirementsMet == 0 then
+			stats.AISocketSlotsFailed = stats.AISocketSlotsFailed + 1
+			stats.AISocketRequirementsMet = 0
+		elseif fit.AISocketRequirementsMet == -1 then
+			stats.AISocketSlotsUnknown = stats.AISocketSlotsUnknown + 1
+			if stats.AISocketRequirementsMet ~= 0 then stats.AISocketRequirementsMet = -1 end
+		end
+		-- Only emit known slot names, not user-entered labels.
+		local prefix = ({ ["Weapon 1"] = "Weapon1", ["Weapon 2"] = "Weapon2",
+			["Body Armour"] = "BodyArmour", Helmet = "Helmet", Gloves = "Gloves",
+			Boots = "Boots", ["Ring 1"] = "Ring1", ["Ring 2"] = "Ring2",
+			Amulet = "Amulet", Belt = "Belt" })[slot]
+		if prefix then
+			for key, value in pairs(fit) do stats["AISocket" .. prefix .. key:sub(9)] = value end
+		end
+	end
+	-- Native effectList records supports actually applied to active skills.
+	-- Unused physical supports are advisory (not necessarily a broken build).
+	local applied, groupsSeen = {}, {}
+	for _, skill in ipairs(env and env.player and env.player.activeSkillList or {}) do
+		if skill.socketGroup then groupsSeen[skill.socketGroup] = true end
+		for _, effect in ipairs(skill.effectList or {}) do
+			if effect.grantedEffect and effect.grantedEffect.support and effect.srcInstance then
+				applied[effect.srcInstance] = true
+			end
+		end
+	end
+	stats.AISocketSupportsChecked, stats.AISocketSupportsApplied, stats.AISocketSupportsUnused = 0, 0, 0
+	for group in pairs(groupsSeen) do
+		if not group.source then
+			for _, gem in ipairs(group.gemList) do
+				if gem.enabled and gem.gemData and gem.gemData.grantedEffect.support then
+					stats.AISocketSupportsChecked = stats.AISocketSupportsChecked + 1
+					if applied[gem] then stats.AISocketSupportsApplied = stats.AISocketSupportsApplied + 1
+					else stats.AISocketSupportsUnused = stats.AISocketSupportsUnused + 1 end
+				end
+			end
+		end
+	end
+end
+
+local function bridgeSocketCandidate(build, slot, item, raw, stats)
+	local bySlot, unassigned = bridgeSocketGroups(build)
+	local fit = bridgeSocketFit(bySlot[slot] or {}, item, type(raw) == "string"
+		and (raw:match("^Sockets:") or raw:match("\nSockets:")) ~= nil)
+	-- Unassigned groups prevent a confident claim about a socketable replacement.
+	if unassigned > 0 and item.base and item.base.socketLimit and fit.AISocketRequirementsMet == 1 then
+		fit.AISocketRequirementsMet = -1
+	end
+	for key, value in pairs(fit) do stats[key] = value end
+end
+
+local function bridgeSocketFixture(stats)
+	local function item(colours, ids, any)
+		local sockets = { colourAlwaysMatches = any }
+		for i, colour in ipairs(colours) do sockets[i] = { color = colour, group = ids[i] } end
+		return { sockets = sockets }
+	end
+	local cases = {
+		{ { {"R","B","G"} }, item({"R","B","G"},{0,0,0}), true, 1 },
+		{ { {"R","B","G"} }, item({"R","B"},{0,0}), true, 0 },
+		{ { {"R","B","G"} }, item({"R","B","G"},{0,0,1}), true, 0 },
+		{ { {"R","B"} }, item({"R","G"},{0,0}), true, 0 },
+		{ { {"R","B"} }, item({"R","W"},{0,0}), true, 1 },
+		{ { {"R","B"} }, item({"R","G"},{0,0},true), true, 1 },
+		{ { {"R","B"} }, item({"R","A"},{0,1}), true, 0 },
+		{ { {"R"}, {"R","B"} }, item({"R","B","R"},{0,0,1}), true, 1 },
+		{ { {"R","B"} }, item({"R","B"},{0,0}), false, -1 },
+		{ { {"?"} }, item({"R"},{0}), true, -1 },
+	}
+	local passed = 0
+	for _, case in ipairs(cases) do
+		if bridgeSocketFit(case[1], case[2], case[3]).AISocketRequirementsMet == case[4] then passed = passed + 1 end
+	end
+	stats.AISocketFixtureCases = #cases
+	stats.AISocketFixturePassed = passed
+	stats.AISocketFixtureTest = passed == #cases and 1 or 0
+end
+
 -- Resource checks are advisory: sum of native rates is not a gameplay rotation.
 local function bridgeResourceProbe(build, override, mainOutput, stats)
 	local calcs = build.calcsTab.calcs
@@ -1315,8 +1521,9 @@ local function bridgeValidationRank(candidate)
 	local attr = candidate.stats.AttributeRequirementsMet
 	local mana = candidate.stats.MainSkillManaAffordable
 	local resist = candidate.stats.ElementalResistanceCapsMet
-	if attr == 0 or mana == 0 or resist == 0 then return 0 end
-	if attr == 1 and mana == 1 and resist == 1 then return 2 end
+	local sockets = candidate.stats.AISocketRequirementsMet
+	if attr == 0 or mana == 0 or resist == 0 or sockets == 0 then return 0 end
+	if attr == 1 and mana == 1 and resist == 1 and sockets == 1 then return 2 end
 	return 1
 end
 
@@ -1356,7 +1563,7 @@ local function bridgeCandidateSortFixture(stats)
 	local function add(id, score, amount, attr, mana, resist, scenario)
 		t_insert(rows, { id = id, score = score, amount = amount, scenario = scenario,
 			stats = { AttributeRequirementsMet = attr, MainSkillManaAffordable = mana,
-				ElementalResistanceCapsMet = resist } })
+				ElementalResistanceCapsMet = resist, AISocketRequirementsMet = 1 } })
 	end
 	add("invalidAttr", 1000, 1, 0, 1, 1)
 	add("unprobedLow", 10, 1, 1, 1, 1)
@@ -1461,6 +1668,10 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		report.baseline = bridgeSnapshot(output)
 		report.baseline.CharacterLevel = build.characterLevel
 		bridgeCharacterSnapshot(build, report.baseline)
+		bridgeSocketSnapshot(build, report.baseline)
+		if request.id == "jug-socket-validation-20261130-01" then
+			bridgeSocketFixture(report.baseline)
+		end
 		-- Exercise the same candidate probe offline without changing equipped gear.
 		bridgeResourceProbe(build, {}, output, report.baseline)
 		local slot = self.itemsTab.slots["Amulet"]
@@ -1680,6 +1891,7 @@ function TradeQueryClass:RunAITradeRequest()
 							itemText = entry.item_string, amount = entry.amount, currency = entry.currency,
 							stats = bridgeSnapshot(output),
 						}
+						bridgeSocketCandidate(buildAtStart, request.slot, item, entry.item_string, candidate.stats)
 						if type(score) == "number" and score == score and math.abs(score) < math.huge then
 							candidate.score = score
 							t_insert(report.candidates, candidate)
