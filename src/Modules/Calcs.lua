@@ -511,10 +511,8 @@ function calcs.getAIPassiveBaseline(build)
 	return nil
 end
 
--- Evaluate one ordinary passive using native hypothetical node overrides.
--- Additions are adjacent one-point scenarios, not proof of spare points.
--- Special nodes and removals with dependent allocations are deferred.
-function calcs.getAIPassiveNodeOutput(build, nodeId, action)
+-- Ordinary passive eligibility shared by single-node and path scenarios.
+local function aiPassiveNode(build, nodeId)
 	local spec = build.spec
 	local node = spec and type(nodeId) == "number" and spec.nodes[nodeId]
 	if not node or (node.type ~= "Normal" and node.type ~= "Notable")
@@ -526,6 +524,48 @@ function calcs.getAIPassiveNodeOutput(build, nodeId, action)
 	local mainEnv = build.calcsTab.mainEnv
 	if not mainEnv or not mainEnv.grantedPassives then return nil, 2 end
 	if mainEnv.grantedPassives[nodeId] then return nil, 1 end
+	return node
+end
+
+
+-- One isolated native calculation for the entire override, never a sum of deltas.
+local function aiPassiveOutput(build, override)
+	local priorCache = GlobalCache.cachedData["CALCULATOR"]
+	local ok, output = pcall(function()
+		GlobalCache.cachedData["CALCULATOR"] = {}
+		local env, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = calcs.initEnv(build, "CALCULATOR", override)
+		local function applied()
+			for node in pairs(override.addNodes or {}) do
+				if not env.allocNodes[node.id] then return false end
+			end
+			for node in pairs(override.removeNodes or {}) do
+				if env.allocNodes[node.id] then return false end
+			end
+			return true
+		end
+		if not applied() then return nil end
+		env.triggerSourceCache = {}
+		if calcs.perform(env) == false or not applied() then return nil end
+		local full = calcs.calcFullDPS(build, "CALCULATOR", override, {
+			cachedPlayerDB = cachedPlayerDB, cachedEnemyDB = cachedEnemyDB,
+			cachedMinionDB = cachedMinionDB, env = nil, triggerSourceCache = env.triggerSourceCache,
+		})
+		if #full.skills > 0 then
+			env.player.output.SkillDPS = full.skills
+			env.player.output.FullDPS = full.combinedDPS
+			env.player.output.FullDotDPS = full.TotalDotDPS
+		end
+		return env.player.output
+	end)
+	GlobalCache.cachedData["CALCULATOR"] = priorCache
+	if ok and type(output) == "table" and type(output.Life) == "number" then return output end
+	return nil, 5
+end
+
+-- Evaluate one ordinary passive. Point availability is checked separately.
+function calcs.getAIPassiveNodeOutput(build, nodeId, action)
+	local node, reason = aiPassiveNode(build, nodeId)
+	if not node then return nil, reason end
 	local override
 	if action == "add" then
 		if node.alloc or not node.path or node.pathDist ~= 1 then return nil, 3 end
@@ -546,27 +586,58 @@ function calcs.getAIPassiveNodeOutput(build, nodeId, action)
 	else
 		return nil, 4
 	end
-	local priorCache = GlobalCache.cachedData["CALCULATOR"]
-	local ok, output = pcall(function()
-		GlobalCache.cachedData["CALCULATOR"] = {}
-		local env, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = calcs.initEnv(build, "CALCULATOR", override)
-		if (env.allocNodes[nodeId] ~= nil) ~= (action == "add") then return nil end
-		env.triggerSourceCache = {}
-		if calcs.perform(env) == false then return nil end
-		local full = calcs.calcFullDPS(build, "CALCULATOR", override, {
-			cachedPlayerDB = cachedPlayerDB, cachedEnemyDB = cachedEnemyDB,
-			cachedMinionDB = cachedMinionDB, env = nil, triggerSourceCache = env.triggerSourceCache,
-		})
-		if #full.skills > 0 then
-			env.player.output.SkillDPS = full.skills
-			env.player.output.FullDPS = full.combinedDPS
-			env.player.output.FullDotDPS = full.TotalDotDPS
+	return aiPassiveOutput(build, override)
+end
+
+-- Resolve the native shortest allocation path. Only ordinary main-tree
+-- additions are supported here; the path is hypothetical, not a point budget.
+function calcs.getAIPassivePathOverride(build, nodeId)
+	local target, reason = aiPassiveNode(build, nodeId)
+	if not target then return nil, reason end
+	if target.alloc or type(target.path) ~= "table" or type(target.pathDist) ~= "number"
+		or target.pathDist < 1 or target.pathDist > 6 then return nil, 3 end
+	local additions, count = {}, 0
+	for _, node in ipairs(target.path) do
+		if not node.alloc then
+			if aiPassiveNode(build, node.id) ~= node or additions[node] then return nil, 1 end
+			additions[node], count = true, count + 1
+			if count > 6 then return nil, 3 end
 		end
-		return env.player.output
-	end)
-	GlobalCache.cachedData["CALCULATOR"] = priorCache
-	if ok and type(output) == "table" and type(output.Life) == "number" then return output end
-	return nil, 5
+	end
+	if not additions[target] or count ~= target.pathDist then return nil, 3 end
+	-- Verify every proposed node can reach a connected allocated main-tree
+	-- node through the proposed set, without relying on unallocated shortcuts.
+	local reached, queue = {}, {}
+	for node in pairs(additions) do
+		for _, other in ipairs(node.linked) do
+			if other.alloc and other.connectedToStart and not other.ascendancyName
+				and other.type ~= "Mastery" and other.type ~= "AscendClassStart" then
+				reached[node] = true
+				queue[#queue + 1] = node
+				break
+			end
+		end
+	end
+	local index = 1
+	while index <= #queue do
+		for _, other in ipairs(queue[index].linked) do
+			if additions[other] and not reached[other] then
+				reached[other] = true
+				queue[#queue + 1] = other
+			end
+		end
+		index = index + 1
+	end
+	if #queue ~= count then return nil, 3 end
+	return { addNodes = additions }, count
+end
+
+function calcs.getAIPassivePathOutput(build, nodeId)
+	local override, count = calcs.getAIPassivePathOverride(build, nodeId)
+	if not override then return nil, count end
+	local output, reason = aiPassiveOutput(build, override)
+	if not output then return nil, reason end
+	return output, count
 end
 
 function calcs.getAIResourceProbe(build, override, expectedMain)
