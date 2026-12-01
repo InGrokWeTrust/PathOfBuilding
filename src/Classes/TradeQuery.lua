@@ -2309,6 +2309,108 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIPassivePathErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
+		if request.id == "jug-passive-budget-20261201-01" then
+			local stats, spec, calcs = report.baseline, build.spec, build.calcsTab.calcs
+			stats.AIPassiveBudgetTest = -1
+			local fixtureOK, fixtureError = pcall(function()
+				local ids, original = {}, {}
+				for id in pairs(spec.nodes) do ids[#ids + 1] = id end
+				for id, node in pairs(spec.allocNodes) do original[id] = node end
+				table.sort(ids)
+				local used, ceiling = spec:CountAllocNodes(), build:GetAIPassivePointCeiling()
+				stats.AIPassiveBudgetUsed, stats.AIPassiveBudgetCeiling = used, ceiling
+				assert(ceiling and ceiling >= used, "point ceiling unavailable")
+				local remove, add, disconnected, dependent
+				for _, id in ipairs(ids) do
+					local node = spec.nodes[id]
+					if node.alloc then
+						local override, reason = calcs.getAIPassiveChangeOverride(build, {}, {id}, 0, 1)
+						if override then remove = remove or id
+						elseif reason == 14 and node.depends and #node.depends > 1 then dependent = dependent or id end
+					end
+				end
+				if not remove then stats.AIPassiveBudgetTest = 0; return end
+				for _, id in ipairs(ids) do
+					local node = spec.nodes[id]
+					if not node.alloc then
+						if not add and node.pathDist == 1 then
+							if calcs.getAIPassiveChangeOverride(build, {id}, {remove}, 0, 1) then add = id end
+						elseif not disconnected and node.pathDist == 2 then
+							local path = calcs.getAIPassivePathOverride(build, id)
+							if path then
+								local _, reason = calcs.getAIPassiveChangeOverride(build, {id}, {remove}, 0, 1)
+								if reason == 14 then disconnected = id end
+							end
+						end
+					end
+				end
+				if not add then stats.AIPassiveBudgetTest = 0; return end
+				stats.AIPassiveBudgetAddId, stats.AIPassiveBudgetRemoveId = add, remove
+				local passed, checked = 0, 0
+				local function check(value)
+					checked = checked + 1
+					if value then passed = passed + 1 end
+				end
+				local function rejection(adds, removes, free, refunds, expected)
+					local override, reason = calcs.getAIPassiveChangeOverride(build, adds, removes, free, refunds)
+					check(not override and reason == expected)
+				end
+				rejection({add}, {}, 0, 0, 13)
+				rejection({}, {remove}, 0, 0, 13)
+				rejection({add, add}, {}, 0, 0, 11)
+				rejection({add}, {add}, 0, 1, 11)
+				rejection({-1}, {}, 0, 0, 11)
+				rejection({}, {}, 0, 0, 11)
+				rejection({add}, {remove}, -1, 1, 10)
+				rejection({add}, {remove}, 0, 7, 10)
+				rejection({[2] = add}, {remove}, 0, 1, 11)
+				rejection({add, add, add, add, add, add, add}, {}, 0, 0, 11)
+				if ceiling - used < 6 then
+					rejection({add}, {}, ceiling - used + 1, 0, 13)
+				end
+				if disconnected then rejection({disconnected}, {remove}, 0, 1, 14)
+				else check(false) end
+				if dependent then rejection({}, {dependent}, 0, 1, 14)
+				else check(false) end
+				local refundOnly, refundDetails = calcs.getAIPassiveChangeOverride(build, {}, {remove}, 0, 1)
+				check(refundOnly and refundDetails.pointsAfter == used - 1 and refundDetails.refundsRequired == 1)
+				local actual, details, override = calcs.getAIPassiveChangeOutput(build, {add}, {remove}, 0, 1)
+				assert(actual, "mixed passive calculation unavailable")
+				check(details.pointsAfter == used and details.pointsAdded == 1 and details.refundsRequired == 1)
+				stats.AIPassiveBudgetPointsAfter = details.pointsAfter
+				stats.AIPassiveBudgetRefunds = details.refundsRequired
+				stats.AIPassiveBudgetMixedDPS = actual.CombinedDPS
+				local calcFunc = build.calcsTab:GetMiscCalculator()
+				local expected = calcFunc({ addNodes = { [spec.nodes[add]] = true }, removeNodes = { [spec.nodes[remove]] = true } })
+				local function compare(a, b, prefix)
+					local fields, matches = 0, 0
+					for _, key in ipairs({"Life","Mana","ManaUnreserved","Str","Dex","Int","CombinedDPS","TotalEHP","Armour","FireResist","ColdResist","LightningResist","ChaosResist"}) do
+						if type(a[key]) == "number" and type(b[key]) == "number" then
+							fields = fields + 1
+							if math.abs(a[key] - b[key]) <= 1e-6 * math.max(1, math.abs(a[key]), math.abs(b[key])) then matches = matches + 1 end
+						end
+					end
+					stats[prefix .. "Fields"], stats[prefix .. "Matches"] = fields, matches
+					return fields == 13 and matches == fields
+				end
+				check(compare(actual, expected, "AIPassiveBudgetMixed"))
+				local unchanged = build.spec == spec and spec:CountAllocNodes() == used
+				for id, node in pairs(spec.nodes) do
+					if (not not node.alloc) ~= (original[id] ~= nil) or spec.allocNodes[id] ~= original[id] then unchanged = false end
+				end
+				for id, node in pairs(original) do if spec.allocNodes[id] ~= node then unchanged = false end end
+				stats.AIPassiveBudgetUnchanged = unchanged and 1 or 0
+				check(unchanged)
+				local after = calcs.getAIPassiveBaseline(build)
+				check(after and compare(after, output, "AIPassiveBudgetBaseline"))
+				stats.AIPassiveBudgetChecks, stats.AIPassiveBudgetPassed = checked, passed
+				stats.AIPassiveBudgetTest = checked == passed and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIPassiveBudgetTest = -1
+				stats.AIPassiveBudgetErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
 		if request.id == "jug-socket-validation-20261130-01" then
 			bridgeSocketFixture(report.baseline)
 		end
