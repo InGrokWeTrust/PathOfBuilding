@@ -2232,6 +2232,83 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			end)
 			if not fixtureOK then stats.AIPassiveSingleTest = -1 end
 		end
+		if request.id == "jug-passive-path-20261201-01" then
+			local stats, spec, calcs = report.baseline, build.spec, build.calcsTab.calcs
+			stats.AIPassivePathTest = -1
+			local fixtureOK, fixtureError = pcall(function()
+				local original, ids, targets = {}, {}, {}
+				for id, node in pairs(spec.allocNodes) do original[id] = node end
+				for id in pairs(spec.nodes) do ids[#ids + 1] = id end
+				table.sort(ids)
+				local allocated, distant
+				for _, id in ipairs(ids) do
+					local node = spec.nodes[id]
+					if node.alloc then allocated = allocated or id end
+					if not node.alloc and node.pathDist and node.pathDist > 6 then distant = distant or id end
+					if not node.alloc and node.pathDist and node.pathDist >= 1 and node.pathDist <= 3 and not targets[node.pathDist] then
+						local override, count = calcs.getAIPassivePathOverride(build, id)
+						if override and count == node.pathDist then targets[count] = id end
+					end
+				end
+				local function compare(actual, expected, prefix)
+					local checked, matches = 0, 0
+					for _, key in ipairs({"Life","Mana","ManaUnreserved","Str","Dex","Int","CombinedDPS","TotalEHP","Armour","FireResist","ColdResist","LightningResist","ChaosResist"}) do
+						if type(actual[key]) == "number" and type(expected[key]) == "number" then
+							checked = checked + 1
+							if math.abs(actual[key] - expected[key]) <= 1e-6 * math.max(1, math.abs(actual[key]), math.abs(expected[key])) then matches = matches + 1 end
+						end
+					end
+					stats[prefix .. "Fields"], stats[prefix .. "Matches"] = checked, matches
+					return checked == 13 and matches == checked
+				end
+				local allMatch = true
+				for size = 1, 3 do
+					local id, prefix = targets[size], "AIPassivePath" .. size
+					if id then
+						local actual, count = calcs.getAIPassivePathOutput(build, id)
+						assert(actual, "path calculation unavailable")
+						local nodes = {}
+						for _, node in ipairs(spec.nodes[id].path) do
+							if not node.alloc then nodes[node] = true end
+						end
+						local calcFunc = build.calcsTab:GetMiscCalculator()
+						local expected = calcFunc({ addNodes = nodes })
+						stats[prefix .. "NodeId"], stats[prefix .. "Points"] = id, count
+						stats[prefix .. "DPS"] = actual.CombinedDPS
+						stats[prefix .. "Life"] = actual.Life
+						local matches = compare(actual, expected, prefix)
+						allMatch = allMatch and matches and count == size
+						if size == 1 then
+							local single = calcs.getAIPassiveNodeOutput(build, id, "add")
+							local regression = single and compare(actual, single, "AIPassivePathSingle")
+							stats.AIPassivePathSingleRegression = regression and 1 or 0
+							allMatch = allMatch and regression
+						end
+					else
+						allMatch = false
+					end
+				end
+				local rejected = calcs.getAIPassivePathOverride(build, -1) == nil
+					and allocated and calcs.getAIPassivePathOverride(build, allocated) == nil
+					and distant and calcs.getAIPassivePathOverride(build, distant) == nil
+				stats.AIPassivePathRejected = rejected and 1 or 0
+				local unchanged = build.spec == spec
+				for id, node in pairs(spec.nodes) do
+					if (not not node.alloc) ~= (original[id] ~= nil) or spec.allocNodes[id] ~= original[id] then unchanged = false end
+				end
+				for id, node in pairs(original) do
+					if spec.allocNodes[id] ~= node then unchanged = false end
+				end
+				stats.AIPassivePathUnchanged = unchanged and 1 or 0
+				local after = calcs.getAIPassiveBaseline(build)
+				local baselineOK = after and compare(after, output, "AIPassivePathBaseline")
+				stats.AIPassivePathTest = allMatch and rejected and unchanged and baselineOK and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIPassivePathTest = -1
+				stats.AIPassivePathErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
 		if request.id == "jug-socket-validation-20261130-01" then
 			bridgeSocketFixture(report.baseline)
 		end
