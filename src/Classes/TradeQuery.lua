@@ -1958,6 +1958,123 @@ local function bridgeCombinationRankingFixture(build, baseline, stats)
 		and ranked and probed == 3 and stats.AICombinationRankingResourceComplete == 1) and 1 or 0
 end
 
+-- General offline requests contain explicit candidate combinations, never
+-- trade queries. Keep the same tight bounds as the private mailbox.
+local bridgeCombinationSlots = { ["Weapon 1"] = true, ["Weapon 2"] = true,
+	Amulet = true, Belt = true, ["Ring 1"] = true, ["Ring 2"] = true,
+	Helmet = true, Gloves = true, Boots = true, ["Body Armour"] = true }
+local function bridgeExactFields(row, keys)
+	if type(row) ~= "table" then return false end
+	for key in pairs(row) do if not keys[key] then return false end end
+	for key in pairs(keys) do if row[key] == nil then return false end end
+	return true
+end
+local function bridgeArraySize(rows, min, max)
+	if type(rows) ~= "table" or #rows < min or #rows > max then return false end
+	local count = 0
+	for key in pairs(rows) do
+		if type(key) ~= "number" or key % 1 ~= 0 or key < 1 or key > #rows then return false end
+		count = count + 1
+	end
+	return count == #rows
+end
+local function bridgeCombinationRequestValid(request)
+	if not bridgeExactFields(request, { version = true, kind = true, id = true,
+		league = true, maxChaos = true, combinations = true }) then return false end
+	local budget = request.maxChaos
+	if type(budget) ~= "number" or budget ~= budget or budget < 1 or budget > 10000
+		or budget % 1 ~= 0 or not bridgeArraySize(request.combinations, 1, 8) then return false end
+	local seen = {}
+	for _, row in ipairs(request.combinations) do
+		if not bridgeExactFields(row, { id = true, items = true }) or type(row.id) ~= "string"
+			or #row.id < 1 or #row.id > 64 or not row.id:match("^[%w_-]+$")
+			or seen[row.id] or not bridgeArraySize(row.items, 2, 3) then return false end
+		seen[row.id] = true
+		local slots, total = {}, 0
+		for _, item in ipairs(row.items) do
+			if type(item) ~= "table" then return false end
+			local equipped = item.equipped ~= nil
+			local fields = equipped and { slot = true, amount = true, equipped = true }
+				or { slot = true, amount = true, itemText = true }
+			if not bridgeExactFields(item, fields) or type(item.slot) ~= "string"
+				or not bridgeCombinationSlots[item.slot] or slots[item.slot]
+				or type(item.amount) ~= "number" or item.amount ~= item.amount
+				or item.amount < 0 or item.amount > budget then return false end
+			slots[item.slot] = true
+			if equipped then
+				if item.equipped ~= true or item.amount ~= 0 then return false end
+			elseif type(item.itemText) ~= "string" or #item.itemText < 1
+				or #item.itemText > 4096 or item.itemText:find("%z") or item.amount <= 0 then return false end
+			total = total + item.amount
+		end
+		if total > budget then return false end
+	end
+	return true
+end
+
+local function bridgeProcessCombinationRequest(build, output, request, report)
+	local tab = build.itemsTab
+	local setAtStart = tab.activeItemSet
+	local suffix = setAtStart.useSecondWeaponSet and " Swap" or ""
+	local before = {}
+	for name, slot in pairs(tab.slots) do
+		before[name] = { slot = slot, id = slot.selItemId, item = tab.items[slot.selItemId] }
+	end
+	local baseline = bridgeSnapshot(output)
+	baseline.CharacterLevel = build.characterLevel
+	bridgeSocketSnapshot(build, baseline)
+	bridgeResourceProbe(build, {}, output, baseline)
+	bridgeRecoverySnapshot(output, baseline)
+	local evaluated, rejected = {}, {}
+	for _, row in ipairs(request.combinations) do
+		local total = 0
+		for _, input in ipairs(row.items) do total = total + input.amount end
+		local ok, candidate = pcall(function()
+			local replacements, evidence = {}, {}
+			for _, input in ipairs(row.items) do
+				local slot = input.slot
+				local actual = (slot == "Weapon 1" or slot == "Weapon 2") and slot .. suffix or slot
+				local original = before[actual]
+				if not original then return nil end
+				local item
+				if input.equipped then
+					item = original.item
+					evidence[slot] = true
+				else
+					item = new("Item"):Item(input.itemText)
+					evidence[slot] = (input.itemText:match("^Sockets:") or input.itemText:match("\nSockets:")) ~= nil
+				end
+				if not item or not item.base then return nil end
+				replacements[slot] = item
+			end
+			return bridgeEvaluateCombination(build, output, replacements, evidence, total)
+		end)
+		if ok and candidate then
+			candidate.id = row.id
+			t_insert(evaluated, candidate)
+		else
+			t_insert(rejected, { id = row.id, amount = total, status = "rejected", reason = "combination unavailable" })
+		end
+	end
+	bridgeRankCombinations(build, evaluated)
+	local unchanged = tab.activeItemSet == setAtStart
+	for name, original in pairs(before) do
+		local slot = tab.slots[name]
+		if slot ~= original.slot or slot.selItemId ~= original.id
+			or tab.items[slot.selItemId] ~= original.item then unchanged = false end
+	end
+	for name in pairs(tab.slots) do if not before[name] then unchanged = false end end
+	assert(unchanged, "combination equipment changed")
+	baseline.AICombinationEquipmentUnchanged = 1
+	report.baseline = baseline
+	report.combinations = setmetatable({}, { __jsontype = "array" })
+	for _, row in ipairs(evaluated) do
+		t_insert(report.combinations, { id = row.id, amount = row.amount, status = "evaluated",
+			score = row.score, validationRank = bridgeValidationRank(row), stats = row.stats })
+	end
+	for _, row in ipairs(rejected) do t_insert(report.combinations, row) end
+end
+
 function TradeQueryClass:PollAIBuildAnalysis()
 	local now = os.time()
 	if self.aiAnalysisPollAt and now >= self.aiAnalysisPollAt and now - self.aiAnalysisPollAt < 5 then return end
@@ -1990,12 +2107,16 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	file:close()
 	if not raw or #raw > 16384 then state("Rejected: request size"); return end
 	local ok, request = pcall(dkjson.decode, raw)
-	if not ok or type(request) ~= "table" or request.version ~= 1 or request.kind ~= "analysis"
+	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination")
 		or type(request.id) ~= "string" or #request.id < 1 or #request.id > 64
 		or not request.id:match("^[%w_-]+$") or type(request.league) ~= "string"
 		or #request.league < 1 or #request.league > 100 then state("Waiting: request is not a valid offline analysis"); return end
-	for key in pairs(request) do
-		if key ~= "version" and key ~= "kind" and key ~= "id" and key ~= "league" then state("Rejected: unexpected request field"); return end
+	if request.kind == "combination" then
+		if not bridgeCombinationRequestValid(request) then state("Rejected: invalid combination request"); return end
+	else
+		for key in pairs(request) do
+			if key ~= "version" and key ~= "kind" and key ~= "id" and key ~= "league" then state("Rejected: unexpected request field"); return end
+		end
 	end
 	local path = dir .. "result-" .. request.id .. ".json"
 	local existing = io.open(path, "r")
@@ -2005,10 +2126,14 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		state("Waiting: build calculations not ready"); return
 	end
 	state("Calculating: " .. request.id)
-	local report = { version = 1, kind = "analysis", id = request.id, league = request.league, generatedAt = now }
+	local report = { version = 1, kind = request.kind, id = request.id, league = request.league, generatedAt = now }
 	local success, calcError = pcall(function()
 		local _, output = build.calcsTab:GetMiscCalculator()
 		assert(type(output) == "table" and type(output.Life) == "number", "missing baseline")
+		if request.kind == "combination" then
+			bridgeProcessCombinationRequest(build, output, request, report)
+			return
+		end
 		report.baseline = bridgeSnapshot(output)
 		report.baseline.CharacterLevel = build.characterLevel
 		bridgeCharacterSnapshot(build, report.baseline)
@@ -2160,7 +2285,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		report.status = "ok"
 	else
 		state("Calculation error: " .. tostring(calcError))
-		report.baseline, report.skills, report.skillCount = nil, nil, nil
+		report.baseline, report.skills, report.skillCount, report.combinations = nil, nil, nil, nil
 		report.status, report.reason = "error", "offline calculation unavailable"
 	end
 	local encodedOk, encoded = pcall(dkjson.encode, report, { indent = true })
