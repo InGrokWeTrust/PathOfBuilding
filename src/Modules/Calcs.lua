@@ -532,7 +532,7 @@ end
 local function aiPassiveOutput(build, override)
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
 	local phase = 51
-	local ok, output, extra = pcall(function()
+	local ok, output, extra, native = pcall(function()
 		GlobalCache.cachedData["CALCULATOR"] = {}
 		local env, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = calcs.initEnv(build, "CALCULATOR", override)
 		phase = 52
@@ -564,10 +564,13 @@ local function aiPassiveOutput(build, override)
 			env.player.output.FullDotDPS = full.TotalDotDPS
 		end
 		phase = 57
-		return env.player.output, extra
+		return env.player.output, extra, {
+			effectiveItems = env.player.itemList, mainSkill = env.player.mainSkill,
+			activeSkills = env.player.activeSkillList,
+		}
 	end)
 	GlobalCache.cachedData["CALCULATOR"] = priorCache
-	if ok and type(output) == "table" and type(output.Life) == "number" then return output, nil, extra end
+	if ok and type(output) == "table" and type(output.Life) == "number" then return output, nil, extra, native end
 	return nil, 5, phase, not ok and (tonumber(tostring(output):match(":(%d+):")) or 0) or 0
 end
 
@@ -733,8 +736,8 @@ end
 function calcs.getAIPassiveChangeOutput(build, addIds, removeIds, confirmedFree, refundBudget)
 	local override, details = calcs.getAIPassiveChangeOverride(build, addIds, removeIds, confirmedFree, refundBudget)
 	if not override then return nil, details end
-	local output, reason, extraOrPhase, errorLine = aiPassiveOutput(build, override)
-	if not output then return nil, reason, extraOrPhase, errorLine end
+	local output, reason, extraOrPhase, nativeOrErrorLine = aiPassiveOutput(build, override)
+	if not output then return nil, reason, extraOrPhase, nativeOrErrorLine end
 	-- CALCULATOR output can omit ExtraPoints. Compare native modifiers
 	-- instead, while cross-checking the MAIN output used for the ceiling.
 	local baselineExtra = build.calcsTab.mainOutput.ExtraPoints or 0
@@ -754,6 +757,7 @@ function calcs.getAIPassiveChangeOutput(build, addIds, removeIds, confirmedFree,
 	end
 	details.baselineNativeExtra = baselineNativeExtra
 	details.candidateNativeExtra = candidateNativeExtra
+	details.native = nativeOrErrorLine
 	return output, details, override
 end
 
