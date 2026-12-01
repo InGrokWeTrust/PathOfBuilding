@@ -95,7 +95,7 @@ def snapshot(root, commit, state, failures):
         request_mtime = request_path.stat().st_mtime
         result["requestAgeSeconds"] = min(max(0, int(time.time() - request_mtime)), 31536000)
         status_path = root / "analysis-status.txt"
-        if job.get("kind") != "analysis":
+        if job.get("kind") not in {"analysis", "combination"}:
             result["pobState"] = "manual_trade"
         else:
             status_mtime = status_path.stat().st_mtime
