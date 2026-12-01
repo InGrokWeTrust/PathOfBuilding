@@ -511,6 +511,64 @@ function calcs.getAIPassiveBaseline(build)
 	return nil
 end
 
+-- Evaluate one ordinary passive using native hypothetical node overrides.
+-- Additions are adjacent one-point scenarios, not proof of spare points.
+-- Special nodes and removals with dependent allocations are deferred.
+function calcs.getAIPassiveNodeOutput(build, nodeId, action)
+	local spec = build.spec
+	local node = spec and type(nodeId) == "number" and spec.nodes[nodeId]
+	if not node or (node.type ~= "Normal" and node.type ~= "Notable")
+		or node.ascendancyName or node.isProxy or node.isMultipleChoiceOption
+		or node.expansionJewel or node.isJewelSocket or node.conqueredBy
+		or not spec.tree.nodes[nodeId] or #(node.intuitiveLeapLikesAffecting or {}) > 0 then
+		return nil, 1
+	end
+	local mainEnv = build.calcsTab.mainEnv
+	if not mainEnv or not mainEnv.grantedPassives then return nil, 2 end
+	if mainEnv.grantedPassives[nodeId] then return nil, 1 end
+	local override
+	if action == "add" then
+		if node.alloc or not node.path or node.pathDist ~= 1 then return nil, 3 end
+		local adjacent = false
+		for _, other in ipairs(node.linked) do
+			if other.alloc and not other.ascendancyName and other.connectedToStart then adjacent = true end
+		end
+		if not adjacent then return nil, 3 end
+		for _, other in ipairs(node.path) do
+			if other ~= node and not other.alloc then return nil, 3 end
+		end
+		override = { addNodes = { [node] = true } }
+	elseif action == "remove" then
+		if not node.alloc or not node.depends or #node.depends ~= 1 or node.depends[1] ~= node then
+			return nil, 3
+		end
+		override = { removeNodes = { [node] = true } }
+	else
+		return nil, 4
+	end
+	local priorCache = GlobalCache.cachedData["CALCULATOR"]
+	local ok, output = pcall(function()
+		GlobalCache.cachedData["CALCULATOR"] = {}
+		local env, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = calcs.initEnv(build, "CALCULATOR", override)
+		if (env.allocNodes[nodeId] ~= nil) ~= (action == "add") then return nil end
+		env.triggerSourceCache = {}
+		if calcs.perform(env) == false then return nil end
+		local full = calcs.calcFullDPS(build, "CALCULATOR", override, {
+			cachedPlayerDB = cachedPlayerDB, cachedEnemyDB = cachedEnemyDB,
+			cachedMinionDB = cachedMinionDB, env = nil, triggerSourceCache = env.triggerSourceCache,
+		})
+		if #full.skills > 0 then
+			env.player.output.SkillDPS = full.skills
+			env.player.output.FullDPS = full.combinedDPS
+			env.player.output.FullDotDPS = full.TotalDotDPS
+		end
+		return env.player.output
+	end)
+	GlobalCache.cachedData["CALCULATOR"] = priorCache
+	if ok and type(output) == "table" and type(output.Life) == "number" then return output end
+	return nil, 5
+end
+
 function calcs.getAIResourceProbe(build, override, expectedMain)
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
 	local ok, result = pcall(function()
