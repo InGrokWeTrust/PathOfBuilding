@@ -76,7 +76,7 @@ def read_remote(path, branch, limit):
         raise BridgeError("Invalid remote JSON.") from None
 
 def finite_number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    return type(value) in (int, float) and -1e308 <= value <= 1e308 and math.isfinite(value)
 
 
 def validate_combination_request(job, league, budget):
