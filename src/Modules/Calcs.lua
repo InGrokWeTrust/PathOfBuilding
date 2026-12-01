@@ -421,7 +421,7 @@ function calcs.isAIWeaponPairValid(weaponInfo, mainHand, offHand)
 	local offType = offHand.type
 	local offInfo = weaponInfo[offType]
 	if mainType == "Bow" then return offType == "Quiver" end
-	if mainType == "None" then return offType == "Shield" or (offInfo and offInfo.oneHand == true) or false end
+	if mainType == "None" then return offType == "Shield" or (offInfo and offInfo.oneHand) or false end
 	local mainInfo = weaponInfo[mainType]
 	if not mainInfo or not mainInfo.oneHand then return false end
 	return offType == "Shield" or (offInfo and offInfo.oneHand
