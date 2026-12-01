@@ -137,10 +137,10 @@ def validate_combination_request(job, league, budget):
 
 
 def validate_passive_request(job, league):
-    if set(job) != {"version", "kind", "id", "league", "expectedLevel", "expectedPointsUsed",
+    if not isinstance(job, dict) or set(job) != {"version", "kind", "id", "league", "expectedLevel", "expectedPointsUsed",
                     "confirmedFree", "refundBudget", "candidates"}:
         raise BridgeError("Invalid passive request fields.")
-    if type(job["version"]) is not int or job["version"] != 1 or job["league"] != league:
+    if type(job["version"]) is not int or job["version"] != 1 or job["kind"] != "passive" or job["league"] != league:
         raise BridgeError("Invalid passive version or league.")
     if not isinstance(job["id"], str) or not ID.fullmatch(job["id"]):
         raise BridgeError("Invalid passive request ID.")
@@ -334,8 +334,8 @@ def validate_passive_report(report, job):
     if (type(used) is not int or used != job["expectedPointsUsed"] or
             type(ceiling) is not int or not used <= ceiling <= 300 or
             job["confirmedFree"] > ceiling - used or
-            baseline.get("CharacterLevel") != job["expectedLevel"] or
-            baseline.get("AIPassivePreservationCategories") != 7):
+            type(baseline.get("CharacterLevel")) is not int or baseline["CharacterLevel"] != job["expectedLevel"] or
+            type(baseline.get("AIPassivePreservationCategories")) is not int or baseline["AIPassivePreservationCategories"] != 7):
         raise BridgeError("Passive baseline or preservation mismatch.")
     expected = {r["id"]: (len(r["add"]), len(r["remove"])) for r in job["candidates"]}
     expected["reference"] = (0, 0)
@@ -344,6 +344,11 @@ def validate_passive_report(report, job):
         raise BridgeError("Invalid passive result count.")
     seen, rejected, rank = set(), False, 0
     previous_key = None
+    evaluated = []
+    reference = None
+    hard_fields = ("AttributeRequirementsMet", "ElementalResistanceCapsMet", "MainSkillManaAffordable",
+                   "AISocketRequirementsMet", "AIPassiveItemsMet", "AIPassiveSkillsMet",
+                   "AIPassiveMainSkillMet", "AIPassiveMainLifeAffordable")
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("id"), str):
             raise BridgeError("Invalid passive result row.")
@@ -380,6 +385,19 @@ def validate_passive_report(report, job):
                 type(known) is not int or known not in (0, 1) or
                 type(eligible) is not int or eligible not in (0, 1)):
             raise BridgeError("Invalid passive validation flags.")
+        flags = [stats.get(k, -1) for k in hard_fields]
+        if any(type(v) is not int or v not in (-1, 0, 1) for v in flags):
+            raise BridgeError("Invalid passive compatibility evidence.")
+        expected_hard = 0 if 0 in flags else 1 if all(v == 1 for v in flags) else -1
+        margins = [stats.get(k) for k in ("AIManaFullPoolBurstMargin", "AIManaAllRatesCombatMargin",
+                                          "AIRecoveryLifeAllRatesCombatMargin")]
+        complete = [stats.get(k, 0) for k in ("AIResourceManaComplete", "AIResourceLifeComplete")]
+        if any(type(v) is not int or v not in (0, 1) for v in complete):
+            raise BridgeError("Invalid passive resource evidence.")
+        expected_resource = (0 if any(v is not None and v < 0 for v in margins) else
+                             1 if all(v is not None for v in margins) and complete == [1, 1] else -1)
+        if hard != expected_hard or resource != expected_resource:
+            raise BridgeError("Passive validation evidence mismatch.")
         score = row.get("score")
         if (known == 1 and (not finite_number(score) or stats.get("AIPassiveWeightedGain") != score)) or (
             known == 0 and ("score" in row or "AIPassiveWeightedGain" in stats)
@@ -389,6 +407,19 @@ def validate_passive_report(report, job):
             raise BridgeError("Invalid passive reference.")
         if eligible and (hard != 1 or resource != 1 or known != 1 or score <= 1e-6):
             raise BridgeError("Invalid passive recommendation.")
+        changes = adds + refunds
+        efficiency = stats.get("AIPassiveGainPerChange")
+        if known and changes:
+            if not finite_number(efficiency) or not math.isclose(efficiency, score / changes, rel_tol=1e-9, abs_tol=1e-9):
+                raise BridgeError("Passive efficiency mismatch.")
+        elif "AIPassiveGainPerChange" in stats:
+            raise BridgeError("Unexpected passive efficiency.")
+        if key == "reference":
+            reference = (hard, resource)
+            for stat in ("CombinedDPS", "TotalEHP", "Life", "Mana", "ManaUnreserved"):
+                if stat in baseline and stats.get(stat) != baseline[stat]:
+                    raise BridgeError("Passive reference statistics mismatch.")
+        evaluated.append((key, hard, resource, known, score, eligible))
         rank += 1
         if type(stats.get("AIPassiveRank")) is not int or stats["AIPassiveRank"] != rank:
             raise BridgeError("Passive rank mismatch.")
@@ -397,6 +428,13 @@ def validate_passive_report(report, job):
         if previous_key is not None and sort_key < previous_key:
             raise BridgeError("Passive ranking order mismatch.")
         previous_key = sort_key
+    if reference is None:
+        raise BridgeError("Missing passive reference.")
+    for key, hard, resource, known, score, eligible in evaluated:
+        expected_eligible = int(key != "reference" and known == 1 and score > 1e-6 and
+                                reference[0] == 1 and reference[1] != -1 and hard == 1 and resource == 1)
+        if eligible != expected_eligible:
+            raise BridgeError("Passive recommendation evidence mismatch.")
     return report
 
 
