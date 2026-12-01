@@ -2537,6 +2537,107 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIPassiveBudgetErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
+		if request.id == "jug-passive-compatibility-20261201-01" then
+			local stats, spec, calcs = report.baseline, build.spec, build.calcsTab.calcs
+			stats.AIPassiveCompatibilityTest = -1
+			local fixtureOK, fixtureError = pcall(function()
+				local original = {}
+				for id, node in pairs(spec.allocNodes) do original[id] = node end
+				local used = spec:CountAllocNodes()
+				local passed, checked = 0, 0
+				local function check(value)
+					checked = checked + 1
+					if value then passed = passed + 1 end
+				end
+				local function copy(source)
+					local dest = {}
+					for k, v in pairs(source) do dest[k] = v end
+					return dest
+				end
+				local good = {}
+				for _, key in ipairs({"AttributeRequirementsMet","ElementalResistanceCapsMet","MainSkillManaAffordable",
+					"AISocketRequirementsMet","AIPassiveItemsMet","AIPassiveSkillsMet","AIPassiveMainSkillMet","AIPassiveMainLifeAffordable"}) do
+					good[key] = 1
+				end
+				check(bridgePassiveCompatibility(good) == 1)
+				for key in pairs(good) do
+					local bad = copy(good)
+					bad[key] = 0
+					check(bridgePassiveCompatibility(bad) == 0)
+					bad[key] = nil
+					check(bridgePassiveCompatibility(bad) == -1)
+				end
+				local resource = { AIResourceManaComplete = 1, AIResourceLifeComplete = 1,
+					AIManaFullPoolBurstMargin = 10, AIManaAllRatesCombatMargin = 10, AIRecoveryLifeAllRatesCombatMargin = 10 }
+				check(bridgePassiveResourceStatus(resource) == 1)
+				for _, key in ipairs({"AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin"}) do
+					local bad = copy(resource)
+					bad[key] = -1
+					check(bridgePassiveResourceStatus(bad) == 0)
+					bad[key] = nil
+					check(bridgePassiveResourceStatus(bad) == -1)
+				end
+				local incomplete = copy(resource)
+				incomplete.AIResourceManaComplete = 0
+				check(bridgePassiveResourceStatus(incomplete) == -1)
+				incomplete = copy(resource)
+				incomplete.AIResourceLifeComplete = 0
+				check(bridgePassiveResourceStatus(incomplete) == -1)
+				stats.AIPassiveCompatibilityPolicyChecks, stats.AIPassiveCompatibilityPolicyPassed = checked, passed
+				-- Repeat the exact previously validated point-neutral scenario.
+				local candidate, reason = bridgeEvaluatePassive(build, {223}, {2225}, 0, 1)
+				if not candidate then
+					stats.AIPassiveCompatibilityNativeReason = type(reason) == "number" and reason or 0
+					stats.AIPassiveCompatibilityTest = 0
+					return
+				end
+				local actual = candidate.stats
+				for key, value in pairs(actual) do
+					if type(value) == "number" and value == value and math.abs(value) < math.huge then
+						stats["AIPassiveCandidate_" .. key] = value
+					end
+				end
+				check(candidate.points.pointsAfter == used and candidate.points.refundsRequired == 1)
+				check(actual.AIPassiveCompatibility == 1)
+				check(actual.AIPassiveItemsChecked and actual.AIPassiveItemsChecked > 0 and actual.AIPassiveItemsChanged == 0)
+				check(actual.AIPassiveSkillsChecked and actual.AIPassiveSkillsChecked > 0 and actual.AIPassiveSkillsMissing == 0)
+				check(actual.AIResourceManaComplete == 1 and actual.AIResourceLifeComplete == 1
+					and actual.AIResourceSkillCount > 0 and actual.AIResourceCalculatedCount == actual.AIResourceSkillCount)
+				check(actual.AIPassiveResourceStatus == 1)
+				local calcFunc = build.calcsTab:GetMiscCalculator()
+				local override = { addNodes = { [spec.nodes[223]] = true }, removeNodes = { [spec.nodes[2225]] = true } }
+				local expected = calcFunc(override)
+				local expectedStats = bridgeSnapshot(expected)
+				bridgeResourceProbe(build, override, expected, expectedStats)
+				bridgeRecoverySnapshot(expected, expectedStats)
+				local fields, matches = 0, 0
+				for _, key in ipairs({"Life","Mana","ManaUnreserved","Str","Dex","Int","CombinedDPS","TotalEHP",
+					"Armour","FireResist","ColdResist","LightningResist","ChaosResist","AttributeRequirementsMet",
+					"ElementalResistanceCapsMet","MainSkillManaAffordable","AIResourceManaComplete","AIResourceLifeComplete",
+					"AIResourceSkillCount","AIResourceCalculatedCount","AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin",
+					"AILifeSumNativeRates","AIRecoveryLifeAllRatesCombatMargin"}) do
+					if type(actual[key]) == "number" and type(expectedStats[key]) == "number" then
+						fields = fields + 1
+						if math.abs(actual[key] - expectedStats[key]) <= 1e-6 * math.max(1, math.abs(actual[key]), math.abs(expectedStats[key])) then matches = matches + 1 end
+					end
+				end
+				stats.AIPassiveCompatibilityFields, stats.AIPassiveCompatibilityMatches = fields, matches
+				check(fields == 24 and matches == fields)
+				local unchanged = build.spec == spec and spec:CountAllocNodes() == used
+				for id, node in pairs(spec.nodes) do
+					if (not not node.alloc) ~= (original[id] ~= nil) or spec.allocNodes[id] ~= original[id] then unchanged = false end
+				end
+				for id, node in pairs(original) do if spec.allocNodes[id] ~= node then unchanged = false end end
+				stats.AIPassiveCompatibilityUnchanged = unchanged and 1 or 0
+				check(unchanged)
+				stats.AIPassiveCompatibilityChecks, stats.AIPassiveCompatibilityPassed = checked, passed
+				stats.AIPassiveCompatibilityTest = checked == passed and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIPassiveCompatibilityTest = -1
+				stats.AIPassiveCompatibilityErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
 		if request.id == "jug-socket-validation-20261130-01" then
 			bridgeSocketFixture(report.baseline)
 		end
