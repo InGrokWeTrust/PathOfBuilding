@@ -2138,6 +2138,44 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		report.baseline.CharacterLevel = build.characterLevel
 		bridgeCharacterSnapshot(build, report.baseline)
 		bridgeSocketSnapshot(build, report.baseline)
+		if request.id == "jug-passive-baseline-20261201-01" then
+			local stats, spec = report.baseline, build.spec
+			stats.AIPassiveBaselineTest = -1
+			local fixtureOK = pcall(function()
+				local original = {}
+				for id, node in pairs(spec.allocNodes) do original[id] = node end
+				local used, asc, secondary, sockets = spec:CountAllocNodes()
+				local native = build.calcsTab.calcs.getAIPassiveBaseline(build)
+				assert(native, "native passive baseline unavailable")
+				local checked, matches = 0, 0
+				for _, key in ipairs({"Life","Mana","ManaUnreserved","Str","Dex","Int",
+					"CombinedDPS","TotalEHP","Armour","FireResist","ColdResist","LightningResist","ChaosResist"}) do
+					if type(output[key]) == "number" and type(native[key]) == "number" then
+						checked = checked + 1
+						if math.abs(output[key] - native[key]) <= 1e-6 * math.max(1, math.abs(output[key]), math.abs(native[key])) then
+							matches = matches + 1
+						end
+					end
+				end
+				local unchanged = build.spec == spec
+				for id, node in pairs(original) do
+					if spec.allocNodes[id] ~= node or not node.alloc then unchanged = false end
+				end
+				for id, node in pairs(spec.allocNodes) do
+					if original[id] ~= node then unchanged = false end
+				end
+				local afterUsed, afterAsc, afterSecondary, afterSockets = spec:CountAllocNodes()
+				unchanged = unchanged and used == afterUsed and asc == afterAsc
+					and secondary == afterSecondary and sockets == afterSockets
+				stats.AIPassivePointsUsed = used
+				stats.AIPassiveAscendancyUsed = asc
+				stats.AIPassiveBaselineFields = checked
+				stats.AIPassiveBaselineMatches = matches
+				stats.AIPassiveAllocationsUnchanged = unchanged and 1 or 0
+				stats.AIPassiveBaselineTest = checked == 13 and matches == checked and unchanged and 1 or 0
+			end)
+			if not fixtureOK then stats.AIPassiveBaselineTest = -1 end
+		end
 		if request.id == "jug-socket-validation-20261130-01" then
 			bridgeSocketFixture(report.baseline)
 		end
