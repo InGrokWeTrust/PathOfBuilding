@@ -1716,6 +1716,66 @@ local function bridgeEvaluatePassive(build, addIds, removeIds, confirmedFree, re
 	return { stats = stats, nativeOutput = output, points = details, override = override }
 end
 
+-- Match the existing equipment performance weights. Ranking is offline and
+-- does not allocate anything. Unknown evidence is never an improvement.
+local bridgePassiveWeights = {
+	{ label = "Combined DPS", stat = "CombinedDPS", weightMult = 1 },
+	{ label = "Effective Hit Pool", stat = "TotalEHP", weightMult = 1 },
+	{ label = "Life", stat = "Life", weightMult = 0.5 },
+}
+local function bridgePassiveScore(baseline, output)
+	for _, weight in ipairs(bridgePassiveWeights) do
+		local a, b = bridgeRecoveryNumber(baseline[weight.stat]), bridgeRecoveryNumber(output[weight.stat])
+		if not a or a <= 0 or not b or b < 0 then return nil end
+	end
+	local base = weightedRatioOutputs(baseline, baseline, bridgePassiveWeights)
+	local score = weightedRatioOutputs(baseline, output, bridgePassiveWeights)
+	if not bridgeRecoveryNumber(base) or base <= 0 or not bridgeRecoveryNumber(score) then return nil end
+	local improvement = (score / base - 1) * 100
+	return bridgeRecoveryNumber(improvement)
+end
+
+local function bridgePassiveRankTier(value)
+	return value == 1 and 2 or value == 0 and 0 or 1
+end
+
+local function bridgeRankPassives(baseline, reference, candidates)
+	local referenceCompatibility = bridgePassiveCompatibility(reference.stats)
+	local referenceResources = bridgePassiveResourceStatus(reference.stats)
+	local rows = { reference }
+	for _, candidate in ipairs(candidates) do rows[#rows + 1] = candidate end
+	for _, row in ipairs(rows) do
+		local stats = row.stats
+		stats.AIPassiveCompatibility = bridgePassiveCompatibility(stats)
+		stats.AIPassiveResourceStatus = bridgePassiveResourceStatus(stats)
+		local score = bridgePassiveScore(baseline, row.nativeOutput)
+		row.score = score
+		local changes = row.points.pointsAdded + row.points.refundsRequired
+		stats.AIPassiveScoreKnown = score ~= nil and 1 or 0
+		stats.AIPassiveWeightedGain = score
+		stats.AIPassiveGainPerChange = score and changes > 0 and score / changes or nil
+		stats.AIPassiveRecommendationEligible = (row ~= reference and score and score > 1e-6
+			and referenceCompatibility == 1 and stats.AIPassiveCompatibility == 1
+			and stats.AIPassiveResourceStatus == 1 and referenceResources ~= -1) and 1 or 0
+	end
+	table.sort(rows, function(a, b)
+		local ac, bc = bridgePassiveRankTier(a.stats.AIPassiveCompatibility), bridgePassiveRankTier(b.stats.AIPassiveCompatibility)
+		if ac ~= bc then return ac > bc end
+		local ar, br = bridgePassiveRankTier(a.stats.AIPassiveResourceStatus), bridgePassiveRankTier(b.stats.AIPassiveResourceStatus)
+		if ar ~= br then return ar > br end
+		if (a.score ~= nil) ~= (b.score ~= nil) then return a.score ~= nil end
+		if a.score ~= b.score then return a.score > b.score end
+		-- Equal gains prefer fewer changes, then fewer refunds, then stable ID.
+		local an = a.points.pointsAdded + a.points.refundsRequired
+		local bn = b.points.pointsAdded + b.points.refundsRequired
+		if an ~= bn then return an < bn end
+		if a.points.refundsRequired ~= b.points.refundsRequired then return a.points.refundsRequired < b.points.refundsRequired end
+		return a.id < b.id
+	end)
+	for i, row in ipairs(rows) do row.stats.AIPassiveRank = i end
+	return rows
+end
+
 local function bridgeValidationRank(candidate)
 	local attr = candidate.stats.AttributeRequirementsMet
 	local mana = candidate.stats.MainSkillManaAffordable
