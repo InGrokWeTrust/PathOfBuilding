@@ -735,16 +735,25 @@ function calcs.getAIPassiveChangeOutput(build, addIds, removeIds, confirmedFree,
 	if not override then return nil, details end
 	local output, reason, extraOrPhase, errorLine = aiPassiveOutput(build, override)
 	if not output then return nil, reason, extraOrPhase, errorLine end
-	-- Preserve the point consistency guard until native evidence identifies
-	-- whether the CALCULATOR output omits the field or truly changes it.
+	-- CALCULATOR output can omit ExtraPoints. Compare native modifiers
+	-- instead, while cross-checking the MAIN output used for the ceiling.
 	local baselineExtra = build.calcsTab.mainOutput.ExtraPoints or 0
-	if (output.ExtraPoints or 0) ~= baselineExtra then
+	local baselineNativeExtra = build.calcsTab.mainEnv.modDB:Sum("BASE", nil, "ExtraPoints")
+	local candidateNativeExtra = extraOrPhase
+	local function validExtra(v)
+		return type(v) == "number" and v >= 0 and v <= 100 and v % 1 == 0
+	end
+	if not validExtra(baselineNativeExtra) or not validExtra(candidateNativeExtra)
+		or baselineNativeExtra ~= baselineExtra
+		or candidateNativeExtra ~= baselineNativeExtra
+		or (output.ExtraPoints ~= nil and output.ExtraPoints ~= candidateNativeExtra) then
 		return nil, 15, {
-			candidateExtra = output.ExtraPoints, candidateNativeExtra = extraOrPhase,
-			baselineExtra = baselineExtra,
-			baselineNativeExtra = build.calcsTab.mainEnv.modDB:Sum("BASE", nil, "ExtraPoints"),
+			candidateExtra = output.ExtraPoints, candidateNativeExtra = candidateNativeExtra,
+			baselineExtra = baselineExtra, baselineNativeExtra = baselineNativeExtra,
 		}
 	end
+	details.baselineNativeExtra = baselineNativeExtra
+	details.candidateNativeExtra = candidateNativeExtra
 	return output, details, override
 end
 
