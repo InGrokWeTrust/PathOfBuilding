@@ -136,7 +136,44 @@ def validate_combination_request(job, league, budget):
     return job
 
 
+def validate_passive_request(job, league):
+    if set(job) != {"version", "kind", "id", "league", "expectedLevel", "expectedPointsUsed",
+                    "confirmedFree", "refundBudget", "candidates"}:
+        raise BridgeError("Invalid passive request fields.")
+    if type(job["version"]) is not int or job["version"] != 1 or job["league"] != league:
+        raise BridgeError("Invalid passive version or league.")
+    if not isinstance(job["id"], str) or not ID.fullmatch(job["id"]):
+        raise BridgeError("Invalid passive request ID.")
+    for key, lo, hi in (("expectedLevel", 1, 100), ("expectedPointsUsed", 0, 300),
+                        ("confirmedFree", 0, 6), ("refundBudget", 0, 6)):
+        if type(job[key]) is not int or not lo <= job[key] <= hi:
+            raise BridgeError("Invalid passive point or level allowance.")
+    rows = job["candidates"]
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 4:
+        raise BridgeError("Expected one to four passive candidates.")
+    seen = {"reference"}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"id", "add", "remove"}:
+            raise BridgeError("Invalid passive candidate fields.")
+        key = row["id"]
+        if not isinstance(key, str) or not ID.fullmatch(key) or key in seen:
+            raise BridgeError("Invalid or duplicate passive candidate ID.")
+        seen.add(key)
+        if not isinstance(row["add"], list) or not isinstance(row["remove"], list):
+            raise BridgeError("Invalid passive node arrays.")
+        nodes = row["add"] + row["remove"]
+        if not 1 <= len(nodes) <= 6 or any(type(n) is not int or not 1 <= n <= 2147483647 for n in nodes):
+            raise BridgeError("Invalid passive node IDs or count.")
+        if len(set(nodes)) != len(nodes):
+            raise BridgeError("Duplicate passive node.")
+    if len(json.dumps(job, indent=2, allow_nan=False).encode("utf-8")) > MAX_REQUEST:
+        raise BridgeError("Staged passive request exceeds local size limit.")
+    return job
+
+
 def validate_request(job, league, level, budget):
+    if isinstance(job, dict) and job.get("kind") == "passive":
+        return validate_passive_request(job, league)
     if isinstance(job, dict) and job.get("kind") == "combination":
         return validate_combination_request(job, league, budget)
     if isinstance(job, dict) and job.get("kind") == "analysis":
@@ -276,7 +313,96 @@ def validate_combination_report(report, job):
     return report
 
 
+def validate_passive_report(report, job):
+    common = {"version", "kind", "id", "league", "generatedAt", "status"}
+    if not isinstance(report, dict) or type(report.get("version")) is not int or any(
+        report.get(k) != job[k] for k in ("version", "kind", "id", "league")
+    ):
+        raise BridgeError("Passive result does not match request.")
+    if type(report.get("generatedAt")) is not int or report["generatedAt"] <= 0:
+        raise BridgeError("Invalid passive timestamp.")
+    if report.get("status") == "error":
+        if set(report) != common | {"reason"} or report["reason"] != "offline calculation unavailable":
+            raise BridgeError("Invalid passive error.")
+        return report
+    if report.get("status") != "ok" or set(report) != common | {"baseline", "candidates"}:
+        raise BridgeError("Invalid passive result fields.")
+    baseline = report["baseline"]
+    if not isinstance(baseline, dict) or not baseline or not all(finite_number(v) for v in baseline.values()):
+        raise BridgeError("Invalid passive baseline.")
+    used, ceiling = baseline.get("AIPassivePointsUsed"), baseline.get("AIPassivePointCeiling")
+    if (type(used) is not int or used != job["expectedPointsUsed"] or
+            type(ceiling) is not int or not used <= ceiling <= 300 or
+            job["confirmedFree"] > ceiling - used or
+            baseline.get("CharacterLevel") != job["expectedLevel"] or
+            baseline.get("AIPassivePreservationCategories") != 7):
+        raise BridgeError("Passive baseline or preservation mismatch.")
+    expected = {r["id"]: (len(r["add"]), len(r["remove"])) for r in job["candidates"]}
+    expected["reference"] = (0, 0)
+    rows = report["candidates"]
+    if not isinstance(rows, list) or len(rows) != len(expected):
+        raise BridgeError("Invalid passive result count.")
+    seen, rejected, rank = set(), False, 0
+    previous_key = None
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            raise BridgeError("Invalid passive result row.")
+        key = row["id"]
+        if key not in expected or key in seen:
+            raise BridgeError("Passive result identity mismatch.")
+        seen.add(key)
+        if row.get("status") == "rejected":
+            if (key == "reference" or set(row) != {"id", "status", "reason", "code"} or
+                    row["reason"] != "passive unavailable" or type(row["code"]) is not int or
+                    row["code"] not in {5, 10, 11, 12, 13, 14, 15, 17, 99}):
+                raise BridgeError("Invalid rejected passive candidate.")
+            rejected = True
+            continue
+        fields = {"id", "status", "stats", "pointsAdded", "refundsRequired", "pointsAfter"}
+        if rejected or row.get("status") != "evaluated" or set(row) not in (fields, fields | {"score"}):
+            raise BridgeError("Invalid evaluated passive candidate.")
+        adds, refunds = expected[key]
+        for field, value in (("pointsAdded", adds), ("refundsRequired", refunds),
+                             ("pointsAfter", used + adds - refunds)):
+            if type(row[field]) is not int or row[field] != value:
+                raise BridgeError("Passive point accounting mismatch.")
+        if refunds > job["refundBudget"] or adds > job["confirmedFree"] + refunds or not 0 <= row["pointsAfter"] <= ceiling:
+            raise BridgeError("Passive result exceeds point allowance.")
+        stats = row["stats"]
+        if not isinstance(stats, dict) or not stats or not all(finite_number(v) for v in stats.values()):
+            raise BridgeError("Invalid passive statistics.")
+        if key != "reference" and stats.get("AIPassivePreservationCategories") != 7:
+            raise BridgeError("Candidate preservation not confirmed.")
+        hard, resource = stats.get("AIPassiveCompatibility"), stats.get("AIPassiveResourceStatus")
+        known, eligible = stats.get("AIPassiveScoreKnown"), stats.get("AIPassiveRecommendationEligible")
+        if (type(hard) is not int or hard not in (-1, 0, 1) or
+                type(resource) is not int or resource not in (-1, 0, 1) or
+                type(known) is not int or known not in (0, 1) or
+                type(eligible) is not int or eligible not in (0, 1)):
+            raise BridgeError("Invalid passive validation flags.")
+        score = row.get("score")
+        if (known == 1 and (not finite_number(score) or stats.get("AIPassiveWeightedGain") != score)) or (
+            known == 0 and ("score" in row or "AIPassiveWeightedGain" in stats)
+        ):
+            raise BridgeError("Passive score mismatch.")
+        if key == "reference" and (eligible != 0 or (known == 1 and score != 0)):
+            raise BridgeError("Invalid passive reference.")
+        if eligible and (hard != 1 or resource != 1 or known != 1 or score <= 1e-6):
+            raise BridgeError("Invalid passive recommendation.")
+        rank += 1
+        if type(stats.get("AIPassiveRank")) is not int or stats["AIPassiveRank"] != rank:
+            raise BridgeError("Passive rank mismatch.")
+        tier = {1: 2, -1: 1, 0: 0}
+        sort_key = (-tier[hard], -tier[resource], -known, -(score or 0), adds + refunds, refunds, key)
+        if previous_key is not None and sort_key < previous_key:
+            raise BridgeError("Passive ranking order mismatch.")
+        previous_key = sort_key
+    return report
+
+
 def validate_report(report, job):
+    if job.get("kind") == "passive":
+        return validate_passive_report(report, job)
     if job.get("kind") == "combination":
         return validate_combination_report(report, job)
     if job.get("kind") == "analysis":
@@ -341,7 +467,7 @@ def cycle(root, args):
     if job is None:
         return "No request in private mailbox."
     job = validate_request(job, args.league, args.level, args.max_chaos)
-    analysis = job.get("kind") in {"analysis", "combination"}
+    analysis = job.get("kind") in {"analysis", "combination", "passive"}
     filename = "result-" + job["id"] + ".json"
     remote_path = "results/" + filename
     if read_remote(remote_path, branch, MAX_REPORT) is not None:
