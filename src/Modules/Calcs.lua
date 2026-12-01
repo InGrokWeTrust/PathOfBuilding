@@ -640,6 +640,97 @@ function calcs.getAIPassivePathOutput(build, nodeId)
 	return output, count
 end
 
+-- Validate a bounded ordinary-tree change before native evaluation.
+-- confirmedFree is a caller-confirmed unspent point allowance (zero if
+-- unknown); refundBudget is an explicit allowance, not a currency balance.
+-- Refunds are performed conceptually first, so reroutes requiring temporary
+-- extra points are conservatively rejected.
+function calcs.getAIPassiveChangeOverride(build, addIds, removeIds, confirmedFree, refundBudget)
+	local spec = build.spec
+	local function integer(v, max)
+		return type(v) == "number" and v >= 0 and v <= max and v % 1 == 0
+	end
+	if not spec or type(addIds) ~= "table" or type(removeIds) ~= "table"
+		or not integer(confirmedFree, 6) or not integer(refundBudget, 6) then return nil, 10 end
+	local additions, removals, addCount, removeCount = {}, {}, 0, 0
+	local function collect(ids, set, allocated)
+		local count = 0
+		for k, id in pairs(ids) do
+			if not integer(k, 6) or k == 0 or not integer(id, 2147483647) then return nil end
+			local node = aiPassiveNode(build, id)
+			if not node or set[node] or (not not node.alloc) ~= allocated
+				or (spec.allocNodes[id] ~= nil) ~= allocated then return nil end
+			set[node], count = true, count + 1
+		end
+		for k = 1, count do if ids[k] == nil then return nil end end
+		return count
+	end
+	addCount, removeCount = collect(addIds, additions, false), collect(removeIds, removals, true)
+	if not addCount or not removeCount or addCount + removeCount < 1
+		or addCount + removeCount > 6 then return nil, 11 end
+	local ceiling = build:GetAIPassivePointCeiling()
+	local used = spec:CountAllocNodes()
+	if not integer(ceiling, 300) or not integer(used, 300) or used > ceiling then return nil, 12 end
+	if confirmedFree > ceiling - used or removeCount > refundBudget
+		or addCount > confirmedFree + removeCount or used - removeCount + addCount > ceiling then return nil, 13 end
+	for node in pairs(removals) do
+		if type(node.depends) ~= "table" or not node.connectedToStart then return nil, 14 end
+		for _, dep in ipairs(node.depends) do
+			if dep.alloc and not removals[dep] then return nil, 14 end
+		end
+	end
+	local root = spec.curClass and spec.nodes[spec.curClass.startNodeId]
+	if not root or root.type ~= "ClassStart" or not root.alloc then return nil, 14 end
+	-- Traverse only canonical main-tree links, never mastery transit,
+	-- other class starts, or ascendancy shortcuts. Unsupported existing
+	-- disconnected allocations cause a conservative rejection.
+	local function connected(includeAdditions)
+		local reached, queue = { [root] = true }, { root }
+		local function selected(node)
+			return not removals[node] and (spec.allocNodes[node.id] == node or (includeAdditions and additions[node]))
+		end
+		local index = 1
+		while index <= #queue do
+			local node = queue[index]
+			index = index + 1
+			if node.type ~= "Mastery" then
+				for _, other in ipairs(node.linked) do
+					if not reached[other] and not other.ascendancyName and not other.isProxy
+						and other.type ~= "ClassStart" and other.type ~= "AscendClassStart"
+						and spec.nodes[other.id] == other and selected(other) then
+						reached[other] = true
+						queue[#queue + 1] = other
+					end
+				end
+			end
+		end
+		for _, node in pairs(spec.allocNodes) do
+			if not node.ascendancyName and node.type ~= "ClassStart" and node.type ~= "AscendClassStart"
+				and not removals[node] and not reached[node] then return false end
+		end
+		if includeAdditions then
+			for node in pairs(additions) do if not reached[node] then return false end end
+		end
+		return true
+	end
+	if not connected(false) or not connected(true) then return nil, 14 end
+	return { addNodes = additions, removeNodes = removals }, {
+		pointsUsed = used, pointCeiling = ceiling, confirmedFree = confirmedFree,
+		pointsAdded = addCount, refundsRequired = removeCount,
+		pointsAfter = used - removeCount + addCount,
+	}
+end
+
+function calcs.getAIPassiveChangeOutput(build, addIds, removeIds, confirmedFree, refundBudget)
+	local override, details = calcs.getAIPassiveChangeOverride(build, addIds, removeIds, confirmedFree, refundBudget)
+	if not override then return nil, details end
+	local output, reason = aiPassiveOutput(build, override)
+	if not output then return nil, reason end
+	-- The point ceiling must not change as a side effect of a candidate.
+	if (output.ExtraPoints or 0) ~= (build.calcsTab.mainOutput.ExtraPoints or 0) then return nil, 15 end
+	return output, details, override
+end
+
 function calcs.getAIResourceProbe(build, override, expectedMain)
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
 	local ok, result = pcall(function()
