@@ -2309,7 +2309,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIPassivePathErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
-		if request.id == "jug-passive-budget-20261201-01" then
+		if request.id == "jug-passive-budget-20261201-01" or request.id == "jug-passive-budget-20261201-02" then
 			local stats, spec, calcs = report.baseline, build.spec, build.calcsTab.calcs
 			stats.AIPassiveBudgetTest = -1
 			local fixtureOK, fixtureError = pcall(function()
@@ -2374,14 +2374,6 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				else check(false) end
 				local refundOnly, refundDetails = calcs.getAIPassiveChangeOverride(build, {}, {remove}, 0, 1)
 				check(refundOnly and refundDetails.pointsAfter == used - 1 and refundDetails.refundsRequired == 1)
-				local actual, details, override = calcs.getAIPassiveChangeOutput(build, {add}, {remove}, 0, 1)
-				assert(actual, "mixed passive calculation unavailable")
-				check(details.pointsAfter == used and details.pointsAdded == 1 and details.refundsRequired == 1)
-				stats.AIPassiveBudgetPointsAfter = details.pointsAfter
-				stats.AIPassiveBudgetRefunds = details.refundsRequired
-				stats.AIPassiveBudgetMixedDPS = actual.CombinedDPS
-				local calcFunc = build.calcsTab:GetMiscCalculator()
-				local expected = calcFunc({ addNodes = { [spec.nodes[add]] = true }, removeNodes = { [spec.nodes[remove]] = true } })
 				local function compare(a, b, prefix)
 					local fields, matches = 0, 0
 					for _, key in ipairs({"Life","Mana","ManaUnreserved","Str","Dex","Int","CombinedDPS","TotalEHP","Armour","FireResist","ColdResist","LightningResist","ChaosResist"}) do
@@ -2393,7 +2385,31 @@ function TradeQueryClass:PollAIBuildAnalysis()
 					stats[prefix .. "Fields"], stats[prefix .. "Matches"] = fields, matches
 					return fields == 13 and matches == fields
 				end
+				local actual, details, diagnostic, errorLine = calcs.getAIPassiveChangeOutput(build, {add}, {remove}, 0, 1)
+				stats.AIPassiveBudgetPreChecks, stats.AIPassiveBudgetPrePassed = checked, passed
+				if not actual then
+					stats.AIPassiveBudgetMixedReason = type(details) == "number" and details or 0
+					if type(diagnostic) == "number" then
+						stats.AIPassiveBudgetNativePhase = diagnostic
+						stats.AIPassiveBudgetNativeErrorLine = errorLine or 0
+					elseif type(diagnostic) == "table" then
+						stats.AIPassiveBudgetCandidateExtraPresent = type(diagnostic.candidateExtra) == "number" and 1 or 0
+						for _, key in ipairs({"candidateExtra", "candidateNativeExtra", "baselineExtra", "baselineNativeExtra"}) do
+							local v = diagnostic[key]
+							if type(v) == "number" and v == v and math.abs(v) < math.huge then stats["AIPassiveBudget_" .. key] = v end
+						end
+					end
+					check(false)
+				else
+				check(details.pointsAfter == used and details.pointsAdded == 1 and details.refundsRequired == 1)
+				stats.AIPassiveBudgetPointsAfter = details.pointsAfter
+				stats.AIPassiveBudgetRefunds = details.refundsRequired
+				stats.AIPassiveBudgetMixedDPS = actual.CombinedDPS
+				local calcFunc = build.calcsTab:GetMiscCalculator()
+				local expected = calcFunc({ addNodes = { [spec.nodes[add]] = true }, removeNodes = { [spec.nodes[remove]] = true } })
 				check(compare(actual, expected, "AIPassiveBudgetMixed"))
+				end
+
 				local unchanged = build.spec == spec and spec:CountAllocNodes() == used
 				for id, node in pairs(spec.nodes) do
 					if (not not node.alloc) ~= (original[id] ~= nil) or spec.allocNodes[id] ~= original[id] then unchanged = false end
