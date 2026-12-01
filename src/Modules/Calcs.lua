@@ -531,9 +531,11 @@ end
 -- One isolated native calculation for the entire override, never a sum of deltas.
 local function aiPassiveOutput(build, override)
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
-	local ok, output = pcall(function()
+	local phase = 51
+	local ok, output, extra = pcall(function()
 		GlobalCache.cachedData["CALCULATOR"] = {}
 		local env, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = calcs.initEnv(build, "CALCULATOR", override)
+		phase = 52
 		local function applied()
 			for node in pairs(override.addNodes or {}) do
 				if not env.allocNodes[node.id] then return false end
@@ -545,7 +547,13 @@ local function aiPassiveOutput(build, override)
 		end
 		if not applied() then return nil end
 		env.triggerSourceCache = {}
-		if calcs.perform(env) == false or not applied() then return nil end
+		phase = 53
+		if calcs.perform(env) == false then return nil end
+		phase = 54
+		if not applied() then return nil end
+		phase = 55
+		local extra = env.modDB:Sum("BASE", nil, "ExtraPoints")
+		phase = 56
 		local full = calcs.calcFullDPS(build, "CALCULATOR", override, {
 			cachedPlayerDB = cachedPlayerDB, cachedEnemyDB = cachedEnemyDB,
 			cachedMinionDB = cachedMinionDB, env = nil, triggerSourceCache = env.triggerSourceCache,
@@ -555,11 +563,12 @@ local function aiPassiveOutput(build, override)
 			env.player.output.FullDPS = full.combinedDPS
 			env.player.output.FullDotDPS = full.TotalDotDPS
 		end
-		return env.player.output
+		phase = 57
+		return env.player.output, extra
 	end)
 	GlobalCache.cachedData["CALCULATOR"] = priorCache
-	if ok and type(output) == "table" and type(output.Life) == "number" then return output end
-	return nil, 5
+	if ok and type(output) == "table" and type(output.Life) == "number" then return output, nil, extra end
+	return nil, 5, phase, not ok and (tonumber(tostring(output):match(":(%d+):")) or 0) or 0
 end
 
 -- Evaluate one ordinary passive. Point availability is checked separately.
@@ -724,10 +733,18 @@ end
 function calcs.getAIPassiveChangeOutput(build, addIds, removeIds, confirmedFree, refundBudget)
 	local override, details = calcs.getAIPassiveChangeOverride(build, addIds, removeIds, confirmedFree, refundBudget)
 	if not override then return nil, details end
-	local output, reason = aiPassiveOutput(build, override)
-	if not output then return nil, reason end
-	-- The point ceiling must not change as a side effect of a candidate.
-	if (output.ExtraPoints or 0) ~= (build.calcsTab.mainOutput.ExtraPoints or 0) then return nil, 15 end
+	local output, reason, extraOrPhase, errorLine = aiPassiveOutput(build, override)
+	if not output then return nil, reason, extraOrPhase, errorLine end
+	-- Preserve the point consistency guard until native evidence identifies
+	-- whether the CALCULATOR output omits the field or truly changes it.
+	local baselineExtra = build.calcsTab.mainOutput.ExtraPoints or 0
+	if (output.ExtraPoints or 0) ~= baselineExtra then
+		return nil, 15, {
+			candidateExtra = output.ExtraPoints, candidateNativeExtra = extraOrPhase,
+			baselineExtra = baselineExtra,
+			baselineNativeExtra = build.calcsTab.mainEnv.modDB:Sum("BASE", nil, "ExtraPoints"),
+		}
+	end
 	return output, details, override
 end
 
