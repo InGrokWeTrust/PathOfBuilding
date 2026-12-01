@@ -19,6 +19,7 @@ POB_STATES = (
     ("Rejected: request size", "request_size"),
     ("Waiting: request is not a valid offline analysis", "request_invalid"),
     ("Rejected: unexpected request field", "request_invalid"),
+    ("Rejected: invalid passive request", "request_invalid"),
     ("Waiting: build calculations not ready", "build_not_ready"),
     ("Calculating:", "calculating"),
     ("Calculation error:", "calculation_error"),
@@ -95,7 +96,7 @@ def snapshot(root, commit, state, failures):
         request_mtime = request_path.stat().st_mtime
         result["requestAgeSeconds"] = min(max(0, int(time.time() - request_mtime)), 31536000)
         status_path = root / "analysis-status.txt"
-        if job.get("kind") not in {"analysis", "combination"}:
+        if job.get("kind") not in {"analysis", "combination", "passive"}:
             result["pobState"] = "manual_trade"
         else:
             status_mtime = status_path.stat().st_mtime
