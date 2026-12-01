@@ -2347,6 +2347,78 @@ local function bridgeProcessCombinationRequest(build, output, request, report)
 	for _, row in ipairs(rejected) do t_insert(report.combinations, row) end
 end
 
+-- Explicit bounded offline candidate batch. No tree edits or trade calls.
+local function bridgePassiveRequestValid(request)
+	local function integer(v, low, high)
+		return type(v) == "number" and v >= low and v <= high and v % 1 == 0
+	end
+	if not bridgeExactFields(request, {version = true, kind = true, id = true, league = true,
+		expectedLevel = true, expectedPointsUsed = true, confirmedFree = true, refundBudget = true, candidates = true})
+		or not integer(request.expectedLevel, 1, 100) or not integer(request.expectedPointsUsed, 0, 300)
+		or not integer(request.confirmedFree, 0, 6) or not integer(request.refundBudget, 0, 6)
+		or not bridgeArraySize(request.candidates, 1, 4) then return false end
+	local seen = { reference = true }
+	for _, row in ipairs(request.candidates) do
+		if not bridgeExactFields(row, {id = true, add = true, remove = true})
+			or type(row.id) ~= "string" or #row.id < 1 or #row.id > 64 or not row.id:match("^[%w_-]+$")
+			or seen[row.id] or not bridgeArraySize(row.add, 0, 6) or not bridgeArraySize(row.remove, 0, 6)
+			or #row.add + #row.remove < 1 or #row.add + #row.remove > 6 then return false end
+		seen[row.id] = true
+		local nodes = {}
+		for _, ids in ipairs({row.add, row.remove}) do
+			for _, id in ipairs(ids) do
+				if not integer(id, 1, 2147483647) or nodes[id] then return false end
+				nodes[id] = true
+			end
+		end
+	end
+	return true
+end
+
+local function bridgeProcessPassiveRequest(build, output, request, report)
+	local original = bridgePassivePreservationSnapshot(build)
+	local used = build.spec:CountAllocNodes()
+	local ceiling = build:GetAIPassivePointCeiling()
+	assert(build.characterLevel == request.expectedLevel and used == request.expectedPointsUsed, "passive request baseline mismatch")
+	assert(ceiling and used <= ceiling and request.confirmedFree <= ceiling - used, "passive request budget unavailable")
+	local previous = build.calcsTab.mainEnv.player
+	local reference = {id = "reference", nativeOutput = output,
+		stats = bridgePassiveSnapshot(build, output, {effectiveItems = previous.itemList,
+			mainSkill = previous.mainSkill, activeSkills = previous.activeSkillList}, {}),
+		points = {pointsAdded = 0, refundsRequired = 0}}
+	local same = bridgePassivePreservationCompare(original, bridgePassivePreservationSnapshot(build))
+	assert(same, "passive reference state changed")
+	local evaluated, rejected = {}, {}
+	for _, row in ipairs(request.candidates) do
+		local candidate, reason = bridgeEvaluatePassive(build, row.add, row.remove, request.confirmedFree, request.refundBudget)
+		-- Stop the entire batch if the preservation guard fails.
+		assert(reason ~= 16, "passive candidate state changed")
+		if candidate then
+			candidate.id = row.id
+			t_insert(evaluated, candidate)
+		else
+			t_insert(rejected, {id = row.id, status = "rejected", reason = "passive unavailable",
+				code = type(reason) == "number" and reason or 99})
+		end
+	end
+	local ranked = bridgeRankPassives(output, reference, evaluated)
+	local unchanged, categories = bridgePassivePreservationCompare(original, bridgePassivePreservationSnapshot(build))
+	assert(unchanged and categories == 7, "passive batch state changed")
+	local baseline = bridgeSnapshot(output)
+	baseline.CharacterLevel = build.characterLevel
+	baseline.AIPassivePointsUsed = used
+	baseline.AIPassivePointCeiling = ceiling
+	baseline.AIPassivePreservationCategories = categories
+	report.baseline = baseline
+	report.candidates = setmetatable({}, {__jsontype = "array"})
+	for _, row in ipairs(ranked) do
+		t_insert(report.candidates, {id = row.id, status = "evaluated", score = row.score, stats = row.stats,
+			pointsAdded = row.points.pointsAdded, refundsRequired = row.points.refundsRequired,
+			pointsAfter = used + row.points.pointsAdded - row.points.refundsRequired})
+	end
+	for _, row in ipairs(rejected) do t_insert(report.candidates, row) end
+end
+
 function TradeQueryClass:PollAIBuildAnalysis()
 	local now = os.time()
 	if self.aiAnalysisPollAt and now >= self.aiAnalysisPollAt and now - self.aiAnalysisPollAt < 5 then return end
@@ -2379,12 +2451,14 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	file:close()
 	if not raw or #raw > 16384 then state("Rejected: request size"); return end
 	local ok, request = pcall(dkjson.decode, raw)
-	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination")
+	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination" and request.kind ~= "passive")
 		or type(request.id) ~= "string" or #request.id < 1 or #request.id > 64
 		or not request.id:match("^[%w_-]+$") or type(request.league) ~= "string"
 		or #request.league < 1 or #request.league > 100 then state("Waiting: request is not a valid offline analysis"); return end
 	if request.kind == "combination" then
 		if not bridgeCombinationRequestValid(request) then state("Rejected: invalid combination request"); return end
+	elseif request.kind == "passive" then
+		if not bridgePassiveRequestValid(request) then state("Rejected: invalid passive request"); return end
 	else
 		for key in pairs(request) do
 			if key ~= "version" and key ~= "kind" and key ~= "id" and key ~= "league" then state("Rejected: unexpected request field"); return end
@@ -2404,6 +2478,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		assert(type(output) == "table" and type(output.Life) == "number", "missing baseline")
 		if request.kind == "combination" then
 			bridgeProcessCombinationRequest(build, output, request, report)
+			return
+		elseif request.kind == "passive" then
+			bridgeProcessPassiveRequest(build, output, request, report)
 			return
 		end
 		report.baseline = bridgeSnapshot(output)
@@ -3150,7 +3227,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		report.status = "ok"
 	else
 		state("Calculation error: " .. tostring(calcError))
-		report.baseline, report.skills, report.skillCount, report.combinations = nil, nil, nil, nil
+		report.baseline, report.skills, report.skillCount, report.combinations, report.candidates = nil, nil, nil, nil, nil
 		report.status, report.reason = "error", "offline calculation unavailable"
 	end
 	local encodedOk, encoded = pcall(dkjson.encode, report, { indent = true })
