@@ -77,6 +77,7 @@ end
 ---@field removeNodes table<Node|number, boolean>? A set of passive nodes. Only keyed by node id for anointed nodes.
 ---@field repSlotName string? The name of the replaced item slot
 ---@field repItem Item?
+---@field repItems table<string, Item>? AI simultaneous non-weapon replacement map
 ---@field toggleFlask Item? Item object used as a table key.
 ---@field toggleTincture Item? Item object used as a table key.
 ---@field conditions string[]?
@@ -401,6 +402,50 @@ end
 
 -- AI candidate resource probe: isolated CALCULATOR cache, never changes selected skills.
 -- Limit the number of native passes and explicitly mark incomplete results.
+-- A bounded, isolated native calculation for simultaneous replacements.
+-- Weapon swaps, jewels and special slots are deliberately outside this
+-- first primitive. The legacy one-item calculator remains unchanged.
+local aiCombinationSlots = { Amulet = true, Belt = true, ["Ring 1"] = true,
+	["Ring 2"] = true, Helmet = true, Gloves = true, Boots = true, ["Body Armour"] = true }
+function calcs.getAICombinationOutput(build, replacements)
+	if type(replacements) ~= "table" then return nil end
+	local count, items = 0, {}
+	for slot, item in pairs(replacements) do
+		count = count + 1
+		if count > 3 or not aiCombinationSlots[slot] or not build.itemsTab.slots[slot]
+			or not item.base or not build.itemsTab:IsItemValidForSlot(item, slot) then return nil end
+		items[slot] = item
+	end
+	if count < 1 then return nil end
+	local priorCache = GlobalCache.cachedData["CALCULATOR"]
+	local ok, output = pcall(function()
+		GlobalCache.cachedData["CALCULATOR"] = {}
+		local override = { repItems = items }
+		local env, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = calcs.initEnv(build, "CALCULATOR", override)
+		for slot, item in pairs(items) do
+			-- A disabled or displaced replacement is not an evaluated combination.
+			if env.player.itemList[slot] ~= item then return nil end
+		end
+		env.triggerSourceCache = {}
+		if calcs.perform(env) == false then return nil end
+		for slot, item in pairs(items) do
+			if env.player.itemList[slot] ~= item then return nil end
+		end
+		local full = calcs.calcFullDPS(build, "CALCULATOR", override, {
+			cachedPlayerDB = cachedPlayerDB, cachedEnemyDB = cachedEnemyDB,
+			cachedMinionDB = cachedMinionDB, env = nil, triggerSourceCache = env.triggerSourceCache,
+		})
+		if #full.skills > 0 then
+			env.player.output.SkillDPS = full.skills
+			env.player.output.FullDPS = full.combinedDPS
+			env.player.output.FullDotDPS = full.TotalDotDPS
+		end
+		return env.player.output
+	end)
+	GlobalCache.cachedData["CALCULATOR"] = priorCache
+	if ok then return output end
+end
+
 function calcs.getAIResourceProbe(build, override, expectedMain)
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
 	local ok, result = pcall(function()
