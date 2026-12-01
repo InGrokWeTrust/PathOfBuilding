@@ -8,6 +8,7 @@
 local dkjson = require "dkjson"
 local itemSlotHelper = require("Modules.ItemSlotHelper")
 local tradeHelpers = require("Classes.TradeHelpers")
+local weightedRatioOutputs = require("Modules.TradeScore")
 
 local get_time = os.time
 local t_insert = table.insert
@@ -1784,7 +1785,7 @@ end
 -- Shared offline combination evaluation. Physical socket fit is evaluated
 -- against the entire effective item set, not independent item deltas.
 -- Socket evidence is explicit for each changed item; missing evidence is unknown.
-local function bridgeEvaluateCombination(build, baseline, replacements, socketEvidence, amount, generator, diagnostic)
+local function bridgeEvaluateCombination(build, baseline, replacements, socketEvidence, amount, diagnostic)
 	local function phase(value)
 		if diagnostic then diagnostic.AICombinationEvalPhase = value end
 	end
@@ -1840,7 +1841,7 @@ local function bridgeEvaluateCombination(build, baseline, replacements, socketEv
 	phase(5)
 	bridgeRecoverySnapshot(output, stats)
 	phase(6)
-	local score = generator.WeightedRatioOutputs(baseline, output, {
+	local score = weightedRatioOutputs(baseline, output, {
 		{ label = "Combined DPS", stat = "CombinedDPS", weightMult = 1 },
 		{ label = "Effective Hit Pool", stat = "TotalEHP", weightMult = 1 },
 		{ label = "Life", stat = "Life", weightMult = 0.5 },
@@ -1860,7 +1861,7 @@ end
 
 -- Offline native weapon-pair and combined-ranking fixture for the current
 -- equipped weapon and shield. Test items are never equipped or searched.
-local function bridgeCombinationRankingFixture(self, build, baseline, stats)
+local function bridgeCombinationRankingFixture(build, baseline, stats)
 	stats.AICombinationRankingTest = -1
 	local calcs, tab = build.calcsTab.calcs, build.itemsTab
 	local suffix = tab.activeItemSet.useSecondWeaponSet and " Swap" or ""
@@ -1894,12 +1895,11 @@ local function bridgeCombinationRankingFixture(self, build, baseline, stats)
 	local pair = { ["Weapon 1"] = w, ["Weapon 2"] = o }
 	local triple = { ["Weapon 1"] = w, ["Weapon 2"] = o, Amulet = a }
 	local evidence = { ["Weapon 1"] = true, ["Weapon 2"] = true, Amulet = true }
-	local generator = self.tradeQueryGenerator
 	stats.AICombinationActualPairCompatible = calcs.isAIWeaponPairValid(info, w, o) and 1 or 0
 	local function evaluate(index, items, known, price)
 		stats.AICombinationFixturePhase = index
 		stats.AICombinationEvalPhase = 0
-		local row = bridgeEvaluateCombination(build, baseline, items, known, price, generator, stats)
+		local row = bridgeEvaluateCombination(build, baseline, items, known, price, stats)
 		assert(row, "combination evaluation unavailable")
 		stats["AICombinationRow" .. index .. "ValidationRank"] = bridgeValidationRank(row)
 		stats["AICombinationRow" .. index .. "MainSkillMet"] = row.stats.AICombinationMainSkillMet
@@ -2019,9 +2019,10 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		-- Exercise the same candidate probe offline without changing equipped gear.
 		bridgeResourceProbe(build, {}, output, report.baseline)
 		bridgeRecoverySnapshot(output, report.baseline)
-		if request.id == "jug-combination-ranking-20261201-01" or request.id == "jug-combination-ranking-20261201-02" then
+		if request.id == "jug-combination-ranking-20261201-01" or request.id == "jug-combination-ranking-20261201-02"
+			or request.id == "jug-combination-ranking-20261201-03" then
 			report.baseline.AICombinationRankingTest = -1
-			local fixtureOK, fixtureError = pcall(bridgeCombinationRankingFixture, self, build, output, report.baseline)
+			local fixtureOK, fixtureError = pcall(bridgeCombinationRankingFixture, build, output, report.baseline)
 			if not fixtureOK then
 				report.baseline.AICombinationRankingTest = -1
 				local message = tostring(fixtureError)
