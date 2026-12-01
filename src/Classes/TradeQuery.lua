@@ -2500,6 +2500,132 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		report.baseline.CharacterLevel = build.characterLevel
 		bridgeCharacterSnapshot(build, report.baseline)
 		bridgeSocketSnapshot(build, report.baseline)
+		-- Fixed offline baseline fixture; no actual gem or configuration changes.
+		if request.id == "jug-gem-baseline-20261201-01" then
+			local stats = report.baseline
+			stats.AIGemBaselineTest = -1
+			local fixtureOK, fixtureError = pcall(function()
+				local groups = build.skillsTab.socketGroupList
+				local before = bridgePassivePreservationSnapshot(build)
+				local originals = {}
+				local function capture(object)
+					local fields = {}
+					for key, value in pairs(object) do fields[key] = value end
+					originals[object] = fields
+				end
+				capture(groups)
+				local gemCount = 0
+				for _, group in ipairs(groups) do
+					capture(group)
+					capture(group.gemList)
+					for _, gem in ipairs(group.gemList) do capture(gem); gemCount = gemCount + 1 end
+				end
+				local nativeOutput, native, phase, errorLine = build.calcsTab.calcs.getAIGemBaseline(build)
+				if not nativeOutput then
+					stats.AIGemBaselinePhase = phase or 0
+					stats.AIGemBaselineNativeErrorLine = errorLine or 0
+					return
+				end
+				local same, categories = bridgePassivePreservationCompare(before, bridgePassivePreservationSnapshot(build))
+				stats.AIGemBaselinePreservationCategories = categories
+				local function equal(a, b)
+					return a == b or (type(a) == "number" and type(b) == "number" and a ~= a and b ~= b)
+				end
+				local unchanged, objects, matchedObjects = build.skillsTab.socketGroupList == groups, 0, 0
+				for object, fields in pairs(originals) do
+					objects = objects + 1
+					local identical = true
+					for key, value in pairs(fields) do if not equal(value, object[key]) then identical = false; break end end
+					if identical then for key in pairs(object) do if fields[key] == nil then identical = false; break end end end
+					if identical then matchedObjects = matchedObjects + 1 else unchanged = false end
+				end
+				stats.AIGemBaselineObjects = objects
+				stats.AIGemBaselineObjectsMatched = matchedObjects
+				local detached = native.skillGroups ~= groups and #native.skillGroups == #groups
+				for i, group in ipairs(groups) do
+					local other = native.skillGroups[i]
+					if not other or other == group or other.gemList == group.gemList or #other.gemList ~= #group.gemList then
+						detached = false
+					else
+						for j, gem in ipairs(group.gemList) do
+							local clone = other.gemList[j]
+							if clone == gem or clone.gemData ~= gem.gemData or clone.grantedEffect ~= gem.grantedEffect
+								or clone.gemId ~= gem.gemId or clone.level ~= gem.level or clone.quality ~= gem.quality
+								or clone.enabled ~= gem.enabled then detached = false end
+						end
+					end
+				end
+				stats.AIGemBaselineGroups = #groups
+				stats.AIGemBaselineGems = gemCount
+				stats.AIGemBaselineDetached = detached and 1 or 0
+				local keys = {"Life","Mana","ManaUnreserved","Str","Dex","Int","CombinedDPS",
+					"TotalEHP","Armour","FireResist","ColdResist","LightningResist","ChaosResist"}
+				local function compare(reference)
+					local matched = 0
+					for _, key in ipairs(keys) do
+						local a, b = reference[key], nativeOutput[key]
+						if type(a) == "number" and type(b) == "number" and
+							math.abs(a - b) <= 1e-6 * math.max(1, math.abs(a), math.abs(b)) then matched = matched + 1 end
+					end
+					return matched
+				end
+				local mainEnv = build.calcsTab.mainEnv
+				local calcMatches = compare(output)
+				local mainMatches = compare(build.calcsTab.mainOutput or {})
+				stats.AIGemBaselineStatFields = #keys
+				stats.AIGemBaselineCalculatorMatches = calcMatches
+				stats.AIGemBaselineMainMatches = mainMatches
+				-- Compare all active skills by originating group/gem and native
+				-- applied effects, not just by the displayed name or list index.
+				local function signature(skill, list)
+					local groupIndex, gemIndex = 0, 0
+					for i, group in ipairs(list) do
+						if group == skill.socketGroup then
+							groupIndex = i
+							for j, gem in ipairs(group.gemList) do
+								if gem == skill.activeEffect.srcInstance then gemIndex = j; break end
+							end
+							break
+						end
+					end
+					local effects = {}
+					for _, effect in ipairs(skill.effectList or {}) do
+						effects[#effects + 1] = table.concat({tostring(effect.grantedEffect.id),
+							tostring(effect.level), tostring(effect.quality)}, ":")
+					end
+					table.sort(effects)
+					return table.concat({groupIndex, gemIndex, tostring(skill.activeEffect.grantedEffect.id),
+						tostring(skill.activeEffect.level), tostring(skill.activeEffect.quality),
+						skill.skillFlags.disable and "disabled" or "enabled", table.concat(effects, ",")}, "|")
+				end
+				local mainSkills = mainEnv.player.activeSkillList
+				local expected = {}
+				for _, skill in ipairs(mainSkills) do
+					local key = signature(skill, groups)
+					expected[key] = (expected[key] or 0) + 1
+				end
+				local skillMatches = 0
+				for _, skill in ipairs(native.activeSkills) do
+					local key = signature(skill, native.skillGroups)
+					if (expected[key] or 0) > 0 then
+						expected[key] = expected[key] - 1
+						skillMatches = skillMatches + 1
+					end
+				end
+				local mainSkillSame = signature(mainEnv.player.mainSkill, groups) == signature(native.mainSkill, native.skillGroups)
+				stats.AIGemBaselineMainSkills = #mainSkills
+				stats.AIGemBaselineNativeSkills = #native.activeSkills
+				stats.AIGemBaselineSkillMatches = skillMatches
+				stats.AIGemBaselineMainSkillMatches = mainSkillSame and 1 or 0
+				stats.AIGemBaselineTest = same and unchanged and detached and calcMatches == #keys and mainMatches == #keys
+					and #mainSkills > 0 and #mainSkills == #native.activeSkills and skillMatches == #mainSkills
+					and mainSkillSame and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIGemBaselineTest = -1
+				stats.AIGemBaselineErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
 		if request.id == "jug-passive-baseline-20261201-01" then
 			local stats, spec = report.baseline, build.spec
 			stats.AIPassiveBaselineTest = -1
