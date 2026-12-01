@@ -2176,6 +2176,62 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			end)
 			if not fixtureOK then stats.AIPassiveBaselineTest = -1 end
 		end
+		if request.id == "jug-passive-single-20261201-01" then
+			local stats, spec, calcs = report.baseline, build.spec, build.calcsTab.calcs
+			stats.AIPassiveSingleTest = -1
+			local fixtureOK = pcall(function()
+				local original, ids = {}, {}
+				for id, node in pairs(spec.allocNodes) do original[id] = node end
+				for id in pairs(spec.nodes) do ids[#ids + 1] = id end
+				table.sort(ids)
+				local add, remove
+				for _, id in ipairs(ids) do
+					local node = spec.nodes[id]
+					if not node.alloc and node.pathDist == 1 then
+						local candidate = calcs.getAIPassiveNodeOutput(build, id, "add")
+						if candidate then add = id; break end
+					end
+				end
+				for _, id in ipairs(ids) do
+					local node = spec.nodes[id]
+					if node.alloc and node.depends and #node.depends == 1 then
+						local candidate = calcs.getAIPassiveNodeOutput(build, id, "remove")
+						if candidate then remove = id; break end
+					end
+				end
+				local function compare(id, action, prefix)
+					if not id then return false end
+					stats[prefix .. "NodeId"] = id
+					local actual = calcs.getAIPassiveNodeOutput(build, id, action)
+					assert(actual)
+					local calcFunc = build.calcsTab:GetMiscCalculator()
+					local expected = calcFunc({ [action == "add" and "addNodes" or "removeNodes"] = { [spec.nodes[id]] = true } })
+					local checked, matches = 0, 0
+					for _, key in ipairs({"Life","Mana","ManaUnreserved","Str","Dex","Int","CombinedDPS","TotalEHP","Armour","FireResist","ColdResist","LightningResist","ChaosResist"}) do
+						if type(actual[key]) == "number" and type(expected[key]) == "number" then
+							checked = checked + 1
+							if math.abs(actual[key] - expected[key]) <= 1e-6 * math.max(1, math.abs(actual[key]), math.abs(expected[key])) then matches = matches + 1 end
+						end
+					end
+					stats[prefix .. "Fields"], stats[prefix .. "Matches"] = checked, matches
+					stats[prefix .. "DPS"] = actual.CombinedDPS
+					return checked == 13 and matches == checked
+				end
+				local addOK = compare(add, "add", "AIPassiveAdd")
+				local removeOK = compare(remove, "remove", "AIPassiveRemove")
+				local rejected = calcs.getAIPassiveNodeOutput(build, -1, "add") == nil
+					and (not add or calcs.getAIPassiveNodeOutput(build, add, "remove") == nil)
+					and (not remove or calcs.getAIPassiveNodeOutput(build, remove, "add") == nil)
+				local unchanged = build.spec == spec
+				for id, node in pairs(spec.nodes) do
+					if (not not node.alloc) ~= (original[id] ~= nil) or spec.allocNodes[id] ~= original[id] then unchanged = false end
+				end
+				stats.AIPassiveSingleRejected = rejected and 1 or 0
+				stats.AIPassiveSingleUnchanged = unchanged and 1 or 0
+				stats.AIPassiveSingleTest = addOK and removeOK and rejected and unchanged and 1 or 0
+			end)
+			if not fixtureOK then stats.AIPassiveSingleTest = -1 end
+		end
 		if request.id == "jug-socket-validation-20261130-01" then
 			bridgeSocketFixture(report.baseline)
 		end
