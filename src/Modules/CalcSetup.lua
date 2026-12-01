@@ -495,6 +495,12 @@ function calcs.initEnv(build, mode, override, specEnv)
 
 	-- environment variables
 	local override = override or { }
+	-- The AI gem evaluator supplies detached group/gem instances. Never use
+	-- this calculation-only view in MAIN or CALCS (those modes update UI state).
+	if override.aiSkillGroups and mode ~= "CALCULATOR" then
+		error("AI skill groups require CALCULATOR mode")
+	end
+	local socketGroupList = override.aiSkillGroups or build.skillsTab.socketGroupList
 	local modDB = nil
 	local enemyDB = nil
 	local classStats = nil
@@ -1348,7 +1354,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 					local slotGemSocketsCount = 0
 					local socketedGems = { }
 					-- Loop through socket groups to calculate number of socketed gems
-					for _, socketGroup in ipairs(env.build.skillsTab.socketGroupList) do
+					for _, socketGroup in ipairs(socketGroupList) do
 						if (not socketGroup.source and socketGroup.enabled and socketGroup.slot and socketGroup.slot == slotName and socketGroup.gemList) then
 							for _, gem in ipairs(socketGroup.gemList) do
 								if (gem.gemData and gem.enabled) then
@@ -1649,8 +1655,10 @@ function calcs.initEnv(build, mode, override, specEnv)
 			env.calcsInput.skill_number = m_min(m_max(#build.skillsTab.socketGroupList, 1), env.calcsInput.skill_number or 1)
 			env.mainSocketGroup = env.calcsInput.skill_number
 		else
-			build.mainSocketGroup = m_min(m_max(#build.skillsTab.socketGroupList, 1), build.mainSocketGroup or 1)
-			env.mainSocketGroup = build.mainSocketGroup
+			env.mainSocketGroup = m_min(m_max(#socketGroupList, 1), build.mainSocketGroup or 1)
+			if not override.aiSkillGroups then
+				build.mainSocketGroup = env.mainSocketGroup
+			end
 		end
 
 		-- Process supports and put them into the correct buckets
@@ -1665,7 +1673,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 		local processedSockets = {}
 		local socketIndexByGem = {}
 		local slotSocketedCounts = {}
-		for _, group in ipairs(build.skillsTab.socketGroupList) do
+		for _, group in ipairs(socketGroupList) do
 			if group.slot then
 				local socketOffset = slotSocketedCounts[group.slot] or 0
 				for gemIndex, gemInstance in ipairs(group.gemList) do
@@ -1675,7 +1683,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 			end
 		end
 		-- Process support gems adding them to applicable support lists
-		for index, group in ipairs(build.skillsTab.socketGroupList) do
+		for index, group in ipairs(socketGroupList) do
 			local slot = group.slot and build.itemsTab.slots[group.slot]
 			group.slotEnabled = not slot or not slot.weaponSet or slot.weaponSet == (build.itemsTab.activeItemSet.useSecondWeaponSet and 2 or 1)
 			-- if group is main skill or group is enabled 
@@ -1810,7 +1818,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 
 		-- Process active skills adding the applicable supports
 		local socketGroupSkillListList = { }
-		for index, group in ipairs(build.skillsTab.socketGroupList) do
+		for index, group in ipairs(socketGroupList) do
 			if index == env.mainSocketGroup or (group.enabled and group.slotEnabled) then
 				local isTreeSkill = not group.slot and group.source and group.source:lower():find("tree")
 				local slotName = group.slot and group.slot:gsub(" Swap", "") or (isTreeSkill and "Passive Tree") or nil
@@ -1874,7 +1882,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 									if group.source then 
 										if supportLists[slotName] then
 											-- add socketed supports from other socketGroups
-											for _, otherSocketGroup in ipairs(build.skillsTab.socketGroupList) do
+											for _, otherSocketGroup in ipairs(socketGroupList) do
 												if otherSocketGroup.slot and otherSocketGroup.slot == group.slot and not (otherSocketGroup.source and otherSocketGroup.source == group.source) then
 													for _, gem in ipairs(otherSocketGroup.gemList) do
 														if gem.gemData and gem.gemData.grantedEffect and gem.gemData.grantedEffect.support then
@@ -1894,7 +1902,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 									for crossLinkedSupportSlot, crossLinkedSupportGroup in pairs(env.crossLinkedSupportGroups) do
 										for _, crossLinkedSupportedSlot in ipairs(crossLinkedSupportGroup) do
 											if crossLinkedSupportedSlot == slotName and supportLists[crossLinkedSupportSlot] then
-												for _, otherSocketGroup in ipairs(build.skillsTab.socketGroupList) do 
+												for _, otherSocketGroup in ipairs(socketGroupList) do 
 													if otherSocketGroup.slot and otherSocketGroup.slot == crossLinkedSupportSlot then 
 														for _, gem in ipairs(otherSocketGroup.gemList) do
 															if gem.gemData and gem.gemData.grantedEffect and gem.gemData.grantedEffect.support then
@@ -1939,7 +1947,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 		end
 
 		-- Process calculated active skill lists
-		for index, group in ipairs(build.skillsTab.socketGroupList) do
+		for index, group in ipairs(socketGroupList) do
 			local isTreeSkill = not group.slot and group.source and group.source:lower():find("tree")
 			local slotName = group.slot and group.slot:gsub(" Swap", "") or (isTreeSkill and "Passive Tree") or nil
 			socketGroupSkillListList[slotName or "noSlot"] = socketGroupSkillListList[slotName or "noSlot"] or {}
