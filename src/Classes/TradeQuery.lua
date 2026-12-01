@@ -2349,19 +2349,27 @@ end
 
 -- Explicit bounded offline candidate batch. No tree edits or trade calls.
 local function bridgePassiveRequestValid(request)
+	local function array(rows, low, high)
+		if not bridgeArraySize(rows, low, high) then return false end
+		local mt = getmetatable(rows)
+		return not mt or mt.__jsontype ~= "object"
+	end
 	local function integer(v, low, high)
 		return type(v) == "number" and v >= low and v <= high and v % 1 == 0
 	end
 	if not bridgeExactFields(request, {version = true, kind = true, id = true, league = true,
 		expectedLevel = true, expectedPointsUsed = true, confirmedFree = true, refundBudget = true, candidates = true})
+		or request.version ~= 1 or request.kind ~= "passive"
+		or type(request.id) ~= "string" or #request.id < 1 or #request.id > 64 or not request.id:match("^[%w_-]+$")
+		or type(request.league) ~= "string" or #request.league < 1 or #request.league > 100
 		or not integer(request.expectedLevel, 1, 100) or not integer(request.expectedPointsUsed, 0, 300)
 		or not integer(request.confirmedFree, 0, 6) or not integer(request.refundBudget, 0, 6)
-		or not bridgeArraySize(request.candidates, 1, 4) then return false end
+		or not array(request.candidates, 1, 4) then return false end
 	local seen = { reference = true }
 	for _, row in ipairs(request.candidates) do
 		if not bridgeExactFields(row, {id = true, add = true, remove = true})
 			or type(row.id) ~= "string" or #row.id < 1 or #row.id > 64 or not row.id:match("^[%w_-]+$")
-			or seen[row.id] or not bridgeArraySize(row.add, 0, 6) or not bridgeArraySize(row.remove, 0, 6)
+			or seen[row.id] or not array(row.add, 0, 6) or not array(row.remove, 0, 6)
 			or #row.add + #row.remove < 1 or #row.add + #row.remove > 6 then return false end
 		seen[row.id] = true
 		local nodes = {}
@@ -2375,12 +2383,17 @@ local function bridgePassiveRequestValid(request)
 	return true
 end
 
+local function bridgePassiveBaselineValid(request, level, used, ceiling)
+	return level == request.expectedLevel and used == request.expectedPointsUsed
+		and type(ceiling) == "number" and ceiling >= used and ceiling <= 300
+		and ceiling % 1 == 0 and request.confirmedFree <= ceiling - used
+end
+
 local function bridgeProcessPassiveRequest(build, output, request, report)
-	local original = bridgePassivePreservationSnapshot(build)
 	local used = build.spec:CountAllocNodes()
 	local ceiling = build:GetAIPassivePointCeiling()
-	assert(build.characterLevel == request.expectedLevel and used == request.expectedPointsUsed, "passive request baseline mismatch")
-	assert(ceiling and used <= ceiling and request.confirmedFree <= ceiling - used, "passive request budget unavailable")
+	assert(bridgePassiveBaselineValid(request, build.characterLevel, used, ceiling), "passive request baseline or budget mismatch")
+	local original = bridgePassivePreservationSnapshot(build)
 	local previous = build.calcsTab.mainEnv.player
 	local reference = {id = "reference", nativeOutput = output,
 		stats = bridgePassiveSnapshot(build, output, {effectiveItems = previous.itemList,
@@ -3078,6 +3091,81 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			if not fixtureOK then
 				stats.AIPassivePreservationTest = -1
 				stats.AIPassivePreservationErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
+		if request.id == "jug-passive-schema-20261201-01" then
+			local stats = report.baseline
+			stats.AIPassiveSchemaTest = -1
+			local fixtureOK, fixtureError = pcall(function()
+				local before = bridgePassivePreservationSnapshot(build)
+				local checked, passed = 0, 0
+				local function check(value)
+					checked = checked + 1
+					if value then passed = passed + 1 end
+				end
+				local function valid()
+					return dkjson.decode('{"version":1,"kind":"passive","id":"test","league":"Covens","expectedLevel":78,"expectedPointsUsed":101,"confirmedFree":0,"refundBudget":1,"candidates":[{"id":"swap","add":[223],"remove":[2225]}]}')
+				end
+				check(bridgePassiveRequestValid(valid()))
+				local invalid = {
+					function(r) r.version = 2 end,
+					function(r) r.kind = "analysis" end,
+					function(r) r.id = "../test" end,
+					function(r) r.league = "" end,
+					function(r) r.expectedLevel = 101 end,
+					function(r) r.expectedLevel = 78.5 end,
+					function(r) r.expectedPointsUsed = -1 end,
+					function(r) r.confirmedFree = 7 end,
+					function(r) r.refundBudget = true end,
+					function(r) r.extra = true end,
+					function(r) r.candidates = {} end,
+					function(r) r.candidates[2] = r.candidates[1] end,
+					function(r) r.candidates[1].id = "reference" end,
+					function(r) r.candidates[1].extra = true end,
+					function(r) r.candidates[1].add = {223,223} end,
+					function(r) r.candidates[1].remove = {223} end,
+					function(r) r.candidates[1].add = {0} end,
+					function(r) r.candidates[1].add = {223.5} end,
+					function(r) r.candidates[1].add = {true} end,
+					function(r) r.candidates[1].add = {[2] = 223} end,
+					function(r) r.candidates[1].add = {1,2,3,4,5,6} end,
+					function(r) r.candidates[1].add = {}; r.candidates[1].remove = {} end,
+					function(r) r.candidates[1].add = dkjson.decode("{}") end,
+					function(r) r.candidates[1].add = "223" end,
+					function(r) for i = 2, 5 do r.candidates[i] = {id = "row" .. i, add = {i}, remove = {}} end end,
+				}
+				for _, mutate in ipairs(invalid) do
+					local r = valid()
+					mutate(r)
+					check(not bridgePassiveRequestValid(r))
+				end
+				stats.AIPassiveSchemaShapeChecks, stats.AIPassiveSchemaShapePassed = checked, passed
+				local r = valid()
+				local used = build.spec:CountAllocNodes()
+				local ceiling = build:GetAIPassivePointCeiling()
+				r.expectedLevel, r.expectedPointsUsed = build.characterLevel, used
+				check(bridgePassiveBaselineValid(r, build.characterLevel, used, ceiling))
+				check(not bridgePassiveBaselineValid(r, build.characterLevel + 1, used, ceiling))
+				check(not bridgePassiveBaselineValid(r, build.characterLevel, used + 1, ceiling))
+				check(not bridgePassiveBaselineValid(r, build.characterLevel, used, nil))
+				check(not bridgePassiveBaselineValid(r, build.characterLevel, used, used - 1))
+				r.confirmedFree = 1
+				check(not bridgePassiveBaselineValid(r, build.characterLevel, used, used))
+				r.confirmedFree = 0
+				-- Invalid live baseline must stop before any native candidate calculation.
+				r.expectedLevel = build.characterLevel + 1
+				local rejected = {}
+				local ok = pcall(bridgeProcessPassiveRequest, build, output, r, rejected)
+				check(not ok and next(rejected) == nil)
+				local unchanged, count = bridgePassivePreservationCompare(before, bridgePassivePreservationSnapshot(build))
+				check(unchanged and count == 7)
+				stats.AIPassiveSchemaPreservation = count
+				stats.AIPassiveSchemaChecks, stats.AIPassiveSchemaPassed = checked, passed
+				stats.AIPassiveSchemaTest = checked == passed and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIPassiveSchemaTest = -1
+				stats.AIPassiveSchemaErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
 		if request.id == "jug-socket-validation-20261130-01" then
