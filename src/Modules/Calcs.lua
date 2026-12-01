@@ -77,7 +77,7 @@ end
 ---@field removeNodes table<Node|number, boolean>? A set of passive nodes. Only keyed by node id for anointed nodes.
 ---@field repSlotName string? The name of the replaced item slot
 ---@field repItem Item?
----@field repItems table<string, Item>? AI simultaneous non-weapon replacement map
+---@field repItems table<string, Item>? AI simultaneous replacement map keyed by actual equipment slot
 ---@field toggleFlask Item? Item object used as a table key.
 ---@field toggleTincture Item? Item object used as a table key.
 ---@field conditions string[]?
@@ -403,32 +403,69 @@ end
 -- AI candidate resource probe: isolated CALCULATOR cache, never changes selected skills.
 -- Limit the number of native passes and explicitly mark incomplete results.
 -- A bounded, isolated native calculation for simultaneous replacements.
--- Weapon swaps, jewels and special slots are deliberately outside this
--- first primitive. The legacy one-item calculator remains unchanged.
+-- Weapon replacements use the active weapon set, with no implicit removal
+-- of an incompatible off-hand. Jewels and special slots remain unsupported.
+-- The legacy one-item calculator remains unchanged.
 local aiCombinationSlots = { Amulet = true, Belt = true, ["Ring 1"] = true,
-	["Ring 2"] = true, Helmet = true, Gloves = true, Boots = true, ["Body Armour"] = true }
+	["Ring 2"] = true, Helmet = true, Gloves = true, Boots = true, ["Body Armour"] = true,
+	["Weapon 1"] = true, ["Weapon 2"] = true }
+-- Same ordinary weapon-type rules as ItemsTab:IsItemValidForSlot, but
+-- evaluated against the proposed pair rather than the equipped main hand.
+function calcs.isAIWeaponPairValid(weaponInfo, mainHand, offHand)
+	if mainHand and (not mainHand.base or not mainHand.base.weapon) then return false end
+	if not offHand then return true end
+	if not offHand.base then return false end
+	if mainHand and mainHand.weaponData and mainHand.weaponData[1]
+		and mainHand.weaponData[1].countsAsDualWielding then return false end
+	local mainType = mainHand and mainHand.base.type or "None"
+	local offType = offHand.type
+	local offInfo = weaponInfo[offType]
+	if mainType == "Bow" then return offType == "Quiver" end
+	if mainType == "None" then return offType == "Shield" or (offInfo and offInfo.oneHand == true) or false end
+	local mainInfo = weaponInfo[mainType]
+	if not mainInfo or not mainInfo.oneHand then return false end
+	return offType == "Shield" or (offInfo and offInfo.oneHand
+		and ((mainType == "Wand") == (offType == "Wand"))) or false
+end
+
 function calcs.getAICombinationOutput(build, replacements)
 	if type(replacements) ~= "table" then return nil end
 	local count, items = 0, {}
+	local tab = build.itemsTab
+	local suffix = tab.activeItemSet.useSecondWeaponSet and " Swap" or ""
+	local function actualSlot(slot)
+		return (slot == "Weapon 1" or slot == "Weapon 2") and slot .. suffix or slot
+	end
+	local function equipped(slot)
+		local control = tab.slots[actualSlot(slot)]
+		return control and tab.items[control.selItemId]
+	end
 	for slot, item in pairs(replacements) do
 		count = count + 1
-		if count > 3 or not aiCombinationSlots[slot] or not build.itemsTab.slots[slot]
-			or not item.base or not build.itemsTab:IsItemValidForSlot(item, slot) then return nil end
-		items[slot] = item
+		if count > 3 or not aiCombinationSlots[slot] or not tab.slots[actualSlot(slot)]
+			or type(item) ~= "table" or not item.base then return nil end
+		if slot ~= "Weapon 1" and slot ~= "Weapon 2"
+			and not tab:IsItemValidForSlot(item, slot) then return nil end
+		items[actualSlot(slot)] = item
 	end
 	if count < 1 then return nil end
+	if replacements["Weapon 1"] or replacements["Weapon 2"] then
+		if not calcs.isAIWeaponPairValid(build.data.weaponTypeInfo,
+			replacements["Weapon 1"] or equipped("Weapon 1"),
+			replacements["Weapon 2"] or equipped("Weapon 2")) then return nil end
+	end
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
-	local ok, output = pcall(function()
+	local ok, output, details = pcall(function()
 		GlobalCache.cachedData["CALCULATOR"] = {}
 		local override = { repItems = items }
 		local env, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = calcs.initEnv(build, "CALCULATOR", override)
-		for slot, item in pairs(items) do
+		for slot, item in pairs(replacements) do
 			-- A disabled or displaced replacement is not an evaluated combination.
 			if env.player.itemList[slot] ~= item then return nil end
 		end
 		env.triggerSourceCache = {}
 		if calcs.perform(env) == false then return nil end
-		for slot, item in pairs(items) do
+		for slot, item in pairs(replacements) do
 			if env.player.itemList[slot] ~= item then return nil end
 		end
 		local full = calcs.calcFullDPS(build, "CALCULATOR", override, {
@@ -440,10 +477,13 @@ function calcs.getAICombinationOutput(build, replacements)
 			env.player.output.FullDPS = full.combinedDPS
 			env.player.output.FullDotDPS = full.TotalDotDPS
 		end
-		return env.player.output
+		return env.player.output, {
+			repItems = items, effectiveItems = env.player.itemList,
+			mainSkill = env.player.mainSkill, activeSkills = env.player.activeSkillList,
+		}
 	end)
 	GlobalCache.cachedData["CALCULATOR"] = priorCache
-	if ok then return output end
+	if ok then return output, details end
 end
 
 function calcs.getAIResourceProbe(build, override, expectedMain)
