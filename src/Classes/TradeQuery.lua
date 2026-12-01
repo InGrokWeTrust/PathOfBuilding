@@ -1709,11 +1709,119 @@ local function bridgePassiveSnapshot(build, output, native, override)
 	return stats
 end
 
+-- Local-only snapshots: values and object identities, never mailbox contents.
+-- Avoid native save routines that rebuild item data or modify the build.
+local function bridgePassivePreservationSnapshot(build)
+	local spec, tab = build.spec, build.calcsTab
+	local snapshot = { tree = {}, paths = {}, selections = {}, equipment = {}, skills = {}, config = {}, calculation = {} }
+	local function fields(dst, prefix, source, keys)
+		for _, key in ipairs(keys) do dst[prefix .. key] = source[key] end
+	end
+	local function map(dst, prefix, source)
+		dst[prefix .. "@"] = source
+		for key, value in pairs(source or {}) do dst[prefix .. tostring(key)] = value end
+	end
+	local tree, paths, selections = snapshot.tree, snapshot.paths, snapshot.selections
+	tree.spec = spec
+	fields(tree, "", spec, {"tree","treeVersion","curClassId","curAscendClassId","curSecondaryAscendClassId",
+		"allocatedMasteryCount","allocatedMasteryTypeCount","allocatedNotableCount","allocatedKeystoneCount","clusterHashFormatVersion"})
+	map(tree, "alloc:", spec.allocNodes)
+	map(tree, "nodes:", spec.nodes)
+	map(tree, "subgraph:", spec.subGraphs)
+	map(tree, "subAlloc:", spec.allocSubgraphNodes)
+	map(tree, "extended:", spec.allocExtendedNodes)
+	for id, node in pairs(spec.nodes) do
+		local prefix = tostring(id) .. ":"
+		fields(tree, prefix, node, {"alloc","type","ascendancyName","isProxy","conqueredBy","overrideType","isTattoo"})
+		fields(paths, prefix, node, {"pathDist","connectedToStart","visited"})
+		map(paths, prefix .. "path:", node.path)
+		map(paths, prefix .. "depends:", node.depends)
+		map(paths, prefix .. "linked:", node.linked)
+		map(paths, prefix .. "radius:", node.intuitiveLeapLikesAffecting)
+	end
+	for _, key in ipairs({"masterySelections","jewels","hashOverrides","allocatedMasteryTypes","allocatedTattooTypes","ignoredNodes"}) do
+		map(selections, key .. ":", spec[key])
+	end
+	local items, equipment = build.itemsTab, snapshot.equipment
+	fields(equipment, "", items, {"activeItemSetId","activeItemSet"})
+	map(equipment, "items:", items.items)
+	for slot, control in pairs(items.slots) do
+		fields(equipment, "slot:" .. slot .. ":", control, {"selItemId","active","nodeId"})
+	end
+	for id, item in pairs(items.items) do
+		fields(equipment, "item:" .. tostring(id) .. ":", item, {"raw","variant","variantAlt","variantAlt2","variantAlt3","variantAlt4","variantAlt5"})
+		for i, socket in ipairs(item.sockets or {}) do
+			fields(equipment, "socket:" .. tostring(id) .. ":" .. i .. ":", socket, {"color","group"})
+		end
+	end
+	local skills, skillState = build.skillsTab, snapshot.skills
+	fields(skillState, "", skills, {"activeSkillSetId","socketGroupList"})
+	map(skillState, "groups:", skills.socketGroupList)
+	for i, group in ipairs(skills.socketGroupList) do
+		local prefix = tostring(i) .. ":"
+		fields(skillState, prefix, group, {"enabled","includeInFullDPS","groupCount","slot","source","mainActiveSkill","mainActiveSkillCalcs","imbuedSupport"})
+		map(skillState, prefix .. "gem:", group.gemList)
+		for j, gem in ipairs(group.gemList) do
+			fields(skillState, prefix .. j .. ":", gem, {"nameSpec","skillId","gemData","level","quality","enabled","enableGlobal1",
+				"enableGlobal2","count","skillPart","skillPartCalcs","skillStageCount","skillStageCountCalcs",
+				"skillMineCount","skillMineCountCalcs","skillMinion","skillMinionCalcs","skillMinionItemSet",
+				"skillMinionItemSetCalcs","skillMinionSkill","skillMinionSkillCalcs"})
+		end
+	end
+	local config, configState = build.configTab, snapshot.config
+	fields(configState, "", config, {"activeConfigSetId","input"})
+	map(configState, "input:", config.input)
+	for id, set in pairs(config.configSets or {}) do
+		local prefix = tostring(id) .. ":"
+		map(configState, prefix .. "input:", set.input)
+		for i, block in ipairs(set.customModsList or {}) do
+			fields(configState, prefix .. "mod:" .. i .. ":", block, {"title","text","enabled"})
+		end
+	end
+	local calc = snapshot.calculation
+	fields(calc, "build:", build, {"characterLevel","characterLevelAutoMode","mainSocketGroup","buildFlag","unsaved"})
+	fields(calc, "tab:", tab, {"mainEnv","mainOutput"})
+	for key, value in pairs(tab.mainOutput or {}) do
+		if type(value) == "number" or type(value) == "boolean" or type(value) == "string" then calc["output:" .. key] = value end
+	end
+	local cache = tab.calcs.getAIPassiveCacheSnapshot()
+	for mode, row in pairs(cache) do
+		calc["cache:" .. mode] = row.reference
+		for key, value in pairs(row.entries) do calc["cache:" .. mode .. ":" .. tostring(key)] = value end
+	end
+	return snapshot
+end
+
+local function bridgePassivePreservationCompare(before, after)
+	local categories = {"tree","paths","selections","equipment","skills","config","calculation"}
+	local count, first = 0, 0
+	local function equal(a, b)
+		return a == b or (type(a) == "number" and type(b) == "number" and a ~= a and b ~= b)
+	end
+	for i, key in ipairs(categories) do
+		local a, b = before[key], after[key]
+		local same = true
+		for field, value in pairs(a) do if not equal(value, b[field]) then same = false; break end end
+		if same then for field in pairs(b) do if a[field] == nil then same = false; break end end end
+		if same then count = count + 1 elseif first == 0 then first = i end
+	end
+	return count == #categories, count, first
+end
+
 local function bridgeEvaluatePassive(build, addIds, removeIds, confirmedFree, refundBudget)
-	local output, details, override = build.calcsTab.calcs.getAIPassiveChangeOutput(build, addIds, removeIds, confirmedFree, refundBudget)
-	if not output then return nil, details end
-	local stats = bridgePassiveSnapshot(build, output, details.native, override)
-	return { stats = stats, nativeOutput = output, points = details, override = override }
+	local before = bridgePassivePreservationSnapshot(build)
+	local ok, candidate, reason = pcall(function()
+		local output, details, override = build.calcsTab.calcs.getAIPassiveChangeOutput(build, addIds, removeIds, confirmedFree, refundBudget)
+		if not output then return nil, details end
+		local stats = bridgePassiveSnapshot(build, output, details.native, override)
+		return { stats = stats, nativeOutput = output, points = details, override = override }
+	end)
+	local unchanged, count, category = bridgePassivePreservationCompare(before, bridgePassivePreservationSnapshot(build))
+	-- Fail closed, never try to silently repair or overwrite the user's tree.
+	if not unchanged then return nil, 16, category end
+	if not ok then return nil, 17 end
+	if candidate then candidate.stats.AIPassivePreservationCategories = count end
+	return candidate, reason
 end
 
 -- Match the existing equipment performance weights. Ranking is offline and
