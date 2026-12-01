@@ -17,6 +17,7 @@ from ai_resource_summary import summarize
 
 REPO = "InGrokWeTrust/pob-trade-exchange"
 SLOTS = {"Weapon 2", "Ring 1", "Ring 2", "Amulet", "Belt", "Gloves", "Body Armour"}
+COMBINATION_SLOTS = SLOTS | {"Weapon 1", "Helmet", "Boots"}
 ELEMENTS = {"fire", "cold", "lightning", "chaos"}
 ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 MAX_REQUEST = 16384
@@ -74,7 +75,63 @@ def read_remote(path, branch, limit):
     except (ValueError, KeyError, TypeError):
         raise BridgeError("Invalid remote JSON.") from None
 
+def finite_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def validate_combination_request(job, league, budget):
+    if set(job) != {"version", "kind", "id", "league", "maxChaos", "combinations"}:
+        raise BridgeError("Invalid combination request fields.")
+    if type(job["version"]) is not int or job["version"] != 1 or job["league"] != league:
+        raise BridgeError("Invalid combination version or league.")
+    if not isinstance(job["id"], str) or not ID.fullmatch(job["id"]):
+        raise BridgeError("Invalid combination request ID.")
+    if type(job["maxChaos"]) is not int or not 1 <= job["maxChaos"] <= budget:
+        raise BridgeError("Combination budget exceeds local approval.")
+    rows = job["combinations"]
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 8:
+        raise BridgeError("Expected one to eight combinations.")
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"id", "items"}:
+            raise BridgeError("Invalid combination fields.")
+        key = row["id"]
+        if not isinstance(key, str) or not ID.fullmatch(key) or key in seen:
+            raise BridgeError("Invalid or duplicate combination ID.")
+        seen.add(key)
+        items = row["items"]
+        if not isinstance(items, list) or not 2 <= len(items) <= 3:
+            raise BridgeError("Expected two or three distinct slots.")
+        slots, total = set(), 0
+        for item in items:
+            if not isinstance(item, dict) or set(item) not in (
+                {"slot", "amount", "equipped"}, {"slot", "amount", "itemText"}
+            ):
+                raise BridgeError("Invalid combination item fields.")
+            slot, amount = item["slot"], item["amount"]
+            if not isinstance(slot, str) or slot not in COMBINATION_SLOTS or slot in slots:
+                raise BridgeError("Invalid or duplicate combination slot.")
+            slots.add(slot)
+            if not finite_number(amount) or not 0 <= amount <= job["maxChaos"]:
+                raise BridgeError("Invalid combination item price.")
+            if "equipped" in item:
+                if item["equipped"] is not True or amount != 0:
+                    raise BridgeError("Equipped references must be free.")
+            else:
+                raw = item["itemText"]
+                if not isinstance(raw, str) or not 1 <= len(raw.encode("utf-8")) <= 4096 or "\x00" in raw:
+                    raise BridgeError("Invalid combination item text.")
+                if amount <= 0:
+                    raise BridgeError("Replacement price must be positive.")
+            total += amount
+        if total > job["maxChaos"]:
+            raise BridgeError("Combination exceeds budget.")
+    return job
+
+
 def validate_request(job, league, level, budget):
+    if isinstance(job, dict) and job.get("kind") == "combination":
+        return validate_combination_request(job, league, budget)
     if isinstance(job, dict) and job.get("kind") == "analysis":
         if set(job) != {"version", "kind", "id", "league"}:
             raise BridgeError("Invalid offline analysis request fields.")
@@ -152,7 +209,69 @@ def validate_skill_resources(report):
             raise BridgeError("Uncalculated skill has resource data.")
 
 
+def validate_combination_report(report, job):
+    common = {"version", "kind", "id", "league", "generatedAt", "status"}
+    if not isinstance(report, dict) or type(report.get("version")) is not int or any(
+        report.get(k) != job[k] for k in ("version", "kind", "id", "league")
+    ):
+        raise BridgeError("Combination result does not match request.")
+    if type(report.get("generatedAt")) is not int or report["generatedAt"] <= 0:
+        raise BridgeError("Invalid combination timestamp.")
+    if report.get("status") == "error":
+        if set(report) != common | {"reason"} or report["reason"] != "offline calculation unavailable":
+            raise BridgeError("Invalid combination error.")
+        return report
+    if report.get("status") != "ok" or set(report) != common | {"baseline", "combinations"}:
+        raise BridgeError("Invalid combination result fields.")
+    baseline = report["baseline"]
+    if not isinstance(baseline, dict) or not baseline or not all(finite_number(v) for v in baseline.values()):
+        raise BridgeError("Invalid combination baseline.")
+    if type(baseline.get("CharacterLevel")) is not int or not 1 <= baseline["CharacterLevel"] <= 100:
+        raise BridgeError("Invalid combination character level.")
+    if baseline.get("AICombinationEquipmentUnchanged") != 1:
+        raise BridgeError("Combination equipment preservation not confirmed.")
+    expected = {r["id"]: sum(i["amount"] for i in r["items"]) for r in job["combinations"]}
+    rows = report["combinations"]
+    if not isinstance(rows, list) or len(rows) != len(expected):
+        raise BridgeError("Invalid combination result count.")
+    seen, rejected = set(), False
+    previous_rank = None
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            raise BridgeError("Invalid combination result row.")
+        key = row["id"]
+        if key not in expected or key in seen or not finite_number(row.get("amount")) or not math.isclose(
+            row["amount"], expected[key], rel_tol=1e-9, abs_tol=1e-9
+        ):
+            raise BridgeError("Combination result identity or price mismatch.")
+        seen.add(key)
+        if row.get("status") == "rejected":
+            if set(row) != {"id", "amount", "status", "reason"} or row["reason"] != "combination unavailable":
+                raise BridgeError("Invalid rejected combination.")
+            rejected = True
+        elif row.get("status") == "evaluated":
+            if rejected or set(row) != {"id", "amount", "status", "score", "stats", "validationRank"}:
+                raise BridgeError("Invalid evaluated combination.")
+            stats = row["stats"]
+            if not finite_number(row["score"]) or not isinstance(stats, dict) or not stats or not all(
+                finite_number(v) for v in stats.values()
+            ):
+                raise BridgeError("Invalid combination statistics.")
+            hard, resource = row["validationRank"], stats.get("AIResourceScenarioRank")
+            if type(hard) is not int or hard not in (0, 1, 2) or type(resource) is not int or resource not in (0, 1, 2):
+                raise BridgeError("Invalid combination ranking.")
+            rank = (hard, resource, row["score"], -row["amount"])
+            if previous_rank is not None and rank > previous_rank:
+                raise BridgeError("Combination ranking order mismatch.")
+            previous_rank = rank
+        else:
+            raise BridgeError("Unknown combination status.")
+    return report
+
+
 def validate_report(report, job):
+    if job.get("kind") == "combination":
+        return validate_combination_report(report, job)
     if job.get("kind") == "analysis":
         allowed = {"version", "kind", "id", "league", "generatedAt", "status", "baseline", "reason", "skills", "skillCount"}
         if not isinstance(report, dict) or set(report) - allowed:
@@ -215,7 +334,7 @@ def cycle(root, args):
     if job is None:
         return "No request in private mailbox."
     job = validate_request(job, args.league, args.level, args.max_chaos)
-    analysis = job.get("kind") == "analysis"
+    analysis = job.get("kind") in {"analysis", "combination"}
     filename = "result-" + job["id"] + ".json"
     remote_path = "results/" + filename
     if read_remote(remote_path, branch, MAX_REPORT) is not None:
@@ -225,7 +344,7 @@ def cycle(root, args):
     local_report = root / filename
     if local_report.exists():
         report = validate_report(read_local(local_report, MAX_REPORT), job)
-        if analysis:
+        if job.get("kind") == "analysis":
             summary = summarize(report)
             if summary is not None:
                 report["resourceSummary"] = summary
