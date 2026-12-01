@@ -1616,8 +1616,10 @@ local function bridgeValidationRank(candidate)
 	local mana = candidate.stats.MainSkillManaAffordable
 	local resist = candidate.stats.ElementalResistanceCapsMet
 	local sockets = candidate.stats.AISocketRequirementsMet
-	if attr == 0 or mana == 0 or resist == 0 or sockets == 0 then return 0 end
-	if attr == 1 and mana == 1 and resist == 1 and sockets == 1 then return 2 end
+	local skills = candidate.stats.AICombinationMainSkillMet
+	local displaced = candidate.stats.AICombinationDisplacedItems or 0
+	if attr == 0 or mana == 0 or resist == 0 or sockets == 0 or skills == 0 or displaced > 0 then return 0 end
+	if attr == 1 and mana == 1 and resist == 1 and sockets == 1 and skills ~= -1 then return 2 end
 	return 1
 end
 
@@ -1779,6 +1781,155 @@ local function bridgeCombinationFixture(build, baseline, stats)
 		and restored and unchanged and 1 or 0
 end
 
+-- Shared offline combination evaluation. Physical socket fit is evaluated
+-- against the entire effective item set, not independent item deltas.
+-- Socket evidence is explicit for each changed item; missing evidence is unknown.
+local function bridgeEvaluateCombination(build, baseline, replacements, socketEvidence, amount, generator)
+	local output, details = build.calcsTab.calcs.getAICombinationOutput(build, replacements)
+	if not output or not details then return nil end
+	local stats = bridgeSnapshot(output)
+	local groups, unassigned = bridgeSocketGroups(build)
+	local result = unassigned > 0 and -1 or 1
+	local checked, failed, unknown = 0, 0, 0
+	for slot, slotGroups in pairs(groups) do
+		local evidence = not replacements[slot] or socketEvidence[slot] == true
+		local fit = bridgeSocketFit(slotGroups, details.effectiveItems[slot], evidence)
+		checked = checked + 1
+		if fit.AISocketRequirementsMet == 0 then
+			failed = failed + 1
+			result = 0
+		elseif fit.AISocketRequirementsMet ~= 1 then
+			unknown = unknown + 1
+			if result ~= 0 then result = -1 end
+		end
+	end
+	stats.AISocketRequirementsMet = result
+	stats.AISocketSlotsChecked, stats.AISocketSlotsFailed, stats.AISocketSlotsUnknown = checked, failed, unknown
+	local mainEnv = build.calcsTab.mainEnv
+	local previous = mainEnv and mainEnv.player
+	local main = details.mainSkill
+	stats.AICombinationMainSkillMet = -1
+	if previous and previous.mainSkill and previous.mainSkill.activeEffect and main and main.activeEffect then
+		local old = previous.mainSkill
+		stats.AICombinationMainSkillMet = (old.socketGroup == main.socketGroup
+			and old.activeEffect.grantedEffect.id == main.activeEffect.grantedEffect.id
+			and main.skillFlags and not main.skillFlags.disable) and 1 or 0
+	end
+	local disabled, displaced = 0, 0
+	for _, skill in ipairs(details.activeSkills or {}) do
+		if skill.skillFlags and skill.skillFlags.disable then disabled = disabled + 1 end
+	end
+	for slot in pairs(previous and previous.itemList or {}) do
+		if not replacements[slot] and not details.effectiveItems[slot] then displaced = displaced + 1 end
+	end
+	stats.AICombinationDisabledSkills = disabled
+	stats.AICombinationDisplacedItems = displaced
+	bridgeRecoverySnapshot(output, stats)
+	local score = generator.WeightedRatioOutputs(baseline, output, {
+		{ label = "Combined DPS", stat = "CombinedDPS", weightMult = 1 },
+		{ label = "Effective Hit Pool", stat = "TotalEHP", weightMult = 1 },
+		{ label = "Life", stat = "Life", weightMult = 0.5 },
+	})
+	if type(score) ~= "number" or score ~= score or math.abs(score) >= math.huge then return nil end
+	return { stats = stats, score = score, amount = amount, nativeOutput = output,
+		repItems = details.repItems }
+end
+
+local function bridgeRankCombinations(build, candidates)
+	bridgeSortCandidates(candidates, function(candidate)
+		bridgeResourceProbe(build, { repItems = candidate.repItems }, candidate.nativeOutput, candidate.stats)
+		bridgeRecoverySnapshot(candidate.nativeOutput, candidate.stats)
+	end)
+end
+
+-- Offline native weapon-pair and combined-ranking fixture for the current
+-- equipped weapon and shield. Test items are never equipped or searched.
+local function bridgeCombinationRankingFixture(self, build, baseline, stats)
+	stats.AICombinationRankingTest = -1
+	local calcs, tab = build.calcsTab.calcs, build.itemsTab
+	local suffix = tab.activeItemSet.useSecondWeaponSet and " Swap" or ""
+	local wSlot, oSlot = tab.slots["Weapon 1" .. suffix], tab.slots["Weapon 2" .. suffix]
+	local aSlot = tab.slots.Amulet
+	local w = wSlot and tab.items[wSlot.selItemId]
+	local o = oSlot and tab.items[oSlot.selItemId]
+	local a = aSlot and tab.items[aSlot.selItemId]
+	if not w or not o or o.type ~= "Shield" or not a then return end
+	local wid, oid, aid = wSlot.selItemId, oSlot.selItemId, aSlot.selItemId
+	local info = build.data.weaponTypeInfo
+	local function fake(kind, weapon)
+		return { type = kind, base = { type = kind, weapon = weapon and true or nil } }
+	end
+	local mace, wand, bow, staff = fake("One Handed Mace", true), fake("Wand", true),
+		fake("Bow", true), fake("Staff", true)
+	local shield, quiver = fake("Shield", false), fake("Quiver", false)
+	local cases = {
+		{ mace, shield, true }, { mace, wand, false }, { wand, mace, false },
+		{ wand, wand, true }, { bow, quiver, true }, { bow, shield, false },
+		{ staff, shield, false }, { staff, nil, true }, { nil, shield, true },
+		{ shield, mace, false },
+	}
+	local passed = 0
+	for _, case in ipairs(cases) do
+		if calcs.isAIWeaponPairValid(info, case[1], case[2]) == case[3] then passed = passed + 1 end
+	end
+	stats.AICombinationWeaponCases, stats.AICombinationWeaponPassed = #cases, passed
+	local rejected = calcs.getAICombinationOutput(build, { ["Weapon 1"] = o, ["Weapon 2"] = w }) == nil
+	stats.AICombinationBadWeaponRejected = rejected and 1 or 0
+	local pair = { ["Weapon 1"] = w, ["Weapon 2"] = o }
+	local triple = { ["Weapon 1"] = w, ["Weapon 2"] = o, Amulet = a }
+	local evidence = { ["Weapon 1"] = true, ["Weapon 2"] = true, Amulet = true }
+	local generator = self.tradeQueryGenerator
+	local function evaluate(items, known, price)
+		local row = bridgeEvaluateCombination(build, baseline, items, known, price, generator)
+		assert(row, "combination evaluation unavailable")
+		return row
+	end
+	local cheap, dear = evaluate(pair, evidence, 1), evaluate(pair, evidence, 2)
+	local third = evaluate(triple, evidence, 3)
+	local unknown = evaluate(pair, { ["Weapon 1"] = true, ["Weapon 2"] = false }, 1)
+	local raw = table.concat({ "Rarity: RARE", "AI Socket Fixture", o.baseName,
+		"--------", "Sockets: R", "--------", "Item Level: 75" }, "\n")
+	local badShield = new("Item"):Item(raw)
+	local bad = evaluate({ ["Weapon 1"] = w, ["Weapon 2"] = badShield }, evidence, 1)
+	local rows = { unknown, dear, bad, third, cheap }
+	stats.AICombinationRankingRows = #rows
+	stats.AICombinationPairValidationRank = bridgeValidationRank(cheap)
+	stats.AICombinationTripleValidationRank = bridgeValidationRank(third)
+	stats.AICombinationUnknownSocketRank = bridgeValidationRank(unknown)
+	stats.AICombinationBadSocketRank = bridgeValidationRank(bad)
+	stats.AICombinationUnknownSocketStatus = unknown.stats.AISocketRequirementsMet
+	stats.AICombinationBadSocketStatus = bad.stats.AISocketRequirementsMet
+	bridgeRankCombinations(build, rows)
+	local ranked = rows[1] == cheap and rows[2] == dear and rows[3] == third
+		and rows[4] == unknown and rows[5] == bad
+	stats.AICombinationRankingOrderPassed = ranked and 1 or 0
+	local probed = 0
+	for _, row in ipairs(rows) do probed = probed + row.stats.AIResourceProbeAttempted end
+	stats.AICombinationRankingProbeCount = probed
+	stats.AICombinationRankingResourceComplete = (cheap.stats.AIResourceManaComplete == 1
+		and dear.stats.AIResourceManaComplete == 1 and third.stats.AIResourceManaComplete == 1) and 1 or 0
+	local compared, matched = 0, true
+	for _, key in ipairs({ "CombinedDPS", "TotalEHP", "Life", "Mana", "ManaUnreserved", "Str", "Dex",
+		"Int", "Armour", "FireResist", "ColdResist", "LightningResist", "ChaosResist" }) do
+		local original = baseline[key]
+		local x, y = cheap.nativeOutput[key], third.nativeOutput[key]
+		if type(original) == "number" and type(x) == "number" and type(y) == "number" then
+			compared = compared + 1
+			if math.abs(x-original) > 1e-6 * math.max(1,math.abs(original))
+				or math.abs(y-original) > 1e-6 * math.max(1,math.abs(original)) then matched = false end
+		else matched = false end
+	end
+	stats.AICombinationWeaponPairFields = compared
+	stats.AICombinationWeaponPairMatches = matched and 1 or 0
+	local unchanged = wSlot.selItemId == wid and oSlot.selItemId == oid and aSlot.selItemId == aid
+		and tab.items[wid] == w and tab.items[oid] == o and tab.items[aid] == a
+	stats.AICombinationRankingEquipmentUnchanged = unchanged and 1 or 0
+	stats.AICombinationRankingTest = (passed == #cases and rejected and matched and unchanged
+		and stats.AICombinationPairValidationRank == 2 and stats.AICombinationTripleValidationRank == 2
+		and stats.AICombinationUnknownSocketStatus == -1 and stats.AICombinationBadSocketStatus == 0
+		and ranked and probed == 3 and stats.AICombinationRankingResourceComplete == 1) and 1 or 0
+end
+
 function TradeQueryClass:PollAIBuildAnalysis()
 	local now = os.time()
 	if self.aiAnalysisPollAt and now >= self.aiAnalysisPollAt and now - self.aiAnalysisPollAt < 5 then return end
@@ -1840,6 +1991,11 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		-- Exercise the same candidate probe offline without changing equipped gear.
 		bridgeResourceProbe(build, {}, output, report.baseline)
 		bridgeRecoverySnapshot(output, report.baseline)
+		if request.id == "jug-combination-ranking-20261201-01" then
+			report.baseline.AICombinationRankingTest = -1
+			local fixtureOK = pcall(bridgeCombinationRankingFixture, self, build, output, report.baseline)
+			if not fixtureOK then report.baseline.AICombinationRankingTest = -1 end
+		end
 		if request.id == "jug-combination-native-20261201-01" then
 			report.baseline.AICombinationFixtureTest = -1
 			local fixtureOK = pcall(bridgeCombinationFixture, build, output, report.baseline)
