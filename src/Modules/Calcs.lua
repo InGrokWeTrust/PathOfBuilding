@@ -495,6 +495,22 @@ function calcs.getAICombinationOutput(build, replacements)
 	return nil, nil, phase, line
 end
 
+-- Read-only passive baseline for offline comparisons. Use a fresh native
+-- calculator and restore the shared cache even when calculation fails.
+function calcs.getAIPassiveBaseline(build)
+	local priorCache = GlobalCache.cachedData["CALCULATOR"]
+	local ok, output = pcall(function()
+		GlobalCache.cachedData["CALCULATOR"] = {}
+		local _, baseline = calcs.getMiscCalculator(build)
+		return baseline
+	end)
+	GlobalCache.cachedData["CALCULATOR"] = priorCache
+	if ok and type(output) == "table" and type(output.Life) == "number" then
+		return output
+	end
+	return nil
+end
+
 function calcs.getAIResourceProbe(build, override, expectedMain)
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
 	local ok, result = pcall(function()
