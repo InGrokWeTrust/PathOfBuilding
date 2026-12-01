@@ -119,13 +119,20 @@ def validate_combination_request(job, league, budget):
                     raise BridgeError("Equipped references must be free.")
             else:
                 raw = item["itemText"]
-                if not isinstance(raw, str) or not 1 <= len(raw.encode("utf-8")) <= 4096 or "\x00" in raw:
+                try:
+                    valid_raw = isinstance(raw, str) and 1 <= len(raw.encode("utf-8")) <= 4096 and "\x00" not in raw
+                except UnicodeError:
+                    valid_raw = False
+                if not valid_raw:
                     raise BridgeError("Invalid combination item text.")
                 if amount <= 0:
                     raise BridgeError("Replacement price must be positive.")
             total += amount
         if total > job["maxChaos"]:
             raise BridgeError("Combination exceeds budget.")
+    # Local pretty-printing and ASCII escaping can expand the remote payload.
+    if len(json.dumps(job, indent=2, allow_nan=False).encode("utf-8")) > MAX_REQUEST:
+        raise BridgeError("Staged combination request exceeds local size limit.")
     return job
 
 
