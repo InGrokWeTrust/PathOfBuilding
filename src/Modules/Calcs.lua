@@ -78,6 +78,7 @@ end
 ---@field repSlotName string? The name of the replaced item slot
 ---@field repItem Item?
 ---@field repItems table<string, Item>? AI simultaneous replacement map keyed by actual equipment slot
+---@field aiSkillGroups table? Detached calculation-only socket groups for AI gem evaluation
 ---@field toggleFlask Item? Item object used as a table key.
 ---@field toggleTincture Item? Item object used as a table key.
 ---@field conditions string[]?
@@ -585,6 +586,37 @@ local function aiPassiveOutput(build, override)
 	GlobalCache.cachedData["CALCULATOR"] = priorCache
 	if ok and type(output) == "table" and type(output.Life) == "number" then return output, nil, extra, native end
 	return nil, 5, phase, not ok and (tonumber(tostring(output):match(":(%d+):")) or 0) or 0
+end
+
+-- Clone only mutable skill group and gem instances. Retain native gem data,
+-- granted effects and item identities; never replace the build's saved lists.
+-- The same detached view is used by the main, Full DPS and trigger passes.
+local function aiDetachedSkillGroups(build)
+	local groups = {}
+	for i, group in ipairs(build.skillsTab.socketGroupList) do
+		local copy = {}
+		for key, value in pairs(group) do copy[key] = value end
+		copy.gemList = {}
+		copy.displayGemList, copy.displaySkillList, copy.displaySkillListCalcs = nil, nil, nil
+		for j, gem in ipairs(group.gemList) do
+			local instance = {}
+			for key, value in pairs(gem) do instance[key] = value end
+			instance.displayEffect, instance.supportEffect = nil, nil
+			copy.gemList[j] = instance
+		end
+		groups[i] = copy
+	end
+	return groups
+end
+
+-- Unchanged native baseline using the isolated gem calculation path.
+-- Reuse the existing protected native calculation and Full DPS roll-up.
+function calcs.getAIGemBaseline(build)
+	local groups = aiDetachedSkillGroups(build)
+	local output, reason, phaseOrExtra, nativeOrErrorLine = aiPassiveOutput(build, { aiSkillGroups = groups })
+	if not output then return nil, reason, phaseOrExtra, nativeOrErrorLine end
+	nativeOrErrorLine.skillGroups = groups
+	return output, nativeOrErrorLine
 end
 
 -- Evaluate one ordinary passive. Point availability is checked separately.
