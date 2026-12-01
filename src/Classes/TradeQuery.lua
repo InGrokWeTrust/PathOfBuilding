@@ -1612,6 +1612,110 @@ end
 
 -- Shared production and offline validation path. Hard requirements take
 -- precedence over advisory combined resource scenarios.
+-- Passive candidates use the same native requirements and resource probes
+-- as equipment candidates, but must preserve the current items and skills.
+local function bridgePassiveCompatibility(stats)
+	local unknown = false
+	for _, key in ipairs({ "AttributeRequirementsMet", "ElementalResistanceCapsMet",
+		"MainSkillManaAffordable", "AISocketRequirementsMet", "AIPassiveItemsMet",
+		"AIPassiveSkillsMet", "AIPassiveMainSkillMet", "AIPassiveMainLifeAffordable" }) do
+		if stats[key] == 0 then return 0 end
+		if stats[key] ~= 1 then unknown = true end
+	end
+	return unknown and -1 or 1
+end
+
+local function bridgePassiveResourceStatus(stats)
+	-- Combined native expenditure is a stress scenario, not an actual rotation.
+	local unknown = false
+	for _, key in ipairs({ "AIManaFullPoolBurstMargin", "AIManaAllRatesCombatMargin",
+		"AIRecoveryLifeAllRatesCombatMargin" }) do
+		local value = bridgeRecoveryNumber(stats[key])
+		if value == nil then unknown = true
+		elseif value < 0 then return 0 end
+	end
+	if stats.AIResourceManaComplete ~= 1 or stats.AIResourceLifeComplete ~= 1 then unknown = true end
+	return unknown and -1 or 1
+end
+
+local function bridgePassiveSnapshot(build, output, native, override)
+	local stats = bridgeSnapshot(output)
+	local previous = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player
+	stats.AIPassiveItemsMet, stats.AIPassiveSkillsMet, stats.AIPassiveMainSkillMet = -1, -1, -1
+	if previous and native and type(previous.itemList) == "table" and type(native.effectiveItems) == "table" then
+		local changed, count = 0, 0
+		for slot, item in pairs(previous.itemList) do
+			count = count + 1
+			if native.effectiveItems[slot] ~= item then changed = changed + 1 end
+		end
+		for slot in pairs(native.effectiveItems) do
+			if not previous.itemList[slot] then changed = changed + 1 end
+		end
+		stats.AIPassiveItemsChecked, stats.AIPassiveItemsChanged = count, changed
+		stats.AIPassiveItemsMet = changed == 0 and 1 or 0
+		local groups, unassigned = bridgeSocketGroups(build)
+		stats.AISocketRequirementsMet = unassigned > 0 and -1 or 1
+		stats.AISocketSlotsChecked = 0
+		for slot, slotGroups in pairs(groups) do
+			local fit = bridgeSocketFit(slotGroups, native.effectiveItems[slot], true)
+			stats.AISocketSlotsChecked = stats.AISocketSlotsChecked + 1
+			if fit.AISocketRequirementsMet == 0 then stats.AISocketRequirementsMet = 0
+			elseif fit.AISocketRequirementsMet ~= 1 and stats.AISocketRequirementsMet ~= 0 then
+				stats.AISocketRequirementsMet = -1
+			end
+		end
+	end
+	local function skillId(skill)
+		return skill and skill.activeEffect and skill.activeEffect.grantedEffect
+			and skill.activeEffect.grantedEffect.id
+	end
+	local function enabled(skill)
+		return skill and skill.skillFlags and not skill.skillFlags.disable
+	end
+	if previous and native and skillId(previous.mainSkill) and skillId(native.mainSkill) then
+		stats.AIPassiveMainSkillMet = (previous.mainSkill.socketGroup == native.mainSkill.socketGroup
+			and skillId(previous.mainSkill) == skillId(native.mainSkill) and enabled(native.mainSkill)) and 1 or 0
+	end
+	if previous and native and type(previous.activeSkillList) == "table" and type(native.activeSkills) == "table" then
+		-- Match each enabled baseline skill exactly once by configured group
+		-- and effect ID; do not mistake an already disabled skill for a loss.
+		local matched, missing, unknown, count = {}, 0, 0, 0
+		for _, old in ipairs(previous.activeSkillList) do
+			if enabled(old) then
+				count = count + 1
+				if not skillId(old) then unknown = unknown + 1
+				else
+					local found
+					for i, candidate in ipairs(native.activeSkills) do
+						if not matched[i] and enabled(candidate) and old.socketGroup == candidate.socketGroup
+							and skillId(old) == skillId(candidate) then found = i; break end
+					end
+					if found then matched[found] = true else missing = missing + 1 end
+				end
+			elseif not old.skillFlags then unknown = unknown + 1 end
+		end
+		stats.AIPassiveSkillsChecked, stats.AIPassiveSkillsMissing = count, missing
+		stats.AIPassiveSkillsMet = missing > 0 and 0 or (unknown > 0 or count == 0) and -1 or 1
+	end
+	local lifeCost = bridgeRecoveryNumber(output.LifeCost)
+	local lifePool = bridgeRecoveryNumber(output.LifeUnreserved)
+	stats.AIPassiveMainLifeAffordable = -1
+	if lifeCost == 0 then stats.AIPassiveMainLifeAffordable = 1
+	elseif lifeCost and lifeCost > 0 and lifePool then stats.AIPassiveMainLifeAffordable = lifePool > lifeCost and 1 or 0 end
+	bridgeResourceProbe(build, override, output, stats)
+	bridgeRecoverySnapshot(output, stats)
+	stats.AIPassiveCompatibility = bridgePassiveCompatibility(stats)
+	stats.AIPassiveResourceStatus = bridgePassiveResourceStatus(stats)
+	return stats
+end
+
+local function bridgeEvaluatePassive(build, addIds, removeIds, confirmedFree, refundBudget)
+	local output, details, override = build.calcsTab.calcs.getAIPassiveChangeOutput(build, addIds, removeIds, confirmedFree, refundBudget)
+	if not output then return nil, details end
+	local stats = bridgePassiveSnapshot(build, output, details.native, override)
+	return { stats = stats, nativeOutput = output, points = details, override = override }
+end
+
 local function bridgeValidationRank(candidate)
 	local attr = candidate.stats.AttributeRequirementsMet
 	local mana = candidate.stats.MainSkillManaAffordable
