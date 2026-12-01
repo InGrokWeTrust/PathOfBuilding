@@ -2698,6 +2698,102 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIPassiveCompatibilityErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
+		if request.id == "jug-passive-ranking-20261201-01" then
+			local stats, spec = report.baseline, build.spec
+			stats.AIPassiveRankingTest = -1
+			local fixtureOK, fixtureError = pcall(function()
+				local original, used = {}, spec:CountAllocNodes()
+				for id, node in pairs(spec.allocNodes) do original[id] = node end
+				local checks, passed = 0, 0
+				local function check(value)
+					checks = checks + 1
+					if value then passed = passed + 1 end
+				end
+				local base = { CombinedDPS = 100, TotalEHP = 100, Life = 100 }
+				local function row(id, dps, changes, refunds, compatibility, resources)
+					local s = {}
+					for _, key in ipairs({"AttributeRequirementsMet","ElementalResistanceCapsMet","MainSkillManaAffordable",
+						"AISocketRequirementsMet","AIPassiveItemsMet","AIPassiveSkillsMet","AIPassiveMainSkillMet","AIPassiveMainLifeAffordable"}) do s[key] = 1 end
+					s.AttributeRequirementsMet = compatibility
+					s.AIResourceManaComplete, s.AIResourceLifeComplete = 1, 1
+					s.AIManaFullPoolBurstMargin, s.AIRecoveryLifeAllRatesCombatMargin = 1, 1
+					s.AIManaAllRatesCombatMargin = resources == 1 and 1 or resources == 0 and -1 or nil
+					return { id = id, stats = s, nativeOutput = { CombinedDPS = dps, TotalEHP = 100, Life = 100 },
+						points = { pointsAdded = changes - refunds, refundsRequired = refunds } }
+				end
+				local ref = row("reference", 100, 0, 0, 1, 1)
+				local candidates = {
+					row("failedHard", 900, 2, 1, 0, 1), row("unknownHard", 800, 2, 1, -1, 1),
+					row("failedResource", 700, 2, 1, 1, 0), row("unknownResource", 600, 2, 1, 1, -1),
+					row("gainB", 120, 2, 1, 1, 1), row("gainA", 120, 2, 1, 1, 1),
+					row("gainEfficient", 120, 1, 0, 1, 1), row("gainMoreRefund", 120, 2, 2, 1, 1),
+					row("loss", 90, 2, 1, 1, 1), row("missing", nil, 2, 1, 1, 1),
+					row("neutral", 100, 2, 1, 1, 1),
+				}
+				local ordered = bridgeRankPassives(base, ref, candidates)
+				local expected = {"gainEfficient","gainA","gainB","gainMoreRefund","reference","neutral","loss","missing",
+					"unknownResource","failedResource","unknownHard","failedHard"}
+				for i, id in ipairs(expected) do
+					local r = ordered[i]
+					check(r and r.id == id and r.stats.AIPassiveRank == i)
+					check(r and r.stats.AIPassiveRecommendationEligible == (i <= 4 and 1 or 0))
+				end
+				check(math.abs(ordered[1].score - 8) < 1e-6)
+				check(math.abs(ordered[2].stats.AIPassiveGainPerChange - 4) < 1e-6)
+				check(ref.score == 0)
+				check(bridgePassiveScore({CombinedDPS = 0, TotalEHP = 100, Life = 100}, base) == nil)
+				check(bridgePassiveScore(base, {CombinedDPS = math.huge, TotalEHP = 100, Life = 100}) == nil)
+				stats.AIPassiveRankingPolicyChecks, stats.AIPassiveRankingPolicyPassed = checks, passed
+				-- Real native candidates: the previously validated swap and refund-only.
+				local previous = build.calcsTab.mainEnv.player
+				local reference = { id = "reference", nativeOutput = output,
+					stats = bridgePassiveSnapshot(build, output, {effectiveItems = previous.itemList,
+						mainSkill = previous.mainSkill, activeSkills = previous.activeSkillList}, {}),
+					points = {pointsAdded = 0, refundsRequired = 0} }
+				local swap, reason = bridgeEvaluatePassive(build, {223}, {2225}, 0, 1)
+				if not swap then stats.AIPassiveRankingNativeReason = type(reason) == "number" and reason or 0; stats.AIPassiveRankingTest = 0; return end
+				local refund, refundReason = bridgeEvaluatePassive(build, {}, {2225}, 0, 1)
+				if not refund then stats.AIPassiveRankingNativeReason = type(refundReason) == "number" and refundReason or 0; stats.AIPassiveRankingTest = 0; return end
+				swap.id, refund.id = "swap", "refund"
+				local nativeRows = bridgeRankPassives(output, reference, {swap, refund})
+				stats.AIPassiveRankingNativeRows = #nativeRows
+				for _, r in ipairs(nativeRows) do
+					local prefix = "AIPassiveRanking_" .. r.id .. "_"
+					stats[prefix .. "Score"] = r.score
+					stats[prefix .. "Rank"] = r.stats.AIPassiveRank
+					stats[prefix .. "Eligible"] = r.stats.AIPassiveRecommendationEligible
+					stats[prefix .. "Compatibility"] = r.stats.AIPassiveCompatibility
+					stats[prefix .. "Resources"] = r.stats.AIPassiveResourceStatus
+					stats[prefix .. "DPS"] = r.nativeOutput.CombinedDPS
+					stats[prefix .. "EHP"] = r.nativeOutput.TotalEHP
+					stats[prefix .. "Life"] = r.nativeOutput.Life
+				end
+				check(#nativeRows == 3)
+				check(reference.stats.AIPassiveCompatibility == 1 and reference.stats.AIPassiveResourceStatus == 1)
+				check(reference.score == 0 and reference.stats.AIPassiveRecommendationEligible == 0)
+				check(swap.stats.AIPassiveCompatibility == 1 and swap.stats.AIPassiveResourceStatus == 1)
+				check(swap.score and swap.score < 0 and swap.stats.AIPassiveRecommendationEligible == 0)
+				check(reference.stats.AIPassiveRank < swap.stats.AIPassiveRank)
+				local expectedGain = ((swap.nativeOutput.CombinedDPS / output.CombinedDPS
+					+ swap.nativeOutput.TotalEHP / output.TotalEHP
+					+ 0.5 * swap.nativeOutput.Life / output.Life) / 2.5 - 1) * 100
+				check(swap.score and math.abs(swap.score - expectedGain) < 1e-6)
+				check(refund.score ~= nil and refund.points.refundsRequired == 1 and refund.points.pointsAdded == 0)
+				local unchanged = build.spec == spec and spec:CountAllocNodes() == used
+				for id, node in pairs(spec.nodes) do
+					if (not not node.alloc) ~= (original[id] ~= nil) or spec.allocNodes[id] ~= original[id] then unchanged = false end
+				end
+				for id, node in pairs(original) do if spec.allocNodes[id] ~= node then unchanged = false end end
+				stats.AIPassiveRankingUnchanged = unchanged and 1 or 0
+				check(unchanged)
+				stats.AIPassiveRankingChecks, stats.AIPassiveRankingPassed = checks, passed
+				stats.AIPassiveRankingTest = checks == passed and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIPassiveRankingTest = -1
+				stats.AIPassiveRankingErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
 		if request.id == "jug-socket-validation-20261130-01" then
 			bridgeSocketFixture(report.baseline)
 		end
