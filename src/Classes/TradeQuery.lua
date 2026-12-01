@@ -2902,6 +2902,107 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIPassiveRankingErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
+		if request.id == "jug-passive-preservation-20261201-01" then
+			local stats, spec, calcs = report.baseline, build.spec, build.calcsTab.calcs
+			stats.AIPassivePreservationTest = -1
+			local fixtureOK, fixtureError = pcall(function()
+				local original = bridgePassivePreservationSnapshot(build)
+				local checked, passed = 0, 0
+				local function check(value)
+					checked = checked + 1
+					if value then passed = passed + 1 end
+				end
+				local categories = {"tree","paths","selections","equipment","skills","config","calculation"}
+				-- Test detection using detached snapshot records, never live state.
+				local a, b = {}, {}
+				for _, key in ipairs(categories) do a[key] = { test = 1 }; b[key] = { test = 1 } end
+				local same, count, first = bridgePassivePreservationCompare(a, b)
+				check(same and count == 7 and first == 0)
+				for i, key in ipairs(categories) do
+					b[key].test = 2
+					same, count, first = bridgePassivePreservationCompare(a, b)
+					check(not same and count == 6 and first == i)
+					b[key].test = nil
+					same, count, first = bridgePassivePreservationCompare(a, b)
+					check(not same and count == 6 and first == i)
+					b[key].test = 1
+					b[key].extra = true
+					same, count, first = bridgePassivePreservationCompare(a, b)
+					check(not same and count == 6 and first == i)
+					b[key].extra = nil
+				end
+				stats.AIPassivePreservationPolicyChecks, stats.AIPassivePreservationPolicyPassed = checked, passed
+				local steps, categoryMatches = 0, 0
+				local function verify()
+					steps = steps + 1
+					local unchanged, matched, failed = bridgePassivePreservationCompare(original, bridgePassivePreservationSnapshot(build))
+					categoryMatches = categoryMatches + matched
+					stats.AIPassivePreservationSteps = steps
+					stats.AIPassivePreservationCategoryMatches = categoryMatches
+					stats.AIPassivePreservationFailedCategory = failed
+					check(unchanged)
+					return unchanged
+				end
+				local function compare(actual, expected)
+					local fields, matches = 0, 0
+					for _, key in ipairs({"Life","Mana","ManaUnreserved","Str","Dex","Int","CombinedDPS","TotalEHP","Armour","FireResist","ColdResist","LightningResist","ChaosResist"}) do
+						if actual and expected and type(actual[key]) == "number" and type(expected[key]) == "number" then
+							fields = fields + 1
+							if math.abs(actual[key] - expected[key]) <= 1e-6 * math.max(1, math.abs(actual[key]), math.abs(expected[key])) then matches = matches + 1 end
+						end
+					end
+					return fields == 13 and matches == fields, matches
+				end
+				local baseline = calcs.getAIPassiveBaseline(build)
+				local baselineOK, baselineMatches = compare(baseline, output)
+				check(baselineOK)
+				if not verify() then stats.AIPassivePreservationTest = 0; return end
+				local firstSwap, firstRefund
+				for repeatIndex = 1, 2 do
+					local swap, reason, category = bridgeEvaluatePassive(build, {223}, {2225}, 0, 1)
+					if not swap then
+						stats.AIPassivePreservationNativeReason = reason or 0
+						stats.AIPassivePreservationFailedCategory = category or 0
+						stats.AIPassivePreservationTest = 0
+						return
+					end
+					check(swap.stats.AIPassivePreservationCategories == 7)
+					if not verify() then stats.AIPassivePreservationTest = 0; return end
+					local refund, refundReason, refundCategory = bridgeEvaluatePassive(build, {}, {2225}, 0, 1)
+					if not refund then
+						stats.AIPassivePreservationNativeReason = refundReason or 0
+						stats.AIPassivePreservationFailedCategory = refundCategory or 0
+						stats.AIPassivePreservationTest = 0
+						return
+					end
+					check(refund.stats.AIPassivePreservationCategories == 7)
+					if not verify() then stats.AIPassivePreservationTest = 0; return end
+					if repeatIndex == 1 then firstSwap, firstRefund = swap, refund
+					else
+						local swapOK, swapMatches = compare(swap.nativeOutput, firstSwap.nativeOutput)
+						local refundOK, refundMatches = compare(refund.nativeOutput, firstRefund.nativeOutput)
+						check(swapOK); check(refundOK)
+						stats.AIPassivePreservationRepeatMatches = swapMatches + refundMatches
+					end
+					local rejected, rejectedReason = bridgeEvaluatePassive(build, {223}, {}, 0, 0)
+					check(not rejected and rejectedReason == 13)
+					if not verify() then stats.AIPassivePreservationTest = 0; return end
+				end
+				local after = calcs.getAIPassiveBaseline(build)
+				local afterOK, afterMatches = compare(after, baseline)
+				check(afterOK)
+				if not verify() then stats.AIPassivePreservationTest = 0; return end
+				stats.AIPassivePreservationBaselineMatches = baselineMatches + afterMatches
+				stats.AIPassivePreservationNodes = 0
+				for _ in pairs(spec.nodes) do stats.AIPassivePreservationNodes = stats.AIPassivePreservationNodes + 1 end
+				stats.AIPassivePreservationChecks, stats.AIPassivePreservationPassed = checked, passed
+				stats.AIPassivePreservationTest = checked == passed and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIPassivePreservationTest = -1
+				stats.AIPassivePreservationErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
 		if request.id == "jug-socket-validation-20261130-01" then
 			bridgeSocketFixture(report.baseline)
 		end
