@@ -1710,6 +1710,75 @@ local function bridgeCandidateSortFixture(stats)
 end
 
 -- Read-only offline analysis. Explicit local opt-in; never calls trade APIs.
+-- Native combination smoke test: no live trade, no equipment assignment.
+local function bridgeCombinationFixture(build, baseline, stats)
+	stats.AICombinationFixtureTest = -1
+	local calcs = build.calcsTab.calcs
+	local itemsTab = build.itemsTab
+	local amuletSlot, ringSlot = itemsTab.slots["Amulet"], itemsTab.slots["Ring 1"]
+	local amulet = amuletSlot and itemsTab.items[amuletSlot.selItemId]
+	local ring = ringSlot and itemsTab.items[ringSlot.selItemId]
+	if not amulet or not ring then return end
+	local amuletId, ringId = amuletSlot.selItemId, ringSlot.selItemId
+	local function close(a,b)
+		return type(a) == "number" and type(b) == "number"
+			and math.abs(a-b) <= 1e-6 * math.max(1, math.abs(a), math.abs(b))
+	end
+	local function equivalent(a,b)
+		local checked, matched = 0, true
+		for _, key in ipairs({"Life","Mana","ManaUnreserved","Str","Dex","Int",
+			"CombinedDPS","TotalEHP","Armour","FireResist","ColdResist","LightningResist","ChaosResist"}) do
+			if a[key] ~= nil or b[key] ~= nil then
+				checked = checked + 1
+				if not close(a[key],b[key]) then matched = false end
+			end
+		end
+		return checked, checked >= 10 and matched
+	end
+	local same = calcs.getAICombinationOutput(build, { Amulet = amulet, ["Ring 1"] = ring })
+	assert(same, "same-item combination unavailable")
+	local checked, matched = equivalent(baseline, same)
+	stats.AICombinationSamePairFields = checked
+	stats.AICombinationSamePairMatches = matched and 1 or 0
+	local function fixture(base, mod)
+		return new("Item"):Item(table.concat({"Rarity: RARE","AI Combination Fixture",base,
+			"--------","Item Level: 75","--------",mod}, "\n"))
+	end
+	local lowA, highA = fixture("Amber Amulet","+100 to maximum Mana"), fixture("Amber Amulet","+200 to maximum Mana")
+	local lowR, highR = fixture("Coral Ring","10% increased maximum Mana"), fixture("Coral Ring","110% increased maximum Mana")
+	local calcFunc = build.calcsTab:GetMiscCalculator()
+	local single = calcs.getAICombinationOutput(build, { Amulet = highA })
+	local legacy = calcFunc({ repSlotName = "Amulet", repItem = highA })
+	assert(single and legacy, "single-item regression unavailable")
+	local singleCount, singleMatch = equivalent(legacy, single)
+	stats.AICombinationSingleFields = singleCount
+	stats.AICombinationSingleMatches = singleMatch and 1 or 0
+	local function pair(a,b)
+		local out = calcs.getAICombinationOutput(build, { Amulet = a, ["Ring 1"] = b })
+		assert(out and type(out.Mana) == "number", "missing pair mana")
+		return out
+	end
+	local ll, hl, lh, hh = pair(lowA,lowR), pair(highA,lowR), pair(lowA,highR), pair(highA,highR)
+	stats.AICombinationLowLowMana, stats.AICombinationHighLowMana = ll.Mana, hl.Mana
+	stats.AICombinationLowHighMana, stats.AICombinationHighHighMana = lh.Mana, hh.Mana
+	local interaction = hh.Mana - lh.Mana - hl.Mana + ll.Mana
+	stats.AICombinationManaInteraction = interaction
+	local interacts = hl.Mana > ll.Mana and lh.Mana > ll.Mana
+		and hh.Mana > hl.Mana and hh.Mana > lh.Mana and interaction > 0
+	stats.AICombinationInteractionPassed = interacts and 1 or 0
+	local invalid = calcs.getAICombinationOutput(build, { ["Ring 1"] = highA }) == nil
+		and calcs.getAICombinationOutput(build, { ["Weapon 1"] = highA }) == nil
+	stats.AICombinationInvalidSlotRejected = invalid and 1 or 0
+	local restored = amuletSlot.selItemId == amuletId and ringSlot.selItemId == ringId
+		and itemsTab.items[amuletId] == amulet and itemsTab.items[ringId] == ring
+	stats.AICombinationEquipmentUnchanged = restored and 1 or 0
+	local _, after = build.calcsTab:GetMiscCalculator()
+	local _, unchanged = equivalent(baseline, after)
+	stats.AICombinationBaselineUnchanged = unchanged and 1 or 0
+	stats.AICombinationFixtureTest = matched and singleMatch and interacts and invalid
+		and restored and unchanged and 1 or 0
+end
+
 function TradeQueryClass:PollAIBuildAnalysis()
 	local now = os.time()
 	if self.aiAnalysisPollAt and now >= self.aiAnalysisPollAt and now - self.aiAnalysisPollAt < 5 then return end
@@ -1771,6 +1840,11 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		-- Exercise the same candidate probe offline without changing equipped gear.
 		bridgeResourceProbe(build, {}, output, report.baseline)
 		bridgeRecoverySnapshot(output, report.baseline)
+		if request.id == "jug-combination-native-20261201-01" then
+			report.baseline.AICombinationFixtureTest = -1
+			local fixtureOK = pcall(bridgeCombinationFixture, build, output, report.baseline)
+			if not fixtureOK then report.baseline.AICombinationFixtureTest = -1 end
+		end
 		if request.id == "jug-recovery-validation-20261130-01" then
 			bridgeRecoveryFixture(report.baseline)
 		end
