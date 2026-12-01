@@ -895,6 +895,17 @@ function buildMode:SyncLoadouts()
 	return treeList, itemList, skillList, configList
 end
 
+-- AI planning ceiling, not proof of completed quests or unspent points.
+-- Reuse the same campaign reward table and native extra points as PoB.
+function buildMode:GetAIPassivePointCeiling()
+	local level = self.characterLevel
+	local output = self.calcsTab and self.calcsTab.mainOutput
+	if type(level) ~= "number" or level < 1 or level > 100 or level % 1 ~= 0 or not output then return nil end
+	local extra = output.ExtraPoints or 0
+	if type(extra) ~= "number" or extra < 0 or extra > 100 or extra % 1 ~= 0 then return nil end
+	return level - 1 + acts[#acts].questPoints + extra
+end
+
 function buildMode:EstimatePlayerProgress()
 	if self.spec then
 		local PointsUsed, AscUsed, SecondaryAscUsed = self.spec:CountAllocNodes()
