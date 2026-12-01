@@ -2309,7 +2309,8 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIPassivePathErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
-		if request.id == "jug-passive-budget-20261201-01" or request.id == "jug-passive-budget-20261201-02" then
+		if request.id == "jug-passive-budget-20261201-01" or request.id == "jug-passive-budget-20261201-02"
+			or request.id == "jug-passive-budget-20261201-03" then
 			local stats, spec, calcs = report.baseline, build.spec, build.calcsTab.calcs
 			stats.AIPassiveBudgetTest = -1
 			local fixtureOK, fixtureError = pcall(function()
@@ -2401,13 +2402,18 @@ function TradeQueryClass:PollAIBuildAnalysis()
 					end
 					check(false)
 				else
-				check(details.pointsAfter == used and details.pointsAdded == 1 and details.refundsRequired == 1)
-				stats.AIPassiveBudgetPointsAfter = details.pointsAfter
-				stats.AIPassiveBudgetRefunds = details.refundsRequired
-				stats.AIPassiveBudgetMixedDPS = actual.CombinedDPS
-				local calcFunc = build.calcsTab:GetMiscCalculator()
-				local expected = calcFunc({ addNodes = { [spec.nodes[add]] = true }, removeNodes = { [spec.nodes[remove]] = true } })
-				check(compare(actual, expected, "AIPassiveBudgetMixed"))
+					check(details.pointsAfter == used and details.pointsAdded == 1 and details.refundsRequired == 1)
+					stats.AIPassiveBudgetPointsAfter = details.pointsAfter
+					stats.AIPassiveBudgetRefunds = details.refundsRequired
+					stats.AIPassiveBudgetMixedDPS = actual.CombinedDPS
+					stats.AIPassiveBudgetCandidateExtraPresent = type(actual.ExtraPoints) == "number" and 1 or 0
+					stats.AIPassiveBudget_baselineNativeExtra = details.baselineNativeExtra
+					stats.AIPassiveBudget_candidateNativeExtra = details.candidateNativeExtra
+					check(type(details.baselineNativeExtra) == "number" and details.baselineNativeExtra == details.candidateNativeExtra
+						and details.baselineNativeExtra == (build.calcsTab.mainOutput.ExtraPoints or 0))
+					local calcFunc = build.calcsTab:GetMiscCalculator()
+					local expected = calcFunc({ addNodes = { [spec.nodes[add]] = true }, removeNodes = { [spec.nodes[remove]] = true } })
+					check(compare(actual, expected, "AIPassiveBudgetMixed"))
 				end
 
 				local unchanged = build.spec == spec and spec:CountAllocNodes() == used
