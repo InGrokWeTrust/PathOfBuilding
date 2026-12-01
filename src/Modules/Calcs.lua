@@ -497,6 +497,19 @@ end
 
 -- Read-only passive baseline for offline comparisons. Use a fresh native
 -- calculator and restore the shared cache even when calculation fails.
+-- Shallow cache ownership/entry snapshot for read-only optimiser auditing.
+-- Do not copy cached environments recursively (they contain cycles).
+function calcs.getAIPassiveCacheSnapshot()
+	local snapshot = {}
+	for _, mode in ipairs({"MAIN", "CALCULATOR"}) do
+		local cache = GlobalCache.cachedData[mode]
+		local row = { reference = cache, entries = {} }
+		for key, value in pairs(cache or {}) do row.entries[key] = value end
+		snapshot[mode] = row
+	end
+	return snapshot
+end
+
 function calcs.getAIPassiveBaseline(build)
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
 	local ok, output = pcall(function()
