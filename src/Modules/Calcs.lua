@@ -429,7 +429,7 @@ function calcs.isAIWeaponPairValid(weaponInfo, mainHand, offHand)
 end
 
 function calcs.getAICombinationOutput(build, replacements)
-	if type(replacements) ~= "table" then return nil end
+	if type(replacements) ~= "table" then return nil, nil, 1 end
 	local count, items = 0, {}
 	local tab = build.itemsTab
 	local suffix = tab.activeItemSet.useSecondWeaponSet and " Swap" or ""
@@ -443,35 +443,41 @@ function calcs.getAICombinationOutput(build, replacements)
 	for slot, item in pairs(replacements) do
 		count = count + 1
 		if count > 3 or not aiCombinationSlots[slot] or not tab.slots[actualSlot(slot)]
-			or type(item) ~= "table" or not item.base then return nil end
+			or type(item) ~= "table" or not item.base then return nil, nil, 2 end
 		if slot ~= "Weapon 1" and slot ~= "Weapon 2"
-			and not tab:IsItemValidForSlot(item, slot) then return nil end
+			and not tab:IsItemValidForSlot(item, slot) then return nil, nil, 3 end
 		items[actualSlot(slot)] = item
 	end
-	if count < 1 then return nil end
+	if count < 1 then return nil, nil, 4 end
 	if replacements["Weapon 1"] or replacements["Weapon 2"] then
 		if not calcs.isAIWeaponPairValid(build.data.weaponTypeInfo,
 			replacements["Weapon 1"] or equipped("Weapon 1"),
-			replacements["Weapon 2"] or equipped("Weapon 2")) then return nil end
+			replacements["Weapon 2"] or equipped("Weapon 2")) then return nil, nil, 5 end
 	end
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
-	local ok, output, details = pcall(function()
+	local phase = 10
+	local ok, output, details, rejected = pcall(function()
 		GlobalCache.cachedData["CALCULATOR"] = {}
 		local override = { repItems = items }
 		local env, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = calcs.initEnv(build, "CALCULATOR", override)
+		phase = 11
 		for slot, item in pairs(replacements) do
 			-- A disabled or displaced replacement is not an evaluated combination.
-			if env.player.itemList[slot] ~= item then return nil end
+			if env.player.itemList[slot] ~= item then return nil, nil, 6 end
 		end
+		phase = 12
 		env.triggerSourceCache = {}
-		if calcs.perform(env) == false then return nil end
+		if calcs.perform(env) == false then return nil, nil, 7 end
+		phase = 13
 		for slot, item in pairs(replacements) do
-			if env.player.itemList[slot] ~= item then return nil end
+			if env.player.itemList[slot] ~= item then return nil, nil, 8 end
 		end
+		phase = 14
 		local full = calcs.calcFullDPS(build, "CALCULATOR", override, {
 			cachedPlayerDB = cachedPlayerDB, cachedEnemyDB = cachedEnemyDB,
 			cachedMinionDB = cachedMinionDB, env = nil, triggerSourceCache = env.triggerSourceCache,
 		})
+		phase = 15
 		if #full.skills > 0 then
 			env.player.output.SkillDPS = full.skills
 			env.player.output.FullDPS = full.combinedDPS
@@ -483,7 +489,10 @@ function calcs.getAICombinationOutput(build, replacements)
 		}
 	end)
 	GlobalCache.cachedData["CALCULATOR"] = priorCache
-	if ok then return output, details end
+	if ok then return output, details, rejected end
+	-- Numeric-only failure diagnostics; do not export native paths or messages.
+	local line = tonumber(tostring(output):match(":(%d+):")) or 0
+	return nil, nil, phase, line
 end
 
 function calcs.getAIResourceProbe(build, override, expectedMain)
