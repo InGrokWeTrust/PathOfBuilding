@@ -3118,6 +3118,157 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIGemCombinationErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
+		-- Compatibility policy fixture: native results plus separately labelled
+		-- synthetic negative input checks for the requirement classifiers.
+		if request.id == "jug-gem-compatibility-20261202-01" then
+			local stats = report.baseline
+			stats.AIGemCompatibilityTest = -1
+			local fixtureOK, fixtureError = pcall(function()
+				local calcs = build.calcsTab.calcs
+				local groups = build.skillsTab.socketGroupList
+				local main = build.calcsTab.mainEnv.player.mainSkill
+				local groupIndex, critIndex, damageIndex, triggerGroup, triggerIndex
+				for i, group in ipairs(groups) do
+					for j, gem in ipairs(group.gemList) do
+						local id = gem.gemData and gem.gemData.grantedEffectId
+						if group == main.socketGroup then
+							groupIndex = i
+							if id == "SupportIncreasedCriticalStrikes" then critIndex = j
+							elseif id == "SupportIncreasedCriticalDamage" then damageIndex = j end
+						end
+						if id == "SupportCastWhenDamageTaken" and gem.enabled then triggerGroup, triggerIndex = i,j end
+					end
+				end
+				assert(groupIndex and critIndex and damageIndex and triggerGroup and triggerIndex, "fixture requires current Sunder and trigger setup")
+				local before = bridgePassivePreservationSnapshot(build)
+				local originals = {}
+				local function capture(object)
+					local fields = {}
+					for key,value in pairs(object) do fields[key] = value end
+					originals[object] = fields
+				end
+				capture(groups)
+				for _,group in ipairs(groups) do
+					capture(group); capture(group.gemList)
+					for _,gem in ipairs(group.gemList) do capture(gem) end
+				end
+				local checks, passed, preserves, preservedCount = 0,0,0,0
+				local function check(value)
+					checks = checks + 1
+					if value then passed = passed + 1 end
+					stats.AIGemCompatibilityChecks, stats.AIGemCompatibilityPassed = checks,passed
+				end
+				local function equal(a,b)
+					return a == b or (type(a) == "number" and type(b) == "number" and a ~= a and b ~= b)
+				end
+				local function preserve()
+					local same,categories = bridgePassivePreservationCompare(before,bridgePassivePreservationSnapshot(build))
+					local identical = true
+					for object, fields in pairs(originals) do
+						for key,value in pairs(fields) do if not equal(value,object[key]) then identical = false end end
+						for key in pairs(object) do if fields[key] == nil then identical = false end end
+					end
+					preserves = preserves + 1
+					if same and identical then preservedCount = preservedCount + 1 end
+					stats.AIGemCompatibilityPreservationChecks = preserves
+					stats.AIGemCompatibilityPreservationPassed = preservedCount
+					stats.AIGemCompatibilityPreservationCategories = categories
+					check(same and identical)
+					assert(same and identical,"preservation failed")
+				end
+				local base,reference,phase,errorLine = calcs.getAIGemBaseline(build)
+				preserve()
+				if not base then
+					stats.AIGemCompatibilityBaselinePhase = phase or 0
+					stats.AIGemCompatibilityBaselineErrorLine = errorLine or 0
+					return
+				end
+				local function record(prefix,out,native)
+					local evidence = bridgeGemCompatibility(build,out,native,reference)
+					for _,key in ipairs({"requirementsMet","attributesMet","socketsMet","supportsMet","activeSkillsMet","triggersMet",
+						"changedSupports","appliedChangedSupports","lostSupports","disabledSkills","changedTriggerGroups"}) do
+						stats[prefix .. key:sub(1,1):upper() .. key:sub(2)] = evidence[key]
+					end
+					stats[prefix .. "UnusedCount"] = #evidence.unused
+					stats[prefix .. "DPS"] = out.CombinedDPS
+					preserve()
+					return evidence
+				end
+				local baseline = record("AIGemCompatibilityBaseline",base,reference)
+				check(baseline.requirementsMet == 1)
+				check(baseline.socketsMet == 1 and baseline.attributesMet == 1)
+				-- Diagnostic positions refer to the saved skill group/gem list.
+				-- No free-form strings are added to the numeric mailbox schema.
+				for i,unused in ipairs(baseline.unused) do
+					if i <= 12 then
+						stats["AIGemCompatibilityUnused" .. i .. "Group"] = unused.groupIndex
+						stats["AIGemCompatibilityUnused" .. i .. "Gem"] = unused.gemIndex
+						local known = {SupportCastWhenDamageTaken=1,SupportMoreDuration=2,SupportIncreasedDuration=2,
+							SupportLifeTap=3,SupportFasterAttacks=4,SupportMarkOnHit=5,SupportCullingStrike=6,
+							SupportFasterCasting=7,SupportIncreasedCriticalStrikes=8,SupportIncreasedCriticalDamage=9,
+							SupportFirePenetration=10,SupportRuthless=11,SupportElementalDamageWithAttacks=12}
+						local effect = groups[unused.groupIndex].gemList[unused.gemIndex].gemData.grantedEffectId
+						stats["AIGemCompatibilityUnused" .. i .. "KnownId"] = known[effect] or 0
+					end
+				end
+				check(#baseline.unused == (stats.AISocketSupportsUnused or -1))
+				local function evaluate(i,j,id,level,quality,prefix)
+					local gem = groups[i].gemList[j]
+					local out,native,p,line = calcs.getAIGemChangeOutput(build,i,j,gem.gemId,id,level,quality)
+					if not out then
+						stats[prefix .. "Error"] = native or 0
+						stats[prefix .. "Phase"] = p or 0
+						stats[prefix .. "ErrorLine"] = line or 0
+						preserve()
+						return nil
+					end
+					return record(prefix,out,native)
+				end
+				local crit,damage = groups[groupIndex].gemList[critIndex],groups[groupIndex].gemList[damageIndex]
+				local positive = evaluate(groupIndex,critIndex,crit.gemId,crit.level,crit.quality == 0 and 20 or 0,"AIGemCompatibilityQuality")
+				assert(positive,"quality candidate unavailable")
+				check(positive.requirementsMet == 1 and positive.appliedChangedSupports == 1)
+				local incompatible = evaluate(groupIndex,critIndex,"Metadata/Items/Gems/SkillGemSupportSpellEcho",crit.level,crit.quality,"AIGemCompatibilitySpellEcho")
+				assert(incompatible,"incompatible candidate unavailable")
+				check(incompatible.requirementsMet == 0 and incompatible.supportsMet == 0 and incompatible.appliedChangedSupports == 0)
+				local duplicate = evaluate(groupIndex,critIndex,damage.gemId,damage.level,damage.quality,"AIGemCompatibilityDuplicate")
+				assert(duplicate,"duplicate candidate unavailable")
+				check(duplicate.requirementsMet == 0 and duplicate.supportsMet == 0)
+				local trigger = groups[triggerGroup].gemList[triggerIndex]
+				local alteredTrigger = evaluate(triggerGroup,triggerIndex,trigger.gemId,trigger.level,trigger.quality == 0 and 20 or 0,"AIGemCompatibilityTrigger")
+				assert(alteredTrigger,"trigger candidate unavailable")
+				check(alteredTrigger.changedTriggerGroups == 1 and alteredTrigger.triggersMet ~= 1 and alteredTrigger.requirementsMet ~= 1)
+				-- Classifier-only checks: these are not native character predictions.
+				local fake = {}
+				for key,value in pairs(base) do fake[key] = value end
+				fake.Str,fake.ReqStr = 0,100
+				local attrFail = bridgeGemCompatibility(build,fake,reference,reference)
+				stats.AIGemCompatibilitySyntheticAttributeFail = attrFail.attributesMet
+				check(attrFail.attributesMet == 0 and attrFail.requirementsMet == 0)
+				fake.ReqStr,fake.ReqStrString = nil,nil
+				local attrUnknown = bridgeGemCompatibility(build,fake,reference,reference)
+				stats.AIGemCompatibilitySyntheticAttributeUnknown = attrUnknown.attributesMet
+				check(attrUnknown.attributesMet == -1 and attrUnknown.requirementsMet ~= 1)
+				local colourFail = bridgeSocketFit({{"B","B"}},{sockets={{color="R",group=1},{color="R",group=1}}})
+				local linkFail = bridgeSocketFit({{"B","B"}},{sockets={{color="B",group=1},{color="B",group=2}}})
+				local whitePass = bridgeSocketFit({{"B","R"}},{sockets={{color="W",group=1},{color="R",group=1}}})
+				local unknownFit = bridgeSocketFit({{"B"}},nil)
+				stats.AIGemCompatibilitySyntheticColourFail = colourFail.AISocketColoursMet
+				stats.AIGemCompatibilitySyntheticLinkFail = linkFail.AISocketLinksMet
+				stats.AIGemCompatibilitySyntheticWhitePass = whitePass.AISocketRequirementsMet
+				stats.AIGemCompatibilitySyntheticUnknownFit = unknownFit.AISocketRequirementsMet
+				check(colourFail.AISocketRequirementsMet == 0 and colourFail.AISocketColoursMet == 0)
+				check(linkFail.AISocketRequirementsMet == 0 and linkFail.AISocketLinksMet == 0)
+				check(whitePass.AISocketRequirementsMet == 1)
+				check(unknownFit.AISocketRequirementsMet == -1)
+				preserve()
+				stats.AIGemCompatibilityTest = checks == passed and preserves == preservedCount and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIGemCompatibilityTest = -1
+				stats.AIGemCompatibilityErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
 		if request.id == "jug-passive-baseline-20261201-01" then
 			local stats, spec = report.baseline, build.spec
 			stats.AIPassiveBaselineTest = -1
