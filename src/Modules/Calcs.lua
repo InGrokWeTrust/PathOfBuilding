@@ -699,6 +699,24 @@ function calcs.getAIReservationAccounting(output, capture)
 	return result
 end
 
+-- Hypothetical stat sensitivity only: no item, passive or config is changed.
+-- Accept a fixed resource scope and bounded integer efficiency delta.
+function calcs.getAIReservationEfficiencyOutput(build, scope, delta)
+	local names = {All="ReservationEfficiency",Life="LifeReservationEfficiency",Mana="ManaReservationEfficiency"}
+	local name = names[scope]
+	if not name or type(delta) ~= "number" or delta < -50 or delta > 100
+		or delta % 1 ~= 0 or delta == 0 then return nil, 11 end
+	local groups = aiDetachedSkillGroups(build)
+	local override = {aiSkillGroups=groups,aiReservationEfficiency={[name]=delta}}
+	local output,reason,phase,native = aiPassiveOutput(build,override,true)
+	if not output then return nil,reason,phase,native end
+	local accounting,why = calcs.getAIReservationAccounting(output,native.reservation)
+	if not accounting then return nil,30+why end
+	native.skillGroups = groups
+	native.accounting = accounting
+	return output,native,override
+end
+
 -- Prepare one ordinary gem in a detached view. No native calculation is
 -- performed here, so multiple changes can be applied before a single pass.
 -- IDs are canonical data.gems keys, not display names or gameId aliases.
