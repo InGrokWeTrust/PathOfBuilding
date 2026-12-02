@@ -500,9 +500,10 @@ end
 -- calculator and restore the shared cache even when calculation fails.
 -- Shallow cache ownership/entry snapshot for read-only optimiser auditing.
 -- Do not copy cached environments recursively (they contain cycles).
-function calcs.getAIPassiveCacheSnapshot()
+function calcs.getAIPassiveCacheSnapshot(includeCalcs)
 	local snapshot = {}
-	for _, mode in ipairs({"MAIN", "CALCULATOR"}) do
+	local modes = includeCalcs and {"MAIN", "CALCULATOR", "CALCS"} or {"MAIN", "CALCULATOR"}
+	for _, mode in ipairs(modes) do
 		local cache = GlobalCache.cachedData[mode]
 		local row = { reference = cache, entries = {} }
 		for key, value in pairs(cache or {}) do row.entries[key] = value end
