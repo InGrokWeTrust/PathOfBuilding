@@ -3325,153 +3325,6 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIGemCompatibilityErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
-		-- Fixed native gem resource fixture. No reservation or gem edits are saved.
-		if request.id == "jug-gem-resource-20261202-01" then
-			local stats = report.baseline
-			stats.AIGemResourceTest = -1
-			local fixtureOK, fixtureError = pcall(function()
-				local calcs = build.calcsTab.calcs
-				local groups = build.skillsTab.socketGroupList
-				local main = build.calcsTab.mainEnv.player.mainSkill
-				local groupIndex, critIndex, damageIndex, clarityGroup, clarityIndex
-				for i,group in ipairs(groups) do
-					for j,gem in ipairs(group.gemList) do
-						local id = gem.gemData and gem.gemData.grantedEffectId
-						if group == main.socketGroup then
-							groupIndex = i
-							if id == "SupportIncreasedCriticalStrikes" then critIndex = j
-							elseif id == "SupportIncreasedCriticalDamage" then damageIndex = j end
-						end
-						if id == "Clarity" and gem.enabled then clarityGroup, clarityIndex = i,j end
-					end
-				end
-				assert(groupIndex and critIndex and damageIndex and clarityGroup and clarityIndex,"fixture requires current Sunder and Clarity")
-				local before = bridgePassivePreservationSnapshot(build)
-				local originals = {}
-				local function capture(object)
-					local fields = {}
-					for key,value in pairs(object) do fields[key] = value end
-					originals[object] = fields
-				end
-				capture(groups)
-				for _,group in ipairs(groups) do
-					capture(group); capture(group.gemList)
-					for _,gem in ipairs(group.gemList) do capture(gem) end
-				end
-				local checks,passed,preserves,preservedCount = 0,0,0,0
-				local function check(value)
-					checks = checks + 1
-					if value then passed = passed + 1 end
-					stats.AIGemResourceChecks,stats.AIGemResourcePassed = checks,passed
-				end
-				local function equal(a,b)
-					return a == b or (type(a) == "number" and type(b) == "number" and a ~= a and b ~= b)
-				end
-				local function preserve()
-					local same,categories = bridgePassivePreservationCompare(before,bridgePassivePreservationSnapshot(build))
-					local identical = true
-					for object,fields in pairs(originals) do
-						for key,value in pairs(fields) do if not equal(value,object[key]) then identical = false end end
-						for key in pairs(object) do if fields[key] == nil then identical = false end end
-					end
-					preserves = preserves + 1
-					if same and identical then preservedCount = preservedCount + 1 end
-					stats.AIGemResourcePreservationChecks = preserves
-					stats.AIGemResourcePreservationPassed = preservedCount
-					stats.AIGemResourcePreservationCategories = categories
-					check(same and identical)
-					assert(same and identical,"preservation failed")
-				end
-				local base,native,phase,line = calcs.getAIGemBaseline(build)
-				preserve()
-				if not base then
-					stats.AIGemResourceBaselinePhase = phase or 0
-					stats.AIGemResourceBaselineErrorLine = line or 0
-					return
-				end
-				local keys = {"Mana","ManaUnreserved","Life","LifeUnreserved","ManaCost","ManaPerSecondCost",
-					"AIResourceSkillCount","AIResourceCalculatedCount","AIResourceManaComplete","AIResourceLifeComplete",
-					"AIManaOneUseEach","AIManaSumNativeRates","AIManaFullPoolBurstMargin","AIManaAllRatesRegenOnlyMargin",
-					"AIManaAllRatesCombatMargin","AILifeOneUseEach","AILifeSumNativeRates","AIRecoveryLifeAllRatesPassiveMargin",
-					"AIRecoveryLifeAllRatesCombatMargin"}
-				local function record(prefix,out,view,override)
-					local result = bridgeGemResourceSnapshot(build,out,view,override)
-					result.AIGemResourceDPS = out.CombinedDPS
-					for key,value in pairs(result) do
-						if key:match("^AIGemResource") or key:match("^AIResource") or key:match("^AIMana")
-							or key:match("^AILife") or key:match("^AIRecoveryLife") or key == "ManaUnreserved"
-							or key == "LifeUnreserved" or key == "ManaCost" or key == "ManaPerSecondCost" then
-							stats[prefix .. "_" .. key] = value
-						end
-					end
-					preserve()
-					return result
-				end
-				local reference = record("AIGemResourceBaseline",base,native,{aiSkillGroups=native.skillGroups})
-				local matches = 0
-				for _,key in ipairs(keys) do
-					local a,b = stats[key],reference[key]
-					local same = type(a) == "number" and type(b) == "number" and math.abs(a-b) <= 1e-6 * math.max(1,math.abs(a),math.abs(b))
-					check(same); if same then matches = matches + 1 end
-				end
-				stats.AIGemResourceBaselineMatches = matches
-				stats.AIGemResourceBaselineFields = #keys
-				check(reference.AIGemResourceStatus == 1)
-				check(reference.AIGemResourceActivationMet == 1 and reference.AIGemResourceReservationMet == 1)
-				local function quality(index)
-					local gem = groups[groupIndex].gemList[index]
-					return {gemIndex=index,expectedGemId=gem.gemId,gemId=gem.gemId,level=gem.level,quality=gem.quality == 0 and 20 or 0}
-				end
-				local pair,pairNative,pairOverride = calcs.getAIGemCombinationOutput(build,groupIndex,{quality(critIndex),quality(damageIndex)})
-				assert(pair,"pair unavailable")
-				local good = record("AIGemResourcePair",pair,pairNative,pairOverride)
-				check(good.AIGemResourceStatus == 1 and good.AIGemResourceActivationMet == 1)
-				check(good.ManaCost == reference.ManaCost and good.ManaUnreserved == reference.ManaUnreserved)
-				check(pair.CombinedDPS > base.CombinedDPS)
-				local clarity = groups[clarityGroup].gemList[clarityIndex]
-				assert(clarity.level < 20,"fixture requires low-level Clarity")
-				local high,highNative,highOverride = calcs.getAIGemChangeOutput(build,clarityGroup,clarityIndex,clarity.gemId,clarity.gemId,20,clarity.quality)
-				assert(high,"high reservation candidate unavailable")
-				local bad = record("AIGemResourceClarity20",high,highNative,highOverride)
-				check(bad.ManaUnreserved < reference.ManaUnreserved)
-				check(bad.AIGemResourceManaReserved > reference.AIGemResourceManaReserved)
-				check(bad.AIGemResourceStatus == 0)
-				check(bad.AIManaFullPoolBurstMargin ~= nil and bad.AIManaFullPoolBurstMargin < 0)
-				local missing = bridgeGemResourceSnapshot(build,base,native,{})
-				check(missing.AIGemResourceStatus == -1)
-				-- Policy-only negative and incomplete inputs, not native predictions.
-				local function copy(source)
-					local result = {}; for key,value in pairs(source) do result[key] = value end; return result
-				end
-				local policyChecks,policyPassed = 0,0
-				local function policy(value)
-					policyChecks = policyChecks + 1
-					if value then policyPassed = policyPassed + 1 end
-					check(value)
-				end
-				local safe = {AIGemResourceActivationMet=1,AIGemResourceReservationMet=1,AIGemResourceLifeBurstMargin=1,
-					AIResourceSkillCount=1,AIResourceCalculatedCount=1,AIResourceManaComplete=1,AIResourceLifeComplete=1,
-					AIManaFullPoolBurstMargin=1,AIManaAllRatesCombatMargin=1,AIRecoveryLifeAllRatesCombatMargin=1}
-				policy(bridgeGemResourceStatus(safe) == 1)
-				for _,key in ipairs({"AIGemResourceActivationMet","AIGemResourceReservationMet","AIGemResourceLifeBurstMargin",
-					"AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin"}) do
-					local fail = copy(safe)
-					fail[key] = key:match("Met$") and 0 or -1
-					policy(bridgeGemResourceStatus(fail) == 0)
-					fail[key] = nil
-					policy(bridgeGemResourceStatus(fail) == -1)
-				end
-				local partial = copy(safe); partial.AIResourceCalculatedCount = 0
-				policy(bridgeGemResourceStatus(partial) == -1)
-				stats.AIGemResourcePolicyChecks,stats.AIGemResourcePolicyPassed = policyChecks,policyPassed
-				preserve()
-				stats.AIGemResourceTest = checks == passed and preserves == preservedCount and 1 or 0
-			end)
-			if not fixtureOK then
-				stats.AIGemResourceTest = -1
-				stats.AIGemResourceErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
-			end
-		end
 		if request.id == "jug-passive-baseline-20261201-01" then
 			local stats, spec = report.baseline, build.spec
 			stats.AIPassiveBaselineTest = -1
@@ -4146,6 +3999,153 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		-- Exercise the same candidate probe offline without changing equipped gear.
 		bridgeResourceProbe(build, {}, output, report.baseline)
 		bridgeRecoverySnapshot(output, report.baseline)
+		-- Fixed native gem resource fixture. No reservation or gem edits are saved.
+		if request.id == "jug-gem-resource-20261202-01" then
+			local stats = report.baseline
+			stats.AIGemResourceTest = -1
+			local fixtureOK, fixtureError = pcall(function()
+				local calcs = build.calcsTab.calcs
+				local groups = build.skillsTab.socketGroupList
+				local main = build.calcsTab.mainEnv.player.mainSkill
+				local groupIndex, critIndex, damageIndex, clarityGroup, clarityIndex
+				for i,group in ipairs(groups) do
+					for j,gem in ipairs(group.gemList) do
+						local id = gem.gemData and gem.gemData.grantedEffectId
+						if group == main.socketGroup then
+							groupIndex = i
+							if id == "SupportIncreasedCriticalStrikes" then critIndex = j
+							elseif id == "SupportIncreasedCriticalDamage" then damageIndex = j end
+						end
+						if id == "Clarity" and gem.enabled then clarityGroup, clarityIndex = i,j end
+					end
+				end
+				assert(groupIndex and critIndex and damageIndex and clarityGroup and clarityIndex,"fixture requires current Sunder and Clarity")
+				local before = bridgePassivePreservationSnapshot(build)
+				local originals = {}
+				local function capture(object)
+					local fields = {}
+					for key,value in pairs(object) do fields[key] = value end
+					originals[object] = fields
+				end
+				capture(groups)
+				for _,group in ipairs(groups) do
+					capture(group); capture(group.gemList)
+					for _,gem in ipairs(group.gemList) do capture(gem) end
+				end
+				local checks,passed,preserves,preservedCount = 0,0,0,0
+				local function check(value)
+					checks = checks + 1
+					if value then passed = passed + 1 end
+					stats.AIGemResourceChecks,stats.AIGemResourcePassed = checks,passed
+				end
+				local function equal(a,b)
+					return a == b or (type(a) == "number" and type(b) == "number" and a ~= a and b ~= b)
+				end
+				local function preserve()
+					local same,categories = bridgePassivePreservationCompare(before,bridgePassivePreservationSnapshot(build))
+					local identical = true
+					for object,fields in pairs(originals) do
+						for key,value in pairs(fields) do if not equal(value,object[key]) then identical = false end end
+						for key in pairs(object) do if fields[key] == nil then identical = false end end
+					end
+					preserves = preserves + 1
+					if same and identical then preservedCount = preservedCount + 1 end
+					stats.AIGemResourcePreservationChecks = preserves
+					stats.AIGemResourcePreservationPassed = preservedCount
+					stats.AIGemResourcePreservationCategories = categories
+					check(same and identical)
+					assert(same and identical,"preservation failed")
+				end
+				local base,native,phase,line = calcs.getAIGemBaseline(build)
+				preserve()
+				if not base then
+					stats.AIGemResourceBaselinePhase = phase or 0
+					stats.AIGemResourceBaselineErrorLine = line or 0
+					return
+				end
+				local keys = {"Mana","ManaUnreserved","Life","LifeUnreserved","ManaCost","ManaPerSecondCost",
+					"AIResourceSkillCount","AIResourceCalculatedCount","AIResourceManaComplete","AIResourceLifeComplete",
+					"AIManaOneUseEach","AIManaSumNativeRates","AIManaFullPoolBurstMargin","AIManaAllRatesRegenOnlyMargin",
+					"AIManaAllRatesCombatMargin","AILifeOneUseEach","AILifeSumNativeRates","AIRecoveryLifeAllRatesPassiveMargin",
+					"AIRecoveryLifeAllRatesCombatMargin"}
+				local function record(prefix,out,view,override)
+					local result = bridgeGemResourceSnapshot(build,out,view,override)
+					result.AIGemResourceDPS = out.CombinedDPS
+					for key,value in pairs(result) do
+						if key:match("^AIGemResource") or key:match("^AIResource") or key:match("^AIMana")
+							or key:match("^AILife") or key:match("^AIRecoveryLife") or key == "ManaUnreserved"
+							or key == "LifeUnreserved" or key == "ManaCost" or key == "ManaPerSecondCost" then
+							stats[prefix .. "_" .. key] = value
+						end
+					end
+					preserve()
+					return result
+				end
+				local reference = record("AIGemResourceBaseline",base,native,{aiSkillGroups=native.skillGroups})
+				local matches = 0
+				for _,key in ipairs(keys) do
+					local a,b = stats[key],reference[key]
+					local same = type(a) == "number" and type(b) == "number" and math.abs(a-b) <= 1e-6 * math.max(1,math.abs(a),math.abs(b))
+					check(same); if same then matches = matches + 1 end
+				end
+				stats.AIGemResourceBaselineMatches = matches
+				stats.AIGemResourceBaselineFields = #keys
+				check(reference.AIGemResourceStatus == 1)
+				check(reference.AIGemResourceActivationMet == 1 and reference.AIGemResourceReservationMet == 1)
+				local function quality(index)
+					local gem = groups[groupIndex].gemList[index]
+					return {gemIndex=index,expectedGemId=gem.gemId,gemId=gem.gemId,level=gem.level,quality=gem.quality == 0 and 20 or 0}
+				end
+				local pair,pairNative,pairOverride = calcs.getAIGemCombinationOutput(build,groupIndex,{quality(critIndex),quality(damageIndex)})
+				assert(pair,"pair unavailable")
+				local good = record("AIGemResourcePair",pair,pairNative,pairOverride)
+				check(good.AIGemResourceStatus == 1 and good.AIGemResourceActivationMet == 1)
+				check(good.ManaCost == reference.ManaCost and good.ManaUnreserved == reference.ManaUnreserved)
+				check(pair.CombinedDPS > base.CombinedDPS)
+				local clarity = groups[clarityGroup].gemList[clarityIndex]
+				assert(clarity.level < 20,"fixture requires low-level Clarity")
+				local high,highNative,highOverride = calcs.getAIGemChangeOutput(build,clarityGroup,clarityIndex,clarity.gemId,clarity.gemId,20,clarity.quality)
+				assert(high,"high reservation candidate unavailable")
+				local bad = record("AIGemResourceClarity20",high,highNative,highOverride)
+				check(bad.ManaUnreserved < reference.ManaUnreserved)
+				check(bad.AIGemResourceManaReserved > reference.AIGemResourceManaReserved)
+				check(bad.AIGemResourceStatus == 0)
+				check(bad.AIManaFullPoolBurstMargin ~= nil and bad.AIManaFullPoolBurstMargin < 0)
+				local missing = bridgeGemResourceSnapshot(build,base,native,{})
+				check(missing.AIGemResourceStatus == -1)
+				-- Policy-only negative and incomplete inputs, not native predictions.
+				local function copy(source)
+					local result = {}; for key,value in pairs(source) do result[key] = value end; return result
+				end
+				local policyChecks,policyPassed = 0,0
+				local function policy(value)
+					policyChecks = policyChecks + 1
+					if value then policyPassed = policyPassed + 1 end
+					check(value)
+				end
+				local safe = {AIGemResourceActivationMet=1,AIGemResourceReservationMet=1,AIGemResourceLifeBurstMargin=1,
+					AIResourceSkillCount=1,AIResourceCalculatedCount=1,AIResourceManaComplete=1,AIResourceLifeComplete=1,
+					AIManaFullPoolBurstMargin=1,AIManaAllRatesCombatMargin=1,AIRecoveryLifeAllRatesCombatMargin=1}
+				policy(bridgeGemResourceStatus(safe) == 1)
+				for _,key in ipairs({"AIGemResourceActivationMet","AIGemResourceReservationMet","AIGemResourceLifeBurstMargin",
+					"AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin"}) do
+					local fail = copy(safe)
+					fail[key] = key:match("Met$") and 0 or -1
+					policy(bridgeGemResourceStatus(fail) == 0)
+					fail[key] = nil
+					policy(bridgeGemResourceStatus(fail) == -1)
+				end
+				local partial = copy(safe); partial.AIResourceCalculatedCount = 0
+				policy(bridgeGemResourceStatus(partial) == -1)
+				stats.AIGemResourcePolicyChecks,stats.AIGemResourcePolicyPassed = policyChecks,policyPassed
+				preserve()
+				stats.AIGemResourceTest = checks == passed and preserves == preservedCount and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIGemResourceTest = -1
+				stats.AIGemResourceErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
 		if request.id == "jug-combination-ranking-20261201-01" or request.id == "jug-combination-ranking-20261201-02"
 			or request.id == "jug-combination-ranking-20261201-03" then
 			report.baseline.AICombinationRankingTest = -1
