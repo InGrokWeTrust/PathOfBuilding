@@ -3206,6 +3206,110 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			stats.AIReservationBaselineChecks,stats.AIReservationBaselinePassed = checks,passed
 			stats.AIReservationBaselineFailedCount = failed
 		end
+		-- Native reservation accounting fixture, including isolated synthetic pools.
+		if request.id == "jug-reservation-accounting-20261202-01" then
+			local stats = report.baseline
+			stats.AIReservationAccountingTest = -1
+			local checks, passed, failed = 0,0,0
+			local function check(value)
+				checks = checks + 1
+				if value then passed = passed + 1 else
+					failed = failed + 1
+					if failed <= 16 then stats["AIReservationAccountingFailedCheck"..failed] = checks end
+				end
+			end
+			local function equal(a,b)
+				return type(a) == "number" and type(b) == "number"
+					and math.abs(a-b) <= 1e-9 * math.max(1,math.abs(a),math.abs(b))
+			end
+			local calcs = build.calcsTab.calcs
+			local evidence,reason,audit = bridgeGuardGemEvaluation(build,nil,function()
+				local out,native = calcs.getAIReservationBaseline(build)
+				if not out then return nil,native end
+				local accounting,why = calcs.getAIReservationAccounting(out,native.reservation)
+				if not accounting then return nil,why end
+				return {output=out,accounting=accounting}
+			end)
+			stats.AIReservationAccountingPreservationCategories = audit.categories
+			stats.AIReservationAccountingPreservationMet = audit.unchanged
+			if not evidence then stats.AIReservationAccountingReason = reason or 0 else
+				local ok,err = pcall(function()
+					check(audit.categories == 7 and audit.unchanged == 1)
+					for _,key in ipairs({"Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","TotalEHP","CombinedDPS"}) do
+						check(equal(evidence.output[key],output[key]))
+					end
+					for _,pool in ipairs({"Life","Mana"}) do
+						local row = evidence.accounting[pool]
+						check(row.contributionsMet == 1)
+						check(row.accountingMet == 1)
+						check(row.poolKnown == 1)
+						check(row.overreserved == 0)
+						for key,value in pairs(row) do
+							if type(value) == "number" and value == value and math.abs(value) < 1e12 then
+								stats["AIReservationAccounting"..pool..key:sub(1,1):upper()..key:sub(2)] = value
+							end
+						end
+					end
+					-- Exercise the native aggregation function on disposable pools only.
+					-- No build, gear, skill group or configuration is modified.
+					local synthetic = {
+						initial = {
+							Life = {base=0,percent=25,uncancellablePercent=25},
+							Mana = {base=0,percent=0,uncancellablePercent=7},
+						},
+						skills = {
+							{status=1,Life={reservedFlat=90,reservedPercent=0},Mana={reservedFlat=0,reservedPercent=25}},
+							{status=1,Life={reservedFlat=0,reservedPercent=0},Mana={reservedFlat=0,reservedPercent=25}},
+							{status=0}, {status=-1},
+						},
+					}
+					local actor = {
+						output={Life=100,Mana=101},
+						modDB={conditions={},Sum=function() return 0 end},
+						reserved_LifeBase=90,reserved_LifePercent=25,
+						reserved_ManaBase=0,reserved_ManaPercent=50,
+						uncancellable_LifeReservation=25,uncancellable_ManaReservation=7,
+					}
+					doActorLifeManaReservation(actor,false,synthetic)
+					local edge = assert(calcs.getAIReservationAccounting(actor.output,synthetic))
+					check(edge.Life.contributionsMet == 1 and edge.Life.accountingMet == 1)
+					check(edge.Life.nonSkillPercent == 25)
+					check(edge.Life.nativeRawReserved == 115 and edge.Life.nativeReserved == 100)
+					check(edge.Life.nativeUnreserved == -15 and edge.Life.overreserved == 1)
+					check(edge.Mana.contributionsMet == 1 and edge.Mana.accountingMet == 1)
+					check(edge.Mana.nativeRawReserved == 51 and edge.Mana.nativeUnreserved == 50)
+					check(edge.Mana.individualRounded == 52 and edge.Mana.roundingDifference == 1)
+					check(edge.Mana.nonSkillPercent == 0 and edge.Mana.nativeUncancellablePercent == 7)
+					check(edge.Mana.overreserved == 0)
+					-- Recalculate with a different maximum; prior evidence must be replaced.
+					actor.output = {Life=100,Mana=200}
+					doActorLifeManaReservation(actor,false,synthetic)
+					local changed = assert(calcs.getAIReservationAccounting(actor.output,synthetic))
+					check(changed.Mana.max == 200 and changed.Mana.nativeRawReserved == 100)
+					check(changed.Mana.accountingMet == 1 and changed.Mana.roundingDifference == 0)
+					actor.output = {Life=100,Mana=0}
+					doActorLifeManaReservation(actor,false,synthetic)
+					local zero = assert(calcs.getAIReservationAccounting(actor.output,synthetic))
+					check(zero.Mana.poolKnown == 0 and zero.Mana.accountingMet == -1 and zero.Mana.overreserved == -1)
+					check(zero.Mana.nativeReserved == nil and zero.Mana.nativeUnreserved == nil)
+					check(zero.Mana.contributionsMet == 1 and zero.Mana.nativePercent == 50)
+					-- Reject incomplete evidence and flag inconsistent aggregate contributions.
+					synthetic.pools.Life.base = 91
+					local inconsistent = assert(calcs.getAIReservationAccounting(actor.output,synthetic))
+					check(inconsistent.Life.contributionsMet == 0 and inconsistent.Life.accountingMet == 0)
+					synthetic.skills[1].Life = nil
+					local incomplete,why = calcs.getAIReservationAccounting(actor.output,synthetic)
+					check(incomplete == nil and why == 4)
+				end)
+				if not ok then
+					stats.AIReservationAccountingErrorLine = tonumber(tostring(err):match(":(%d+):")) or 0
+				else
+					stats.AIReservationAccountingTest = checks == passed and 1 or 0
+				end
+			end
+			stats.AIReservationAccountingChecks,stats.AIReservationAccountingPassed = checks,passed
+			stats.AIReservationAccountingFailedCount = failed
+		end
 		-- Fixed offline baseline fixture; no actual gem or configuration changes.
 		if request.id == "jug-gem-baseline-20261201-01" then
 			local stats = report.baseline
