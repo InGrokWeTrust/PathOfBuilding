@@ -3601,6 +3601,185 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			stats.AIReservationAuraChecks,stats.AIReservationAuraPassed = checks,passed
 			stats.AIReservationAuraFailedCount = failed
 		end
+		-- Simultaneous reservation changes, calculated as one final native view.
+		if request.id == "jug-reservation-combination-20261202-01" then
+			local stats = report.baseline
+			stats.AIReservationCombinationTest = -1
+			local checks,passed,failed = 0,0,0
+			local function check(value)
+				checks = checks + 1
+				if value then passed = passed + 1 else
+					failed = failed + 1
+					if failed <= 16 then stats["AIReservationCombinationFailedCheck"..failed] = checks end
+				end
+			end
+			local function equal(a,b)
+				return type(a) == "number" and type(b) == "number"
+					and math.abs(a-b) <= 1e-9 * math.max(1,math.abs(a),math.abs(b))
+			end
+			local calcs = build.calcsTab.calcs
+			local ok,err = pcall(function()
+				local expected = bridgeGemPreservationSnapshot(build)
+				local function guarded(fn)
+					local result,reason,audit = bridgeGuardGemEvaluation(build,expected,fn)
+					check(audit.categories == 7 and audit.unchanged == 1)
+					stats.AIReservationCombinationPreservationCategories = audit.categories
+					stats.AIReservationCombinationPreservationMet = audit.unchanged
+					return result,reason
+				end
+				local reference,why = guarded(function()
+					local out,native = calcs.getAIReservationBaseline(build)
+					if not out then return nil,native end
+					local accounting,reason = calcs.getAIReservationAccounting(out,native.reservation)
+					if not accounting then return nil,reason end
+					local rank = bridgeGemRankSnapshot(build,out,native,{aiSkillGroups=native.skillGroups},native)
+					return {output=out,native=native,accounting=accounting,stats=rank.stats}
+				end)
+				if not reference then stats.AIReservationCombinationReason = why or 0; error("reference unavailable") end
+				for _,key in ipairs({"Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","TotalEHP","CombinedDPS"}) do
+					check(equal(reference.output[key],output[key]))
+				end
+				check(reference.stats.AIGemResourceStatus == 1)
+				local root = "Metadata/Items/Gems/SkillGem"
+				local function change(oldId,newId,level)
+					local found
+					for i,group in ipairs(build.skillsTab.socketGroupList) do
+						for j,g in ipairs(group.gemList) do
+							if g.gemId == root..oldId and g.enabled and group.enabled then
+								assert(not found,"ambiguous fixture target")
+								found = {groupIndex=i,gemIndex=j,expectedGemId=g.gemId,
+									gemId=root..newId,level=level or g.level,quality=g.quality}
+							end
+						end
+					end
+					assert(found,"fixture target absent")
+					return found
+				end
+				local clarity = change("Clarity","Clarity",20)
+				local precision = change("Precision","Precision",1)
+				local determination = change("FleshAndStone","Determination")
+				local duplicate = change("Clarity","Precision",1)
+				local function evaluate(changes,scope,delta)
+					return guarded(function()
+						local out,native,override = calcs.getAIAuraCombinationOutput(build,changes,scope,delta)
+						if not out then return nil,native end
+						local rank = bridgeGemRankSnapshot(build,out,native,override,reference.native)
+						return {output=out,native=native,stats=rank.stats,accounting=native.accounting}
+					end)
+				end
+				local cases = {
+					{"Levels",{clarity,precision}},
+					{"Expensive",{precision,determination}},
+					{"Efficiency",{precision,determination},"Mana",100},
+					{"Triple",{clarity,precision,determination},"All",100},
+					{"Repeat",{determination,precision},"Mana",100},
+				}
+				local results = {}
+				for _,case in ipairs(cases) do
+					local label,changes,scope,delta = unpack(case)
+					local prefix = "AIReservationCombination"..label
+					local row,reason = evaluate(changes,scope,delta)
+					check(row ~= nil)
+					if not row then stats[prefix.."Reason"] = reason or 0
+					else
+						results[label] = row
+						local n,out,r = row.native,row.output,row.stats
+						check(#n.changedGems == #changes and #n.changedReservations == #changes)
+						check(r.AIGemChanges == #changes and r.AIGemItemsMet == 1 and r.AIGemMainSkillMet == 1)
+						check(n.mainSkill.activeEffect.grantedEffect == reference.native.mainSkill.activeEffect.grantedEffect)
+						check(#n.activeSkills == #reference.native.activeSkills)
+						for i,c in ipairs(changes) do
+							local gem,reservation = n.changedGems[i],n.changedReservations[i]
+							check(gem == n.skillGroups[c.groupIndex].gemList[c.gemIndex])
+							check(gem.gemId == c.gemId and gem.level == c.level and gem.quality == c.quality)
+							check(reservation.status == 1 and reservation.skill.activeEffect.srcInstance == gem)
+							for _,pool in ipairs({"Life","Mana"}) do
+								local v = reservation[pool]
+								check(type(v.reservedFlat) == "number" and type(v.reservedPercent) == "number")
+								stats[prefix.."Skill"..i..pool.."Flat"] = v.reservedFlat
+								stats[prefix.."Skill"..i..pool.."Percent"] = v.reservedPercent
+							end
+						end
+						for _,pool in ipairs({"Life","Mana"}) do
+							local a,b = row.accounting[pool],reference.accounting[pool]
+							check(a.accountingMet == 1 and a.poolKnown == 1 and a.overreserved == 0)
+							check(equal(a.max,b.max))
+							stats[prefix..pool.."Reserved"] = a.nativeReserved
+							stats[prefix..pool.."Unreserved"] = a.nativeUnreserved
+							stats[prefix..pool.."Freed"] = a.nativeUnreserved-b.nativeUnreserved
+						end
+						for _,key in ipairs({"CombinedDPS","TotalEHP","ManaCost","AIGemResourceStatus","AIGemResourceActivationMet",
+							"AIGemResourceReservationMet","AIGemCompatibility","AIGemRequirementsMet","AIManaFullPoolBurstMargin",
+							"AIManaAllRatesCombatMargin","AIResourceCalculatedCount","AIResourceSkillCount"}) do
+							local value = r[key]
+							check(type(value) == "number" and value == value and math.abs(value) < 1e12)
+							if type(value) == "number" and value == value and math.abs(value) < 1e12 then stats[prefix..key] = value end
+						end
+						check(r.AIResourceCalculatedCount == r.AIResourceSkillCount and r.AIResourceSkillCount == 11)
+						if label == "Levels" then
+							check(equal(out.ManaUnreserved,reference.output.ManaUnreserved))
+							check(out.LifeUnreserved < reference.output.LifeUnreserved)
+							check(out.CombinedDPS < reference.output.CombinedDPS)
+							check(r.AIGemResourceStatus == 1)
+						elseif label == "Expensive" then
+							check(out.ManaUnreserved < reference.output.ManaUnreserved)
+							check(out.LifeUnreserved > reference.output.LifeUnreserved)
+							check(r.AIGemResourceStatus == 0 and r.AIGemResourceActivationMet == 0)
+							check(r.AIManaFullPoolBurstMargin < 0)
+						elseif label == "Efficiency" then
+							local prior = results.Expensive
+							check(prior ~= nil)
+							if prior then
+								check(out.ManaUnreserved > prior.output.ManaUnreserved)
+								check(equal(out.LifeUnreserved,prior.output.LifeUnreserved))
+								check(equal(out.CombinedDPS,prior.output.CombinedDPS))
+							end
+							check(r.AIGemResourceStatus == 1 and r.AIGemResourceActivationMet == 1)
+							check(r.AIManaFullPoolBurstMargin > 0)
+						elseif label == "Triple" then
+							check(out.ManaUnreserved > reference.output.ManaUnreserved)
+							check(r.AIGemResourceStatus == 1)
+						elseif label == "Repeat" then
+							local prior = results.Efficiency
+							check(prior ~= nil)
+							if prior then
+								for _,key in ipairs({"LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","CombinedDPS","TotalEHP"}) do
+									check(equal(prior.output[key],out[key]))
+								end
+							end
+						end
+					end
+				end
+				local invalid = {
+					{{clarity},nil,nil,11},
+					{{clarity,clarity},nil,nil,11},
+					{{duplicate,precision},nil,nil,16},
+					{{clarity,precision},"Invalid",20,11},
+					{{clarity,precision},"Mana",101,11},
+					{{clarity,precision},"Life",0,11},
+					{{clarity,precision},"Mana",nil,11},
+				}
+				for _,case in ipairs(invalid) do
+					local row,reason = evaluate(case[1],case[2],case[3])
+					check(row == nil and reason == case[4])
+				end
+				local after = guarded(function()
+					local out,native = calcs.getAIReservationBaseline(build)
+					if not out then return nil,native end
+					return {output=out}
+				end)
+				check(after ~= nil)
+				if after then
+					for _,key in ipairs({"Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","TotalEHP","CombinedDPS"}) do
+						check(equal(after.output[key],reference.output[key]))
+					end
+				end
+			end)
+			if not ok then stats.AIReservationCombinationErrorLine = tonumber(tostring(err):match(":(%d+):")) or 0
+			else stats.AIReservationCombinationTest = checks == passed and 1 or 0 end
+			stats.AIReservationCombinationChecks,stats.AIReservationCombinationPassed = checks,passed
+			stats.AIReservationCombinationFailedCount = failed
+		end
 		-- Fixed offline baseline fixture; no actual gem or configuration changes.
 		if request.id == "jug-gem-baseline-20261201-01" then
 			local stats = report.baseline
