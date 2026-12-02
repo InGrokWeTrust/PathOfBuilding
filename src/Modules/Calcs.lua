@@ -619,6 +619,100 @@ function calcs.getAIGemBaseline(build)
 	return output, nativeOrErrorLine
 end
 
+-- Evaluate a single existing socketed gem, without editing the live skill set.
+-- IDs are canonical data.gems keys, not display names or gameId aliases.
+-- The caller supplies the expected original ID to guard against stale targets.
+-- This first bounded evaluator handles ordinary single-effect gems only.
+function calcs.getAIGemChangeOutput(build, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
+	local function integer(value, low, high)
+		return type(value) == "number" and value >= low and value <= high and value % 1 == 0
+	end
+	local originalGroups = build.skillsTab.socketGroupList
+	if not integer(groupIndex, 1, #originalGroups) then return nil, 11 end
+	local group = originalGroups[groupIndex]
+	if not group or group.source or not group.slot or not group.enabled or group.slotEnabled == false
+		or not integer(gemIndex, 1, #group.gemList) then return nil, 11 end
+	local original = group.gemList[gemIndex]
+	if not original or not original.enabled or not original.gemData or original.triggered
+		or type(expectedGemId) ~= "string" or original.gemId ~= expectedGemId then return nil, 12 end
+	local gemData = type(gemId) == "string" and build.data.gems[gemId]
+	local function ordinary(gem)
+		return gem and gem.grantedEffect and not gem.grantedEffect.unsupported
+			and not gem.vaalGem and not gem.secondaryGrantedEffect
+			and gem.grantedEffectList and #gem.grantedEffectList == 1
+	end
+	if not ordinary(original.gemData) or not ordinary(gemData) then return nil, 11 end
+	local effect = gemData.grantedEffect
+	if (not not effect.support) ~= (not not original.gemData.grantedEffect.support) then return nil, 13 end
+	-- Base level and quality are independent of item/support bonuses. Limit
+	-- hypothetical base levels to natural maximum + one (ordinary corruption).
+	if type(gemData.naturalMaxLevel) ~= "number"
+		or not integer(level, 1, gemData.naturalMaxLevel + 1)
+		or not effect.levels[level] or not integer(quality, 0, 23) then return nil, 14 end
+	local reqLevel = effect.levels[level].levelRequirement
+	if type(reqLevel) ~= "number" or reqLevel > build.characterLevel
+		or type(gemData.reqStr) ~= "number" or type(gemData.reqDex) ~= "number"
+		or type(gemData.reqInt) ~= "number" then return nil, 14 end
+
+	local groups = aiDetachedSkillGroups(build)
+	local changed = groups[groupIndex].gemList[gemIndex]
+	changed.gemId, changed.skillId, changed.nameSpec = gemId, gemData.grantedEffectId, gemData.name
+	changed.gemData, changed.grantedEffect = gemData, nil
+	changed.level, changed.quality = level, quality
+	changed.naturalMaxLevel = gemData.naturalMaxLevel
+	changed.reqLevel = reqLevel
+	changed.reqStr = calcLib.getGemStatRequirement(reqLevel, effect.support, gemData.reqStr)
+	changed.reqDex = calcLib.getGemStatRequirement(reqLevel, effect.support, gemData.reqDex)
+	changed.reqInt = calcLib.getGemStatRequirement(reqLevel, effect.support, gemData.reqInt)
+	changed.reqOverride, changed.errMsg, changed.new = nil, nil, nil
+	if expectedGemId ~= gemId then
+		-- Do not carry skill-part, stage, mine or minion choices from a
+		-- different active skill. Existing group selection stays unchanged.
+		for _, key in ipairs({"skillPart","skillPartCalcs","skillStageCount","skillStageCountCalcs",
+			"skillMineCount","skillMineCountCalcs","skillMinion","skillMinionCalcs","skillMinionItemSet",
+			"skillMinionItemSetCalcs","skillMinionSkill","skillMinionSkillCalcs"}) do changed[key] = nil end
+		changed.count = 1
+		changed.enableGlobal1, changed.enableGlobal2 = true, true
+	end
+	local offset = 0
+	for i = 1, groupIndex - 1 do
+		if groups[i].slot == group.slot then offset = offset + #groups[i].gemList end
+	end
+	local slot = build.itemsTab.slots[group.slot]
+	local item = slot and build.itemsTab.items[slot.selItemId]
+	local sockets = item and item.sockets
+	local socket = sockets and sockets[offset + gemIndex]
+	local colours = {"R","G","B"}
+	changed.matchesSocket = sockets and (sockets.colourAlwaysMatches or
+		(socket and socket.color == colours[effect.color])) or false
+
+	local main = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.mainSkill
+	if not main or not main.activeEffect or not main.socketGroup then return nil, 15 end
+	local mainIndex, mainGemIndex
+	for i, originalGroup in ipairs(originalGroups) do
+		if main.socketGroup == originalGroup then
+			mainIndex = i
+			for j, gem in ipairs(originalGroup.gemList) do
+				if gem == main.activeEffect.srcInstance then mainGemIndex = j; break end
+			end
+			break
+		end
+	end
+	if not mainIndex or not mainGemIndex then return nil, 15 end
+	local expectedMain = main.activeEffect.grantedEffect
+	if mainIndex == groupIndex and mainGemIndex == gemIndex then expectedMain = effect end
+	local override = { aiSkillGroups = groups }
+	local output, reason, phase, native = aiPassiveOutput(build, override)
+	if not output then return nil, reason, phase, native end
+	if not native.mainSkill or native.mainSkill.socketGroup ~= groups[mainIndex]
+		or native.mainSkill.activeEffect.srcInstance ~= groups[mainIndex].gemList[mainGemIndex]
+		or native.mainSkill.activeEffect.grantedEffect ~= expectedMain then return nil, 15 end
+	native.skillGroups, native.changedGem = groups, changed
+	-- Native effect lists and outputs are evidence, not a compatibility verdict.
+	-- Socket, requirement, resource and recommendation policy follow separately.
+	return output, native, override
+end
+
 -- Evaluate one ordinary passive. Point availability is checked separately.
 function calcs.getAIPassiveNodeOutput(build, nodeId, action)
 	local node, reason = aiPassiveNode(build, nodeId)
