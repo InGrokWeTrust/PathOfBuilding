@@ -1475,6 +1475,129 @@ local function bridgeGemSocketEvidence(build, native)
 	return result
 end
 
+-- Compatibility evidence for a completed detached calculation. Compare
+-- physical gem instances, not effect names: superseded supports are unused.
+-- 1 = established, 0 = incompatible, -1 = not established.
+local function bridgeGemCompatibility(build, output, native, reference)
+	local result = {requirementsMet = -1, attributesMet = -1, socketsMet = -1,
+		supportsMet = -1, activeSkillsMet = -1, triggersMet = -1,
+		unused = {}, changedSupports = 0, appliedChangedSupports = 0, lostSupports = 0,
+		disabledSkills = 0, changedTriggerGroups = 0}
+	if not output or not native or not reference or not native.skillGroups or not reference.skillGroups
+		or not native.activeSkills or not reference.activeSkills then return result end
+	local snapshot = bridgeSnapshot(output)
+	result.attributesMet = snapshot.AttributeRequirementsMet
+	result.sockets = bridgeGemSocketEvidence(build, native)
+	result.socketsMet = result.sockets.requirementsMet
+	local function inventory(view)
+		local positions, applied, skills, seenGroups = {}, {}, {}, {}
+		for i, group in ipairs(view.skillGroups) do
+			for j, gem in ipairs(group.gemList) do positions[gem] = i .. ":" .. j end
+		end
+		for _, skill in ipairs(view.activeSkills) do
+			local active = skill.activeEffect
+			local position = active and positions[active.srcInstance]
+			if skill.socketGroup then seenGroups[skill.socketGroup] = true end
+			if position then
+				skills[position] = skills[position] or {}
+				skills[position][#skills[position]+1] = skill
+			end
+			if not skill.skillFlags.disable then
+				for _, effect in ipairs(skill.effectList or {}) do
+					if effect.grantedEffect.support and positions[effect.srcInstance] then
+						applied[positions[effect.srcInstance]] = true
+					end
+				end
+			end
+		end
+		return positions, applied, skills, seenGroups
+	end
+	local positions, applied, skills, seenGroups = inventory(native)
+	local _, priorApplied, priorSkills = inventory(reference)
+	local changed = {}
+	for _, gem in ipairs(native.changedGems or {}) do
+		local position = positions[gem]
+		if not position then return result end
+		changed[position] = true
+	end
+	local function isTriggerGem(gem)
+		local data = gem.gemData
+		local effect = data and data.grantedEffect or gem.grantedEffect
+		return gem.triggered or (data and data.tags and data.tags.trigger) or (effect and effect.isTrigger)
+	end
+	local function signature(skill)
+		local trigger = skill.triggeredBy
+		-- Structural native linkage, not a claim about actual trigger rate.
+		return table.concat({tostring(skill.activeEffect.grantedEffect.id),
+			trigger and tostring(trigger.grantedEffect.id) or "",
+			skill.skillFlags.disable and "disabled" or "enabled"}, "|")
+	end
+	result.supportsMet, result.activeSkillsMet, result.triggersMet = 1, 1, 1
+	for i, group in ipairs(native.skillGroups) do
+		local priorGroup = reference.skillGroups[i]
+		local touched, triggerGroup = false, false
+		if not priorGroup or #priorGroup.gemList ~= #group.gemList then return result end
+		for j, gem in ipairs(group.gemList) do
+			local position = i .. ":" .. j
+			local old = priorGroup.gemList[j]
+			local effect = gem.gemData and gem.gemData.grantedEffect
+			if gem.enabled and effect and effect.support and not group.source and seenGroups[group] then
+				if not applied[position] then
+					result.unused[#result.unused+1] = {groupIndex=i, gemIndex=j, gemId=gem.gemId,
+						name=gem.gemData.name}
+				end
+			end
+			if changed[position] then
+				if gem.gemId ~= old.gemId or gem.level ~= old.level or gem.quality ~= old.quality then touched = true end
+				if effect and effect.support then
+					result.changedSupports = result.changedSupports + 1
+					if applied[position] then result.appliedChangedSupports = result.appliedChangedSupports + 1
+					else result.supportsMet = 0 end
+				else
+					local found = false
+					for _, skill in ipairs(skills[position] or {}) do
+						if not skill.skillFlags.disable and skill.activeEffect.grantedEffect == effect then found = true end
+					end
+					if not found then result.activeSkillsMet = 0 end
+				end
+			elseif priorApplied[position] and not applied[position] then
+				result.lostSupports = result.lostSupports + 1
+				result.supportsMet = 0
+			end
+			if isTriggerGem(gem) or isTriggerGem(old) then triggerGroup = true end
+			local oldSkills, newSkills = priorSkills[position] or {}, skills[position] or {}
+			local oldEnabled, newEnabled = 0, 0
+			for _, skill in ipairs(oldSkills) do if not skill.skillFlags.disable then oldEnabled = oldEnabled + 1 end end
+			for _, skill in ipairs(newSkills) do if not skill.skillFlags.disable then newEnabled = newEnabled + 1 end end
+			if newEnabled < oldEnabled then
+				result.disabledSkills = result.disabledSkills + oldEnabled - newEnabled
+				result.activeSkillsMet = 0
+			end
+			local oldLinks, newLinks = {}, {}
+			for _, skill in ipairs(oldSkills) do
+				if skill.triggeredBy then oldLinks[#oldLinks+1] = signature(skill); triggerGroup = true end
+			end
+			for _, skill in ipairs(newSkills) do
+				if skill.triggeredBy then newLinks[#newLinks+1] = signature(skill); triggerGroup = true end
+			end
+			table.sort(oldLinks); table.sort(newLinks)
+			if table.concat(oldLinks, ";") ~= table.concat(newLinks, ";") then result.triggersMet = 0 end
+		end
+		-- Changes inside a trigger group require separate per-skill trigger
+		-- rate/level/source evidence. Do not infer that an applied trigger works.
+		if touched and triggerGroup then
+			result.changedTriggerGroups = result.changedTriggerGroups + 1
+			if result.triggersMet == 1 then result.triggersMet = -1 end
+		end
+	end
+	result.requirementsMet = 1
+	for _, status in ipairs({result.attributesMet,result.socketsMet,result.supportsMet,result.activeSkillsMet,result.triggersMet}) do
+		if status == 0 then result.requirementsMet = 0
+		elseif status ~= 1 and result.requirementsMet ~= 0 then result.requirementsMet = -1 end
+	end
+	return result
+end
+
 local function bridgeSocketCandidate(build, slot, item, raw, stats)
 	local bySlot, unassigned = bridgeSocketGroups(build)
 	local fit = bridgeSocketFit(bySlot[slot] or {}, item, type(raw) == "string"
