@@ -4097,6 +4097,197 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		bridgeResourceProbe(build, {}, output, report.baseline)
 		bridgeRecoverySnapshot(output, report.baseline)
 		-- Fixed native gem resource fixture. No reservation or gem edits are saved.
+		-- Native and policy-only ranking validation, never a saved gem edit.
+		if request.id == "jug-gem-ranking-20261202-01" then
+			local stats = report.baseline
+			stats.AIGemRankingTest = -1
+			local fixtureOK,fixtureError = pcall(function()
+				local calcs = build.calcsTab.calcs
+				local groups = build.skillsTab.socketGroupList
+				local main = build.calcsTab.mainEnv.player.mainSkill
+				local groupIndex,mainIndex,critIndex,damageIndex,auraGroup,auraIndex,triggerGroup,triggerIndex
+				for i,group in ipairs(groups) do
+					for j,gem in ipairs(group.gemList) do
+						local id = gem.gemData and gem.gemData.grantedEffectId
+						if group == main.socketGroup then
+							groupIndex = i
+							if gem == main.activeEffect.srcInstance then mainIndex = j
+							elseif id == "SupportIncreasedCriticalStrikes" then critIndex = j
+							elseif id == "SupportIncreasedCriticalDamage" then damageIndex = j end
+						end
+						if id == "FleshAndStone" and gem.enabled then auraGroup,auraIndex = i,j end
+						if id == "SupportCastWhenDamageTaken" and gem.enabled then triggerGroup,triggerIndex = i,j end
+					end
+				end
+				assert(groupIndex and mainIndex and critIndex and damageIndex and auraGroup and auraIndex and triggerGroup and triggerIndex,
+					"fixture requires current Sunder, aura and trigger groups")
+				local original = bridgePassivePreservationSnapshot(build)
+				local originals = {}
+				local function copy(source)
+					local result = {}
+					for key,value in pairs(source) do result[key] = value end
+					return result
+				end
+				originals[groups] = copy(groups)
+				for _,group in ipairs(groups) do
+					originals[group] = copy(group)
+					originals[group.gemList] = copy(group.gemList)
+					for _,gem in ipairs(group.gemList) do originals[gem] = copy(gem) end
+				end
+				local checks,passed,preserves,preservedCount = 0,0,0,0
+				local function check(value)
+					checks = checks + 1
+					if value then passed = passed + 1 end
+					stats.AIGemRankingChecks,stats.AIGemRankingPassed = checks,passed
+				end
+				local function equal(a,b)
+					return a == b or (type(a) == "number" and type(b) == "number" and a ~= a and b ~= b)
+				end
+				local function preserve()
+					local same,categories = bridgePassivePreservationCompare(original,bridgePassivePreservationSnapshot(build))
+					local identical = true
+					for object,fields in pairs(originals) do
+						for key,value in pairs(fields) do if not equal(value,object[key]) then identical = false end end
+						for key in pairs(object) do if fields[key] == nil then identical = false end end
+					end
+					preserves = preserves + 1
+					if same and identical then preservedCount = preservedCount + 1 end
+					stats.AIGemRankingPreservationChecks = preserves
+					stats.AIGemRankingPreservationPassed = preservedCount
+					stats.AIGemRankingPreservationCategories = categories
+					check(same and identical)
+					assert(same and identical,"preservation failed")
+				end
+				local base,native,phase,line = calcs.getAIGemBaseline(build)
+				preserve()
+				if not base then
+					stats.AIGemRankingBaselinePhase = phase or 0
+					stats.AIGemRankingBaselineErrorLine = line or 0
+					return
+				end
+				local reference = bridgeGemRankSnapshot(build,base,native,{aiSkillGroups=native.skillGroups},native)
+				reference.id = "reference"
+				preserve()
+				local fields,matches = 0,0
+				for _,key in ipairs({"CombinedDPS","TotalEHP","Life","LifeUnreserved","ManaUnreserved","Str","Dex","Int",
+					"FireResist","ColdResist","LightningResist","ChaosResist","ManaCost"}) do
+					local a,b = output[key],base[key]
+					fields = fields + 1
+					local same = type(a) == "number" and type(b) == "number" and math.abs(a-b) <= 1e-6*math.max(1,math.abs(a),math.abs(b))
+					check(same); if same then matches = matches+1 end
+				end
+				stats.AIGemRankingReferenceFields,stats.AIGemRankingReferenceMatches = fields,matches
+				check(reference.changes == 0 and reference.stats.AIGemCompatibility == 1 and reference.stats.AIGemResourceStatus == 1)
+				local function candidate(id,out,view,override)
+					if not out then
+						stats["AIGemRanking" .. id .. "Error"] = view or 0
+						stats["AIGemRanking" .. id .. "Phase"] = override or 0
+						preserve()
+						error("native candidate unavailable: " .. id)
+					end
+					local row = bridgeGemRankSnapshot(build,out,view,override,native)
+					row.id = id
+					preserve()
+					return row
+				end
+				local function single(id,i,j,gemId,level,quality)
+					local old = groups[i].gemList[j]
+					return candidate(id,calcs.getAIGemChangeOutput(build,i,j,old.gemId,gemId or old.gemId,level or old.level,quality or old.quality))
+				end
+				local function quality(index)
+					local gem = groups[groupIndex].gemList[index]
+					return {gemIndex=index,expectedGemId=gem.gemId,gemId=gem.gemId,level=gem.level,quality=gem.quality == 0 and 20 or 0}
+				end
+				local crit = groups[groupIndex].gemList[critIndex]
+				local trigger = groups[triggerGroup].gemList[triggerIndex]
+				local pair = candidate("Pair",calcs.getAIGemCombinationOutput(build,groupIndex,{quality(critIndex),quality(damageIndex)}))
+				local one = single("Single",groupIndex,critIndex,nil,nil,crit.quality == 0 and 20 or 0)
+				local lower = single("Lower",groupIndex,mainIndex,nil,1,nil)
+				local spell = single("SpellEcho",groupIndex,critIndex,"Metadata/Items/Gems/SkillGemSupportSpellEcho")
+				local reserve = single("Determination",auraGroup,auraIndex,"Metadata/Items/Gems/SkillGemDetermination")
+				local uncertain = single("Trigger",triggerGroup,triggerIndex,nil,nil,trigger.quality == 0 and 20 or 0)
+				local candidates = {reserve,spell,lower,one,uncertain,pair}
+				local ranked = bridgeRankGems(reference,candidates)
+				local eligible = 0
+				for _,row in ipairs(ranked) do
+					local prefix = "AIGemRanking" .. row.id .. "_"
+					for _,key in ipairs({"AIGemRank","AIGemScoreKnown","AIGemWeightedGain","AIGemGainPerChange","AIGemChanges",
+						"AIGemCompatibility","AIGemRequirementsMet","AIGemItemsMet","AIGemMainSkillMet","AIGemResourceStatus",
+						"AIGemRecommendationEligible","AIGemDeltaCombinedDPS","AIGemDeltaTotalEHP","AIGemDeltaLife",
+						"AIGemDeltaLifeUnreserved","AIGemDeltaManaUnreserved","CombinedDPS","TotalEHP","Life",
+						"AIManaFullPoolBurstMargin","AIRecoveryLifeAllRatesCombatMargin"}) do
+						stats[prefix .. key] = row.stats[key]
+					end
+					eligible = eligible + row.stats.AIGemRecommendationEligible
+				end
+				stats.AIGemRankingNativeCandidates = #candidates
+				stats.AIGemRankingNativeEligible = eligible
+				check(#ranked == 7 and ranked[1] == pair and ranked[2] == one and ranked[3] == reference)
+				check(reference.score == 0 and reference.stats.AIGemRecommendationEligible == 0)
+				check(pair.score > one.score and one.score > 0)
+				check(pair.changes == 2 and one.changes == 1)
+				check(pair.stats.AIGemRecommendationEligible == 1 and one.stats.AIGemRecommendationEligible == 1)
+				check(lower.score < 0 and lower.stats.AIGemRecommendationEligible == 0)
+				check(spell.stats.AIGemCompatibility == 0 and spell.stats.AIGemRecommendationEligible == 0)
+				check(reserve.stats.AIGemResourceStatus == 0 and reserve.stats.AIGemRecommendationEligible == 0)
+				check(uncertain.stats.AIGemCompatibility == -1 and uncertain.stats.AIGemRecommendationEligible == 0)
+				check(eligible == 2)
+				-- Verify the shared weights independently for ordinary uncapped
+				-- native ratios, rather than just checking the ranking order.
+				local expected = ((pair.nativeOutput.CombinedDPS/base.CombinedDPS
+					+ pair.nativeOutput.TotalEHP/base.TotalEHP + 0.5*pair.nativeOutput.Life/base.Life)/2.5-1)*100
+				stats.AIGemRankingPairExpectedScore = expected
+				check(math.abs(pair.score-expected) <= 1e-6)
+				local reranked = bridgeRankGems(reference,{pair,uncertain,one,lower,spell,reserve})
+				local stable = true
+				for i,row in ipairs(ranked) do if reranked[i] ~= row then stable = false end end
+				check(stable)
+				preserve()
+				-- Policy-only synthetic rows: intentionally inflated scores cannot
+				-- override missing or failed native evidence.
+				local policyChecks,policyPassed = 0,0
+				local function policy(value)
+					policyChecks = policyChecks+1
+					if value then policyPassed = policyPassed+1 end
+					check(value)
+				end
+				local function fake(id,multiplier,changes)
+					local row = {id=id,stats=copy(reference.stats),nativeOutput=copy(base),changes=changes}
+					row.nativeOutput.CombinedDPS = base.CombinedDPS*multiplier
+					return row
+				end
+				local safe = fake("safe",1.1,1)
+				local tieA,tieB,tieLong = fake("a",1.1,1),fake("b",1.1,1),fake("long",1.1,2)
+				local failed = fake("failed",2,1); failed.stats.AIGemRequirementsMet = 0
+				local missing = fake("missing",2,1); missing.stats.AIGemRequirementsMet = nil
+				local unaffordable = fake("unaffordable",2,1); unaffordable.stats.AIGemResourceActivationMet = 0
+				local unknown = fake("unknown",2,1); unknown.stats.AIGemResourceActivationMet = nil
+				local noScore = fake("noScore",2,1); noScore.nativeOutput.TotalEHP = nil
+				local noOp = fake("noOp",1,0)
+				local synthetic = bridgeRankGems(reference,{failed,tieLong,missing,unknown,noScore,tieB,noOp,unaffordable,safe,tieA})
+				policy(synthetic[1] == tieA and synthetic[2] == tieB and synthetic[3] == safe and synthetic[4] == tieLong)
+				policy(tieA.stats.AIGemGainPerChange == tieA.score and tieLong.stats.AIGemGainPerChange == tieLong.score/2)
+				policy(reference.stats.AIGemRank < noOp.stats.AIGemRank and noOp.stats.AIGemRecommendationEligible == 0)
+				policy(failed.score > safe.score and failed.stats.AIGemRecommendationEligible == 0)
+				policy(missing.stats.AIGemCompatibility == -1 and missing.stats.AIGemRecommendationEligible == 0)
+				policy(unaffordable.stats.AIGemResourceStatus == 0 and unaffordable.stats.AIGemRecommendationEligible == 0)
+				policy(unknown.stats.AIGemResourceStatus == -1 and unknown.stats.AIGemRecommendationEligible == 0)
+				policy(noScore.score == nil and noScore.stats.AIGemRecommendationEligible == 0)
+				local badRef = fake("reference",1,0); badRef.stats.AIGemResourceActivationMet = nil
+				bridgeRankGems(badRef,{safe})
+				policy(safe.stats.AIGemRecommendationEligible == 0)
+				local unknownRef = fake("reference",1,0); unknownRef.nativeOutput.TotalEHP = nil
+				bridgeRankGems(unknownRef,{safe})
+				policy(safe.stats.AIGemRecommendationEligible == 0 and safe.score == nil)
+				stats.AIGemRankingPolicyChecks,stats.AIGemRankingPolicyPassed = policyChecks,policyPassed
+				preserve()
+				stats.AIGemRankingTest = checks == passed and preserves == preservedCount and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIGemRankingTest = -1
+				stats.AIGemRankingErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
 		if request.id == "jug-gem-resource-20261202-02" then
 			local stats = report.baseline
 			stats.AIGemResourceTest = -1
