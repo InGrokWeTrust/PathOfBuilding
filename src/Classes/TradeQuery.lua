@@ -3088,7 +3088,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		bridgeSocketSnapshot(build, report.baseline)
 		-- Read native individual reservation contributions from a detached view.
 		-- The saved build, all selected sets and calculator caches must survive.
-		if request.id == "jug-reservation-baseline-20261202-01" or request.id == "jug-reservation-baseline-20261202-02" then
+		if request.id == "jug-reservation-baseline-20261202-01" or request.id == "jug-reservation-baseline-20261202-02" or request.id == "jug-reservation-baseline-20261202-03" then
 			local stats = report.baseline
 			stats.AIReservationBaselineTest = -1
 			local checks, passed, failed = 0, 0, 0
@@ -3121,7 +3121,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				local ok,err = pcall(function()
 					local out,native = evidence.output,evidence.native
 					check(audit.categories == 7 and audit.unchanged == 1)
-					for _,key in ipairs({"Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","TotalEHP","FullDPS"}) do
+					-- Use the same native CombinedDPS field as the validated gem reference.
+					-- FullDPS is optional when no full-DPS skill list is configured.
+					for _,key in ipairs({"Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","TotalEHP","CombinedDPS"}) do
 						local prefix = "AIReservationBaselineCompare"..key
 						local actual, expected = out[key], output[key]
 						local matches = equal(actual,expected)
