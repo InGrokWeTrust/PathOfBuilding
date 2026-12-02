@@ -3088,13 +3088,19 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		bridgeSocketSnapshot(build, report.baseline)
 		-- Read native individual reservation contributions from a detached view.
 		-- The saved build, all selected sets and calculator caches must survive.
-		if request.id == "jug-reservation-baseline-20261202-01" then
+		if request.id == "jug-reservation-baseline-20261202-01" or request.id == "jug-reservation-baseline-20261202-02" then
 			local stats = report.baseline
 			stats.AIReservationBaselineTest = -1
-			local checks, passed = 0, 0
+			local checks, passed, failed = 0, 0, 0
 			local function check(value)
 				checks = checks + 1
-				if value then passed = passed + 1 end
+				if value then
+					passed = passed + 1
+				else
+					failed = failed + 1
+					-- Bound exported diagnostics, with numeric assertion ordinals only.
+					if failed <= 16 then stats["AIReservationBaselineFailedCheck"..failed] = checks end
+				end
 			end
 			local function finite(value)
 				return type(value) == "number" and value == value and math.abs(value) < 1e12
@@ -3116,7 +3122,15 @@ function TradeQueryClass:PollAIBuildAnalysis()
 					local out,native = evidence.output,evidence.native
 					check(audit.categories == 7 and audit.unchanged == 1)
 					for _,key in ipairs({"Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","TotalEHP","FullDPS"}) do
-						check(equal(out[key],output[key]))
+						local prefix = "AIReservationBaselineCompare"..key
+						local actual, expected = out[key], output[key]
+						local matches = equal(actual,expected)
+						stats[prefix.."Met"] = matches and 1 or 0
+						stats[prefix.."ActualKnown"] = finite(actual) and 1 or 0
+						stats[prefix.."ExpectedKnown"] = finite(expected) and 1 or 0
+						if finite(actual) then stats[prefix.."Actual"] = actual end
+						if finite(expected) then stats[prefix.."Expected"] = expected end
+						check(matches)
 					end
 					local rows = native.reservation.skills
 					local seen, active = {}, {}
@@ -3188,6 +3202,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				end
 			end
 			stats.AIReservationBaselineChecks,stats.AIReservationBaselinePassed = checks,passed
+			stats.AIReservationBaselineFailedCount = failed
 		end
 		-- Fixed offline baseline fixture; no actual gem or configuration changes.
 		if request.id == "jug-gem-baseline-20261201-01" then
