@@ -2626,6 +2626,169 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIGemBaselineErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
+		-- Fixed single-gem runtime fixture. All alternatives are hypothetical.
+		if request.id == "jug-gem-single-20261202-01" then
+			local stats = report.baseline
+			stats.AIGemSingleTest = -1
+			local fixtureOK, fixtureError = pcall(function()
+				local calcs = build.calcsTab.calcs
+				local groups = build.skillsTab.socketGroupList
+				local main = build.calcsTab.mainEnv.player.mainSkill
+				local groupIndex, activeIndex, supportIndex
+				for i, group in ipairs(groups) do
+					if main.socketGroup == group then
+						groupIndex = i
+						for j, gem in ipairs(group.gemList) do
+							if gem == main.activeEffect.srcInstance then activeIndex = j end
+							if gem.gemData and gem.gemData.grantedEffectId == "SupportIncreasedCriticalStrikes" then supportIndex = j end
+						end
+						break
+					end
+				end
+				assert(groupIndex and activeIndex and supportIndex, "fixture requires current Sunder and critical strikes")
+				local active = groups[groupIndex].gemList[activeIndex]
+				local support = groups[groupIndex].gemList[supportIndex]
+				assert(active.gemData.grantedEffectId == "Sunder", "fixture requires Sunder")
+				local before = bridgePassivePreservationSnapshot(build)
+				local originals = {}
+				local function capture(object)
+					local fields = {}
+					for key, value in pairs(object) do fields[key] = value end
+					originals[object] = fields
+				end
+				capture(groups)
+				for _, group in ipairs(groups) do
+					capture(group); capture(group.gemList)
+					for _, gem in ipairs(group.gemList) do capture(gem) end
+				end
+				local checks, passed, preservationChecks, preservationPassed = 0, 0, 0, 0
+				local function check(value)
+					checks = checks + 1
+					if value then passed = passed + 1 end
+					stats.AIGemSingleChecks, stats.AIGemSinglePassed = checks, passed
+				end
+				local function equal(a, b)
+					return a == b or (type(a) == "number" and type(b) == "number" and a ~= a and b ~= b)
+				end
+				local function close(a, b)
+					return type(a) == "number" and type(b) == "number"
+						and math.abs(a - b) <= 1e-6 * math.max(1, math.abs(a), math.abs(b))
+				end
+				local function preserved()
+					local same, categories = bridgePassivePreservationCompare(before, bridgePassivePreservationSnapshot(build))
+					local identical = true
+					for object, fields in pairs(originals) do
+						for key, value in pairs(fields) do if not equal(value, object[key]) then identical = false end end
+						for key in pairs(object) do if fields[key] == nil then identical = false end end
+					end
+					preservationChecks = preservationChecks + 1
+					if same and identical then preservationPassed = preservationPassed + 1 end
+					stats.AIGemSinglePreservationChecks = preservationChecks
+					stats.AIGemSinglePreservationPassed = preservationPassed
+					stats.AIGemSinglePreservationCategories = categories
+					check(same and identical)
+					assert(same and identical, "gem fixture preservation failure")
+				end
+				local keys = {"Life","Mana","ManaUnreserved","Str","Dex","Int","CombinedDPS",
+					"TotalEHP","Armour","FireResist","ColdResist","LightningResist","ChaosResist"}
+				local matches = 0
+				local function evaluate(index, original, id, level, quality, prefix)
+					local out, native, phase, errorLine = calcs.getAIGemChangeOutput(build,
+						groupIndex, index, original.gemId, id, level, quality)
+					preserved()
+					if not out then
+						stats[prefix .. "Error"] = native or 0
+						stats[prefix .. "Phase"] = type(phase) == "number" and phase or 0
+						stats[prefix .. "ErrorLine"] = errorLine or 0
+						return nil
+					end
+					stats[prefix .. "DPS"] = out.CombinedDPS
+					stats[prefix .. "ManaCost"] = out.ManaCost
+					local gem = native.changedGem
+					check(gem ~= original and gem == native.skillGroups[groupIndex].gemList[index])
+					check(gem.gemId == id and gem.level == level and gem.quality == quality)
+					check(gem.gemData == build.data.gems[id] and gem.reqLevel == gem.gemData.grantedEffect.levels[level].levelRequirement)
+					check(#native.skillGroups == #groups and #native.skillGroups[groupIndex].gemList == #groups[groupIndex].gemList)
+					return out, native
+				end
+				local function effect(skill, id)
+					for _, entry in ipairs(skill.effectList or {}) do
+						if entry.grantedEffect.id == id then return entry end
+					end
+				end
+				local sameActive, nativeActive = evaluate(activeIndex, active, active.gemId, active.level, active.quality, "AIGemSingleSameActive")
+				assert(sameActive, "same active calculation unavailable")
+				check(nativeActive.mainSkill.activeEffect.grantedEffect.id == "Sunder")
+				for _, key in ipairs(keys) do
+					local same = close(output[key], sameActive[key])
+					check(same); if same then matches = matches + 1 end
+				end
+				stats.AIGemSingleSameActiveMatches = matches
+				local sameSupport, nativeSupport = evaluate(supportIndex, support, support.gemId, support.level, support.quality, "AIGemSingleSameSupport")
+				assert(sameSupport, "same support calculation unavailable")
+				check(nativeSupport.mainSkill.activeEffect.grantedEffect.id == "Sunder")
+				check(effect(nativeSupport.mainSkill, support.gemData.grantedEffectId) ~= nil)
+				local supportMatches = 0
+				for _, key in ipairs(keys) do
+					local same = close(output[key], sameSupport[key])
+					check(same); if same then supportMatches = supportMatches + 1 end
+				end
+				stats.AIGemSingleSameSupportMatches = supportMatches
+				local lowerLevel = active.level > 1 and 1 or 2
+				local levelOut, levelNative = evaluate(activeIndex, active, active.gemId, lowerLevel, active.quality, "AIGemSingleLevel")
+				assert(levelOut, "active level calculation unavailable")
+				stats.AIGemSingleLevelBefore, stats.AIGemSingleLevelAfter = nativeActive.mainSkill.activeEffect.level, levelNative.mainSkill.activeEffect.level
+				check(levelNative.mainSkill.activeEffect.grantedEffect.id == "Sunder")
+				check(levelNative.mainSkill.activeEffect.level ~= nativeActive.mainSkill.activeEffect.level)
+				check(not close(levelOut.CombinedDPS, sameActive.CombinedDPS))
+				local newQuality = support.quality == 0 and 20 or 0
+				local qualityOut, qualityNative = evaluate(supportIndex, support, support.gemId, support.level, newQuality, "AIGemSingleQuality")
+				assert(qualityOut, "support quality calculation unavailable")
+				local oldEffect = effect(nativeSupport.mainSkill, support.gemData.grantedEffectId)
+				local newEffect = effect(qualityNative.mainSkill, support.gemData.grantedEffectId)
+				assert(oldEffect and newEffect, "quality support missing")
+				stats.AIGemSingleQualityBefore, stats.AIGemSingleQualityAfter = oldEffect.quality, newEffect.quality
+				check(qualityNative.mainSkill.activeEffect.grantedEffect.id == "Sunder")
+				check(newEffect.quality ~= oldEffect.quality)
+				check(not close(qualityOut.CombinedDPS, sameSupport.CombinedDPS))
+				local replacement = "Metadata/Items/Gems/SkillGemSupportPulverise"
+				local replaceOut, replaceNative = evaluate(supportIndex, support, replacement, support.level, support.quality, "AIGemSingleReplacement")
+				assert(replaceOut, "support replacement unavailable")
+				check(replaceNative.mainSkill.activeEffect.grantedEffect.id == "Sunder")
+				check(effect(replaceNative.mainSkill, "SupportPulverise") ~= nil)
+				check(effect(replaceNative.mainSkill, support.gemData.grantedEffectId) == nil)
+				check(not close(replaceOut.CombinedDPS, sameSupport.CombinedDPS))
+				local alternate = "Metadata/Items/Gems/SkillGemGroundSlam"
+				local altOut, altNative = evaluate(activeIndex, active, alternate, active.level, active.quality, "AIGemSingleAlternate")
+				assert(altOut, "explicit active alternative unavailable")
+				check(altNative.mainSkill.activeEffect.grantedEffect.id == "GroundSlam")
+				check(not close(altOut.CombinedDPS, sameActive.CombinedDPS))
+				local invalids = {
+					{0, activeIndex, active.gemId, active.gemId, active.level, active.quality, 11},
+					{groupIndex, 999, active.gemId, active.gemId, active.level, active.quality, 11},
+					{groupIndex, activeIndex, "stale", active.gemId, active.level, active.quality, 12},
+					{groupIndex, activeIndex, active.gemId, "invalid-gem", active.level, active.quality, 11},
+					{groupIndex, activeIndex, active.gemId, support.gemId, active.level, active.quality, 13},
+					{groupIndex, activeIndex, active.gemId, active.gemId, 999, active.quality, 14},
+					{groupIndex, activeIndex, active.gemId, active.gemId, active.level, 24, 14},
+					{groupIndex, activeIndex, active.gemId, active.gemId, 1.5, active.quality, 14},
+				}
+				local rejected = 0
+				for _, row in ipairs(invalids) do
+					local out, reason = calcs.getAIGemChangeOutput(build, unpack(row, 1, 6))
+					local correct = out == nil and reason == row[7]
+					if correct then rejected = rejected + 1 end
+					check(correct); preserved()
+				end
+				stats.AIGemSingleInvalidCases, stats.AIGemSingleInvalidRejected = #invalids, rejected
+				stats.AIGemSingleTest = checks == passed and matches == #keys and supportMatches == #keys
+					and rejected == #invalids and preservationChecks == preservationPassed and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIGemSingleTest = -1
+				stats.AIGemSingleErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
 		if request.id == "jug-passive-baseline-20261201-01" then
 			local stats, spec = report.baseline, build.spec
 			stats.AIPassiveBaselineTest = -1
