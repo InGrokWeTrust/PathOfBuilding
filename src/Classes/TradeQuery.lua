@@ -4305,6 +4305,85 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIPassivePreservationErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
+		if request.id == "jug-gem-schema-20261202-01" then
+			local stats = report.baseline
+			stats.AIGemSchemaTest = -1
+			local fixtureOK,fixtureError = pcall(function()
+				local original = bridgeGemPreservationSnapshot(build)
+				local checks,passed = 0,0
+				local function check(value)
+					checks = checks+1
+					if value then passed = passed+1 end
+					stats.AIGemSchemaChecks,stats.AIGemSchemaPassed = checks,passed
+				end
+				local function valid()
+					return dkjson.decode('{"version":1,"kind":"gem","id":"test","league":"Covens","expectedLevel":78,"candidates":[{"id":"quality","groupIndex":1,"changes":[{"gemIndex":2,"expectedGemId":"Metadata/Items/Gems/SkillGemSupportIncreasedCriticalStrikes","expectedLevel":18,"expectedQuality":0,"gemId":"Metadata/Items/Gems/SkillGemSupportIncreasedCriticalStrikes","level":18,"quality":20}]}]}')
+				end
+				check(bridgeGemRequestValid(valid()))
+				local invalid = {
+					function(r) r.version = true end,
+					function(r) r.kind = "analysis" end,
+					function(r) r.id = "../unsafe" end,
+					function(r) r.league = "" end,
+					function(r) r.expectedLevel = 0 end,
+					function(r) r.expectedLevel = 78.5 end,
+					function(r) r.extra = true end,
+					function(r) r.candidates = {} end,
+					function(r) r.candidates = dkjson.decode("{}") end,
+					function(r) r.candidates[2] = r.candidates[1] end,
+					function(r) r.candidates[1].id = "reference" end,
+					function(r) r.candidates[1].groupIndex = 0 end,
+					function(r) r.candidates[1].groupIndex = 1.5 end,
+					function(r) r.candidates[1].changes = {} end,
+					function(r) r.candidates[1].changes[2] = r.candidates[1].changes[1] end,
+					function(r) r.candidates[1].changes[1].expectedGemId = "Sunder" end,
+					function(r) r.candidates[1].changes[1].gemId = "../unsafe" end,
+					function(r) r.candidates[1].changes[1].expectedLevel = nil end,
+					function(r) r.candidates[1].changes[1].expectedQuality = -1 end,
+					function(r) r.candidates[1].changes[1].level = 42 end,
+					function(r) r.candidates[1].changes[1].quality = 24 end,
+					function(r) r.candidates[1].changes[1].gemIndex = true end,
+					function(r) r.candidates[1].changes[1].extra = true end,
+					function(r) r.candidates[1].changes[1].quality = 0 end,
+					function(r) for i=2,5 do local row=valid().candidates[1]; row.id="row"..i; r.candidates[i]=row end end,
+					function(r) for i=2,4 do local row=valid().candidates[1].changes[1]; row.gemIndex=i+1; r.candidates[1].changes[i]=row end end,
+				}
+				for _,mutate in ipairs(invalid) do local r=valid(); mutate(r); check(not bridgeGemRequestValid(r)) end
+				stats.AIGemSchemaShapeChecks,stats.AIGemSchemaShapePassed = checks,passed
+				local r=valid(); r.expectedLevel=build.characterLevel+1
+				local denied={}
+				check(not pcall(bridgeProcessGemRequest,build,output,r,denied) and next(denied)==nil)
+				-- Return exact saved gem coordinates to support the next explicit
+				-- end-to-end test, numeric evidence only in analysis reports.
+				local groups=build.skillsTab.socketGroupList
+				local main=build.calcsTab.mainEnv.player.mainSkill
+				local found=0
+				for i,group in ipairs(groups) do
+					for j,gem in ipairs(group.gemList) do
+						local id=gem.gemData and gem.gemData.grantedEffectId
+						local label
+						if group==main.socketGroup and id=="SupportIncreasedCriticalStrikes" then label="Crit"
+						elseif group==main.socketGroup and id=="SupportIncreasedCriticalDamage" then label="Damage"
+						elseif id=="FleshAndStone" and gem.enabled then label="Aura" end
+						if label then
+							local prefix="AIGemSchema"..label
+							stats[prefix.."GroupIndex"],stats[prefix.."GemIndex"]=i,j
+							stats[prefix.."Level"],stats[prefix.."Quality"]=gem.level,gem.quality
+							found=found+1
+						end
+					end
+				end
+				check(found==3)
+				local same,count=bridgeGemPreservationCompare(original,bridgeGemPreservationSnapshot(build))
+				stats.AIGemSchemaPreservationCategories=count
+				check(same and count==7)
+				stats.AIGemSchemaTest=checks==passed and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIGemSchemaTest=-1
+				stats.AIGemSchemaErrorLine=tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
 		if request.id == "jug-passive-schema-20261201-01" then
 			local stats = report.baseline
 			stats.AIPassiveSchemaTest = -1
