@@ -2922,6 +2922,97 @@ local function bridgeProcessPassiveRequest(build, output, request, report)
 	for _, row in ipairs(rejected) do t_insert(report.candidates, row) end
 end
 
+-- Bounded offline gem protocol. All coordinates are one-based saved-group
+-- indices; canonical IDs and expected base level/quality guard stale targets.
+local function bridgeGemRequestValid(request)
+	local function integer(v,lo,hi)
+		return type(v) == "number" and v >= lo and v <= hi and v % 1 == 0
+	end
+	local function id(v)
+		return type(v) == "string" and #v >= 1 and #v <= 64 and v:match("^[A-Za-z0-9_-]+$")
+	end
+	local function gemId(v)
+		return type(v) == "string" and #v <= 160 and v:match("^Metadata/Items/Gems/[A-Za-z0-9_]+$")
+	end
+	local function array(v,lo,hi)
+		return bridgeArraySize(v,lo,hi) and (not getmetatable(v) or getmetatable(v).__jsontype ~= "object")
+	end
+	if not bridgeExactFields(request,{version=true,kind=true,id=true,league=true,expectedLevel=true,candidates=true})
+		or request.version ~= 1 or request.kind ~= "gem" or not id(request.id)
+		or type(request.league) ~= "string" or #request.league < 1 or #request.league > 100
+		or not integer(request.expectedLevel,1,100) or not array(request.candidates,1,4) then return false end
+	local seen = {reference=true}
+	for _,row in ipairs(request.candidates) do
+		if not bridgeExactFields(row,{id=true,groupIndex=true,changes=true}) or not id(row.id) or seen[row.id]
+			or not integer(row.groupIndex,1,100) or not array(row.changes,1,3) then return false end
+		seen[row.id] = true
+		local targets = {}
+		for _,change in ipairs(row.changes) do
+			if not bridgeExactFields(change,{gemIndex=true,expectedGemId=true,expectedLevel=true,expectedQuality=true,
+				gemId=true,level=true,quality=true}) or not integer(change.gemIndex,1,100) or targets[change.gemIndex]
+				or not gemId(change.expectedGemId) or not gemId(change.gemId)
+				or not integer(change.expectedLevel,1,100) or not integer(change.expectedQuality,0,100)
+				or not integer(change.level,1,41) or not integer(change.quality,0,23) then return false end
+			targets[change.gemIndex] = true
+			if change.expectedGemId == change.gemId and change.expectedLevel == change.level
+				and change.expectedQuality == change.quality then return false end
+		end
+	end
+	return true
+end
+
+local function bridgeProcessGemRequest(build, output, request, report)
+	assert(build.characterLevel == request.expectedLevel,"gem request character level mismatch")
+	local reference,reason,audit = bridgeGemReference(build)
+	assert(reference and audit.unchanged == 1 and audit.categories == 7,"gem reference unavailable")
+	-- Establish that the detached reference actually matches the current
+	-- native calculator, rather than merely comparing candidates to itself.
+	for _,key in ipairs({"CombinedDPS","TotalEHP","Life","LifeUnreserved","Mana","ManaUnreserved",
+		"Str","Dex","Int","FireResist","ColdResist","LightningResist","ChaosResist","ManaCost"}) do
+		local a,b = bridgeRecoveryNumber(output[key]),bridgeRecoveryNumber(reference.nativeOutput[key])
+		assert(a ~= nil and b ~= nil and math.abs(a-b) <= 1e-6*math.max(1,math.abs(a),math.abs(b)),
+			"gem reference statistics mismatch")
+	end
+	local evaluated,rejected = {},{}
+	local groups = build.skillsTab.socketGroupList
+	for _,row in ipairs(request.candidates) do
+		local group = groups[row.groupIndex]
+		local changes,stale = {},false
+		for _,change in ipairs(row.changes) do
+			local gem = group and group.gemList[change.gemIndex]
+			if not gem or gem.gemId ~= change.expectedGemId or gem.level ~= change.expectedLevel
+				or gem.quality ~= change.expectedQuality then stale = true end
+			changes[#changes+1] = {gemIndex=change.gemIndex,expectedGemId=change.expectedGemId,
+				gemId=change.gemId,level=change.level,quality=change.quality}
+		end
+		local candidate,code,candidateAudit
+		if stale then
+			candidate,code,candidateAudit = bridgeGuardGemEvaluation(build,reference.expected,function() return nil,12 end)
+		else
+			candidate,code,candidateAudit = bridgeEvaluateGem(build,reference,row.id,row.groupIndex,changes)
+		end
+		assert(candidateAudit and candidateAudit.unchanged == 1 and candidateAudit.categories == 7
+			and code ~= 20 and code ~= 22,"gem candidate preservation unverified")
+		if candidate then
+			assert(candidate.changes == #changes,"gem change accounting mismatch")
+			t_insert(evaluated,candidate)
+		else
+			t_insert(rejected,{id=row.id,status="rejected",reason="gem unavailable",code=code or 99,
+				preservationCategories=candidateAudit.categories})
+		end
+	end
+	local ranked,rankReason,rankAudit = bridgeRankPreservedGems(build,reference,evaluated)
+	assert(ranked and rankAudit.unchanged == 1 and rankAudit.categories == 7,"gem batch preservation unverified")
+	report.baseline = bridgeSnapshot(reference.nativeOutput)
+	report.baseline.CharacterLevel = build.characterLevel
+	report.baseline.AIGemPreservationCategories = rankAudit.categories
+	report.candidates = setmetatable({}, {__jsontype="array"})
+	for _,row in ipairs(ranked) do
+		t_insert(report.candidates,{id=row.id,status="evaluated",score=row.score,stats=row.stats,changes=row.changes})
+	end
+	for _,row in ipairs(rejected) do t_insert(report.candidates,row) end
+end
+
 function TradeQueryClass:PollAIBuildAnalysis()
 	local now = os.time()
 	if self.aiAnalysisPollAt and now >= self.aiAnalysisPollAt and now - self.aiAnalysisPollAt < 5 then return end
@@ -2954,7 +3045,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	file:close()
 	if not raw or #raw > 16384 then state("Rejected: request size"); return end
 	local ok, request = pcall(dkjson.decode, raw)
-	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination" and request.kind ~= "passive")
+	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination" and request.kind ~= "passive" and request.kind ~= "gem")
 		or type(request.id) ~= "string" or #request.id < 1 or #request.id > 64
 		or not request.id:match("^[%w_-]+$") or type(request.league) ~= "string"
 		or #request.league < 1 or #request.league > 100 then state("Waiting: request is not a valid offline analysis"); return end
@@ -2962,6 +3053,8 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		if not bridgeCombinationRequestValid(request) then state("Rejected: invalid combination request"); return end
 	elseif request.kind == "passive" then
 		if not bridgePassiveRequestValid(request) then state("Rejected: invalid passive request"); return end
+	elseif request.kind == "gem" then
+		if not bridgeGemRequestValid(request) then state("Rejected: invalid gem request"); return end
 	else
 		for key in pairs(request) do
 			if key ~= "version" and key ~= "kind" and key ~= "id" and key ~= "league" then state("Rejected: unexpected request field"); return end
@@ -2984,6 +3077,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			return
 		elseif request.kind == "passive" then
 			bridgeProcessPassiveRequest(build, output, request, report)
+			return
+		elseif request.kind == "gem" then
+			bridgeProcessGemRequest(build, output, request, report)
 			return
 		end
 		report.baseline = bridgeSnapshot(output)
