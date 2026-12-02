@@ -1376,11 +1376,11 @@ local function bridgeSocketFit(groups, item, explicitSockets)
 	return stats
 end
 
-local function bridgeSocketGroups(build)
+local function bridgeSocketGroups(build, skillGroups)
 	local bySlot, unassigned = {}, 0
 	local env = build.calcsTab.mainEnv
 	local mainGroup = env and env.mainSocketGroup
-	for i, group in ipairs(build.skillsTab.socketGroupList) do
+	for i, group in ipairs(skillGroups or build.skillsTab.socketGroupList) do
 		if not group.source and (i == mainGroup or (group.enabled and group.slotEnabled ~= false)) then
 			local colours = {}
 			for _, gem in ipairs(group.gemList) do
@@ -1453,6 +1453,26 @@ local function bridgeSocketSnapshot(build, stats)
 			end
 		end
 	end
+end
+
+-- Candidate socket evidence uses the detached gem list and effective native items.
+-- The existing matcher allows rearrangement inside a linked cluster.
+local function bridgeGemSocketEvidence(build, native)
+	local bySlot, unassigned = bridgeSocketGroups(build, native.skillGroups)
+	local result = {slotsChecked = 0, slotsFailed = 0, slotsUnknown = 0,
+		requirementsMet = unassigned > 0 and -1 or 1, unassigned = unassigned}
+	for slot, groups in pairs(bySlot) do
+		local fit = bridgeSocketFit(groups, native.effectiveItems[slot])
+		result.slotsChecked = result.slotsChecked + 1
+		if fit.AISocketRequirementsMet == 0 then
+			result.slotsFailed = result.slotsFailed + 1
+			result.requirementsMet = 0
+		elseif fit.AISocketRequirementsMet == -1 then
+			result.slotsUnknown = result.slotsUnknown + 1
+			if result.requirementsMet ~= 0 then result.requirementsMet = -1 end
+		end
+	end
+	return result
 end
 
 local function bridgeSocketCandidate(build, slot, item, raw, stats)
@@ -2787,6 +2807,192 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			if not fixtureOK then
 				stats.AIGemSingleTest = -1
 				stats.AIGemSingleErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
+		-- Native linked support combination fixture, not an equip operation.
+		if request.id == "jug-gem-combination-20261202-01" then
+			local stats = report.baseline
+			stats.AIGemCombinationTest = -1
+			local fixtureOK, fixtureError = pcall(function()
+				local calcs = build.calcsTab.calcs
+				local groups = build.skillsTab.socketGroupList
+				local main = build.calcsTab.mainEnv.player.mainSkill
+				local groupIndex, activeIndex, critIndex, damageIndex, fireIndex
+				for i, group in ipairs(groups) do
+					if group == main.socketGroup then
+						groupIndex = i
+						for j, gem in ipairs(group.gemList) do
+							if gem == main.activeEffect.srcInstance then activeIndex = j end
+							local id = gem.gemData and gem.gemData.grantedEffectId
+							if id == "SupportIncreasedCriticalStrikes" then critIndex = j
+							elseif id == "SupportIncreasedCriticalDamage" then damageIndex = j
+							elseif id == "SupportFirePenetration" then fireIndex = j end
+						end
+						break
+					end
+				end
+				assert(groupIndex and activeIndex and critIndex and damageIndex and fireIndex, "fixture requires Sunder supports")
+				assert(main.activeEffect.grantedEffect.id == "Sunder", "fixture requires Sunder")
+				local group = groups[groupIndex]
+				local before = bridgePassivePreservationSnapshot(build)
+				local originals = {}
+				local function capture(object)
+					local fields = {}
+					for key, value in pairs(object) do fields[key] = value end
+					originals[object] = fields
+				end
+				capture(groups)
+				for _, g in ipairs(groups) do
+					capture(g); capture(g.gemList)
+					for _, gem in ipairs(g.gemList) do capture(gem) end
+				end
+				local checks, passed, preservationChecks, preservationPassed = 0, 0, 0, 0
+				local function check(value)
+					checks = checks + 1
+					if value then passed = passed + 1 end
+					stats.AIGemCombinationChecks, stats.AIGemCombinationPassed = checks, passed
+				end
+				local function equal(a, b)
+					return a == b or (type(a) == "number" and type(b) == "number" and a ~= a and b ~= b)
+				end
+				local function close(a, b)
+					return type(a) == "number" and type(b) == "number"
+						and math.abs(a - b) <= 1e-6 * math.max(1, math.abs(a), math.abs(b))
+				end
+				local function preserved()
+					local same, categories = bridgePassivePreservationCompare(before, bridgePassivePreservationSnapshot(build))
+					local identical = true
+					for object, fields in pairs(originals) do
+						for key, value in pairs(fields) do if not equal(value, object[key]) then identical = false end end
+						for key in pairs(object) do if fields[key] == nil then identical = false end end
+					end
+					preservationChecks = preservationChecks + 1
+					if same and identical then preservationPassed = preservationPassed + 1 end
+					stats.AIGemCombinationPreservationChecks = preservationChecks
+					stats.AIGemCombinationPreservationPassed = preservationPassed
+					stats.AIGemCombinationPreservationCategories = categories
+					check(same and identical)
+					assert(same and identical, "gem combination preservation failure")
+				end
+				local function change(index, id, level, quality)
+					local gem = group.gemList[index]
+					return {gemIndex = index, expectedGemId = gem.gemId, gemId = id or gem.gemId,
+						level = level or gem.level, quality = quality or gem.quality}
+				end
+				local function qualityChange(index)
+					local gem = group.gemList[index]
+					return change(index, nil, nil, gem.quality == 0 and 20 or 0)
+				end
+				local a, b = qualityChange(critIndex), qualityChange(damageIndex)
+				local c = change(fireIndex, "Metadata/Items/Gems/SkillGemSupportPulverise")
+				local keys = {"Life","Mana","ManaUnreserved","Str","Dex","Int","CombinedDPS",
+					"TotalEHP","Armour","FireResist","ColdResist","LightningResist","ChaosResist"}
+				local function compare(x, y)
+					local matched = 0
+					for _, key in ipairs(keys) do
+						local same = close(x[key], y[key])
+						check(same); if same then matched = matched + 1 end
+					end
+					return matched
+				end
+				local function evaluate(changes, prefix)
+					local out, native, phase, errorLine = calcs.getAIGemCombinationOutput(build, groupIndex, changes)
+					preserved()
+					if not out then
+						stats[prefix .. "Error"] = native or 0
+						stats[prefix .. "Phase"] = type(phase) == "number" and phase or 0
+						stats[prefix .. "ErrorLine"] = errorLine or 0
+						return nil
+					end
+					stats[prefix .. "DPS"], stats[prefix .. "ManaCost"] = out.CombinedDPS, out.ManaCost
+					check(native.mainSkill.activeEffect.grantedEffect.id == "Sunder"
+						and native.mainSkill.socketGroup == native.skillGroups[groupIndex])
+					check(native.mainSkill.activeEffect.srcInstance == native.skillGroups[groupIndex].gemList[activeIndex])
+					check(#native.skillGroups == #groups and #native.skillGroups[groupIndex].gemList == #group.gemList)
+					check(#native.changedGems == #changes)
+					local applied = 0
+					for i, row in ipairs(changes) do
+						local gem = native.changedGems[i]
+						check(gem == native.skillGroups[groupIndex].gemList[row.gemIndex] and gem ~= group.gemList[row.gemIndex])
+						check(gem.gemId == row.gemId and gem.level == row.level and gem.quality == row.quality)
+						local found
+						for _, entry in ipairs(native.mainSkill.effectList) do
+							if entry.grantedEffect == gem.gemData.grantedEffect then found = entry; break end
+						end
+						if found then applied = applied + 1 end
+						check(found ~= nil)
+					end
+					stats[prefix .. "Applied"] = applied
+					local fit = bridgeGemSocketEvidence(build, native)
+					stats[prefix .. "SocketFit"] = fit.requirementsMet
+					stats[prefix .. "SocketSlots"] = fit.slotsChecked
+					check(fit.requirementsMet == 1 and fit.slotsChecked > 0 and fit.slotsFailed == 0 and fit.slotsUnknown == 0)
+					return out, native
+				end
+				local reference = evaluate({change(critIndex), change(damageIndex)}, "AIGemCombinationReference")
+				assert(reference, "reference unavailable")
+				stats.AIGemCombinationReferenceMatches = compare(output, reference)
+				local function single(row)
+					local out = calcs.getAIGemChangeOutput(build, groupIndex, row.gemIndex, row.expectedGemId, row.gemId, row.level, row.quality)
+					preserved()
+					assert(out, "single regression unavailable")
+					return out
+				end
+				local onlyA, onlyB = single(a), single(b)
+				local pair, pairNative = evaluate({a,b}, "AIGemCombinationPair")
+				assert(pair, "pair unavailable")
+				stats.AIGemCombinationSingleADPS, stats.AIGemCombinationSingleBDPS = onlyA.CombinedDPS, onlyB.CombinedDPS
+				local additive = onlyA.CombinedDPS + onlyB.CombinedDPS - reference.CombinedDPS
+				stats.AIGemCombinationAdditiveDPS = additive
+				stats.AIGemCombinationInteractionDPS = pair.CombinedDPS - additive
+				check(not close(pair.CombinedDPS, additive))
+				check(not close(pair.CombinedDPS, reference.CombinedDPS))
+				local reversed = evaluate({b,a}, "AIGemCombinationReverse")
+				assert(reversed, "reverse unavailable")
+				stats.AIGemCombinationReverseMatches = compare(pair, reversed)
+				local triple, tripleNative = evaluate({a,b,c}, "AIGemCombinationTriple")
+				assert(triple, "triple unavailable")
+				local oldAbsent = true
+				for _, entry in ipairs(tripleNative.mainSkill.effectList) do
+					if entry.grantedEffect.id == "SupportFirePenetration" then oldAbsent = false end
+				end
+				check(oldAbsent)
+				check(not close(triple.CombinedDPS, pair.CombinedDPS))
+				-- A simultaneous exchange of two different support identities is
+				-- valid in the final group, even though intermediate duplicates would not be.
+				local crit, damage = group.gemList[critIndex], group.gemList[damageIndex]
+				local swapped = evaluate({change(critIndex, damage.gemId, damage.level, damage.quality),
+					change(damageIndex, crit.gemId, crit.level, crit.quality)}, "AIGemCombinationSwap")
+				assert(swapped, "swap unavailable")
+				stats.AIGemCombinationSwapMatches = compare(reference, swapped)
+				local stale = change(damageIndex); stale.expectedGemId = "stale"
+				local bad = change(damageIndex); bad.level = 999
+				local badField = change(damageIndex); badField.extra = true
+				local invalids = {
+					{groupIndex, {a}, 11},
+					{groupIndex, {a,b,c,change(activeIndex)}, 11},
+					{groupIndex, {a,a}, 11},
+					{groupIndex, {a,change(activeIndex)}, 13},
+					{groupIndex, {a,stale}, 12},
+					{groupIndex, {a,bad}, 14},
+					{groupIndex, {a,badField}, 11},
+					{groupIndex, {a,change(damageIndex,crit.gemId)}, 16},
+					{0, {a,b}, 11},
+				}
+				local rejected = 0
+				for _, row in ipairs(invalids) do
+					local out, reason = calcs.getAIGemCombinationOutput(build, row[1], row[2])
+					local correct = out == nil and reason == row[3]
+					if correct then rejected = rejected + 1 end
+					check(correct); preserved()
+				end
+				stats.AIGemCombinationInvalidCases, stats.AIGemCombinationInvalidRejected = #invalids, rejected
+				stats.AIGemCombinationTest = checks == passed and rejected == #invalids
+					and preservationChecks == preservationPassed and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIGemCombinationTest = -1
+				stats.AIGemCombinationErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
 		if request.id == "jug-passive-baseline-20261201-01" then
