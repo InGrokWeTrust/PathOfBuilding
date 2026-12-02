@@ -3086,6 +3086,109 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		report.baseline.CharacterLevel = build.characterLevel
 		bridgeCharacterSnapshot(build, report.baseline)
 		bridgeSocketSnapshot(build, report.baseline)
+		-- Read native individual reservation contributions from a detached view.
+		-- The saved build, all selected sets and calculator caches must survive.
+		if request.id == "jug-reservation-baseline-20261202-01" then
+			local stats = report.baseline
+			stats.AIReservationBaselineTest = -1
+			local checks, passed = 0, 0
+			local function check(value)
+				checks = checks + 1
+				if value then passed = passed + 1 end
+			end
+			local function finite(value)
+				return type(value) == "number" and value == value and math.abs(value) < 1e12
+			end
+			local function equal(a,b)
+				return finite(a) and finite(b) and math.abs(a-b) <= 1e-6 * math.max(1,math.abs(a),math.abs(b))
+			end
+			local evidence, reason, audit = bridgeGuardGemEvaluation(build,nil,function()
+				local out,native = build.calcsTab.calcs.getAIReservationBaseline(build)
+				if not out then return nil,native end
+				return {output=out,native=native}
+			end)
+			stats.AIReservationBaselinePreservationCategories = audit.categories
+			stats.AIReservationBaselinePreservationMet = audit.unchanged
+			if not evidence then
+				stats.AIReservationBaselineReason = reason or 0
+			else
+				local ok,err = pcall(function()
+					local out,native = evidence.output,evidence.native
+					check(audit.categories == 7 and audit.unchanged == 1)
+					for _,key in ipairs({"Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","TotalEHP","FullDPS"}) do
+						check(equal(out[key],output[key]))
+					end
+					local rows = native.reservation.skills
+					local seen, active = {}, {}
+					for _,skill in ipairs(native.activeSkills) do active[skill] = true end
+					local names = {["Precision"]="Precision",["Clarity"]="Clarity",
+						["Flesh and Stone"]="FleshAndStone",["Purity of Elements"]="PurityOfElements"}
+					local found = {}
+					local eligible,reserving,disabled = 0,0,0
+					check(#rows == #native.activeSkills and #rows > 0)
+					for _,row in ipairs(rows) do
+						check(active[row.skill] and not seen[row.skill])
+						seen[row.skill] = true
+						check(row.status == 1 or row.status == 0 or row.status == -1)
+						if row.status == 1 then
+							eligible = eligible + 1
+							local nonzero = false
+							local skill = row.skill
+							local name = skill.activeEffect.grantedEffect.name
+							local label = names[name]
+							for _,pool in ipairs({"Life","Mana"}) do
+								local r = row[pool]
+								check(type(r) == "table")
+								if type(r) == "table" then
+									for _,key in ipairs({"baseFlat","basePercent","reservedFlat","reservedPercent","efficiency","efficiencyMore","supportMultiplier"}) do
+										check(finite(r[key]))
+									end
+									check(finite(r.reservedFlat) and r.reservedFlat >= 0 and finite(r.reservedPercent) and r.reservedPercent >= 0)
+									if r.reservedPercent > 0 then
+										check(equal(skill.skillData[pool.."ReservedPercent"],r.reservedPercent))
+									elseif r.reservedFlat > 0 then
+										check(equal(skill.skillData[pool.."ReservedBase"],r.reservedFlat))
+									end
+									nonzero = nonzero or r.reservedFlat > 0 or r.reservedPercent > 0
+									if label then
+										local prefix = "AIReservation"..label..pool
+										stats[prefix.."Flat"],stats[prefix.."Percent"] = r.reservedFlat,r.reservedPercent
+										stats[prefix.."Efficiency"],stats[prefix.."EfficiencyMore"] = r.efficiency,r.efficiencyMore
+									end
+								end
+							end
+							if nonzero then reserving = reserving + 1 end
+							if label then
+								check(not found[label] and nonzero)
+								found[label] = row
+							end
+						else
+							check(row.Life == nil and row.Mana == nil)
+							if row.status == -1 then disabled = disabled + 1 end
+						end
+					end
+					for _,label in pairs(names) do check(found[label] ~= nil) end
+					local function positive(row,pool)
+						return row and row[pool] and (row[pool].reservedFlat > 0 or row[pool].reservedPercent > 0)
+					end
+					check(positive(found.Clarity,"Life") and not positive(found.Clarity,"Mana"))
+					check(positive(found.FleshAndStone,"Mana"))
+					check(positive(found.PurityOfElements,"Mana"))
+					stats.AIReservationBaselineSkillCount = #rows
+					stats.AIReservationBaselineEligibleCount = eligible
+					stats.AIReservationBaselineReservingCount = reserving
+					stats.AIReservationBaselineDisabledCount = disabled
+					stats.AIReservationBaselineLifeReserved = out.LifeReserved
+					stats.AIReservationBaselineManaReserved = out.ManaReserved
+				end)
+				if not ok then
+					stats.AIReservationBaselineErrorLine = tonumber(tostring(err):match(":(%d+):")) or 0
+				else
+					stats.AIReservationBaselineTest = checks == passed and 1 or 0
+				end
+			end
+			stats.AIReservationBaselineChecks,stats.AIReservationBaselinePassed = checks,passed
+		end
 		-- Fixed offline baseline fixture; no actual gem or configuration changes.
 		if request.id == "jug-gem-baseline-20261201-01" then
 			local stats = report.baseline
