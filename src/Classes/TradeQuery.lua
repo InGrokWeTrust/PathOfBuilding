@@ -4000,14 +4000,14 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		bridgeResourceProbe(build, {}, output, report.baseline)
 		bridgeRecoverySnapshot(output, report.baseline)
 		-- Fixed native gem resource fixture. No reservation or gem edits are saved.
-		if request.id == "jug-gem-resource-20261202-01" then
+		if request.id == "jug-gem-resource-20261202-02" then
 			local stats = report.baseline
 			stats.AIGemResourceTest = -1
 			local fixtureOK, fixtureError = pcall(function()
 				local calcs = build.calcsTab.calcs
 				local groups = build.skillsTab.socketGroupList
 				local main = build.calcsTab.mainEnv.player.mainSkill
-				local groupIndex, critIndex, damageIndex, clarityGroup, clarityIndex
+				local groupIndex, critIndex, damageIndex, clarityGroup, clarityIndex, auraGroup, auraIndex
 				for i,group in ipairs(groups) do
 					for j,gem in ipairs(group.gemList) do
 						local id = gem.gemData and gem.gemData.grantedEffectId
@@ -4017,9 +4017,11 @@ function TradeQueryClass:PollAIBuildAnalysis()
 							elseif id == "SupportIncreasedCriticalDamage" then damageIndex = j end
 						end
 						if id == "Clarity" and gem.enabled then clarityGroup, clarityIndex = i,j end
+						if id == "FleshAndStone" and gem.enabled then auraGroup, auraIndex = i,j end
 					end
 				end
-				assert(groupIndex and critIndex and damageIndex and clarityGroup and clarityIndex,"fixture requires current Sunder and Clarity")
+				assert(groupIndex and critIndex and damageIndex and clarityGroup and clarityIndex and auraGroup and auraIndex,
+					"fixture requires current Sunder, Clarity and Flesh and Stone")
 				local before = bridgePassivePreservationSnapshot(build)
 				local originals = {}
 				local function capture(object)
@@ -4106,11 +4108,45 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				assert(clarity.level < 20,"fixture requires low-level Clarity")
 				local high,highNative,highOverride = calcs.getAIGemChangeOutput(build,clarityGroup,clarityIndex,clarity.gemId,clarity.gemId,20,clarity.quality)
 				assert(high,"high reservation candidate unavailable")
-				local bad = record("AIGemResourceClarity20",high,highNative,highOverride)
-				check(bad.ManaUnreserved < reference.ManaUnreserved)
-				check(bad.AIGemResourceManaReserved > reference.AIGemResourceManaReserved)
-				check(bad.AIGemResourceStatus == 0)
+				-- Clarity is supported by life reservation in this saved build.
+				-- Verify both pools and improved recovery without assuming a
+				-- resource pass means a defensive upgrade.
+				local highClarity = record("AIGemResourceClarity20",high,highNative,highOverride)
+				check(highClarity.LifeUnreserved < reference.LifeUnreserved)
+				check(highClarity.AIGemResourceLifeReserved > reference.AIGemResourceLifeReserved)
+				check(highClarity.ManaUnreserved == reference.ManaUnreserved
+					and highClarity.AIGemResourceManaReserved == reference.AIGemResourceManaReserved)
+				check(highClarity.AIGemResourceStatus == 1)
+				check(highClarity.AIManaFullPoolBurstMargin == reference.AIManaFullPoolBurstMargin)
+				check(highClarity.AIManaAllRatesCombatMargin > reference.AIManaAllRatesCombatMargin)
+				check(highClarity.AIGemResourceLifeBurstMargin < reference.AIGemResourceLifeBurstMargin)
+				-- Separate negative native fixture: replace the existing 25%
+				-- reservation aura with a 50% aura in its original socket group.
+				-- No equipment, configuration or saved gem changes are made.
+				local aura = groups[auraGroup].gemList[auraIndex]
+				local expensive,expensiveNative,expensiveOverride = calcs.getAIGemChangeOutput(build,auraGroup,auraIndex,
+					aura.gemId,"Metadata/Items/Gems/SkillGemDetermination",aura.level,aura.quality)
+				if not expensive then
+					stats.AIGemResourceDeterminationError = expensiveNative or 0
+					stats.AIGemResourceDeterminationPhase = expensiveOverride or 0
+					preserve()
+					return
+				end
+				local bad = record("AIGemResourceDetermination",expensive,expensiveNative,expensiveOverride)
+				local auraFound = false
+				for _,skill in ipairs(expensiveNative.activeSkills) do
+					if skill.activeEffect.srcInstance == expensiveNative.changedGem
+						and skill.activeEffect.grantedEffect.id == "Determination" and not skill.skillFlags.disable then auraFound = true end
+				end
+				check(auraFound)
+				check(bad.AIResourceCalculatedCount == reference.AIResourceSkillCount
+					and bad.AIResourceSkillCount == reference.AIResourceSkillCount)
+				check(bad.AIResourceManaComplete == 1 and bad.AIResourceLifeComplete == 1)
+				check(bad.ManaUnreserved < reference.ManaUnreserved
+					and bad.AIGemResourceManaReserved > reference.AIGemResourceManaReserved)
+				check(bad.LifeUnreserved == reference.LifeUnreserved)
 				check(bad.AIManaFullPoolBurstMargin ~= nil and bad.AIManaFullPoolBurstMargin < 0)
+				check(bad.AIGemResourceStatus == 0)
 				local missing = bridgeGemResourceSnapshot(build,base,native,{})
 				check(missing.AIGemResourceStatus == -1)
 				-- Policy-only negative and incomplete inputs, not native predictions.
