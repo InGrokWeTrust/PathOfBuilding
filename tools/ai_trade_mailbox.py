@@ -171,7 +171,59 @@ def validate_passive_request(job, league):
     return job
 
 
+GEM_ID = re.compile(r"Metadata/Items/Gems/[A-Za-z0-9_]+")
+
+
+def validate_gem_request(job, league):
+    def integer(v, low, high):
+        return type(v) is int and low <= v <= high
+
+    def identifier(v):
+        return isinstance(v, str) and ID.fullmatch(v) is not None
+
+    def gem_id(v):
+        return isinstance(v, str) and len(v) <= 160 and GEM_ID.fullmatch(v) is not None
+
+    if not isinstance(job, dict) or set(job) != {
+        "version", "kind", "id", "league", "expectedLevel", "candidates"
+    }:
+        raise BridgeError("Invalid gem request fields.")
+    if (type(job["version"]) is not int or job["version"] != 1 or job["kind"] != "gem"
+            or not isinstance(job["league"], str) or not 1 <= len(job["league"].encode("utf-8")) <= 100
+            or job["league"] != league or not identifier(job["id"]) or not integer(job["expectedLevel"], 1, 100)):
+        raise BridgeError("Invalid gem request identity or level.")
+    rows = job["candidates"]
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 4:
+        raise BridgeError("Expected one to four gem candidates.")
+    seen = {"reference"}
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != {"id", "groupIndex", "changes"}
+                or not identifier(row["id"]) or row["id"] in seen
+                or not integer(row["groupIndex"], 1, 100)
+                or not isinstance(row["changes"], list) or not 1 <= len(row["changes"]) <= 3):
+            raise BridgeError("Invalid gem candidate.")
+        seen.add(row["id"])
+        targets = set()
+        for change in row["changes"]:
+            if (not isinstance(change, dict) or set(change) != {
+                "gemIndex", "expectedGemId", "expectedLevel", "expectedQuality", "gemId", "level", "quality"
+            } or not integer(change["gemIndex"], 1, 100) or change["gemIndex"] in targets
+                    or not gem_id(change["expectedGemId"]) or not gem_id(change["gemId"])
+                    or not integer(change["expectedLevel"], 1, 100) or not integer(change["expectedQuality"], 0, 100)
+                    or not integer(change["level"], 1, 41) or not integer(change["quality"], 0, 23)):
+                raise BridgeError("Invalid gem change.")
+            targets.add(change["gemIndex"])
+            if (change["expectedGemId"], change["expectedLevel"], change["expectedQuality"]) == (
+                    change["gemId"], change["level"], change["quality"]):
+                raise BridgeError("Gem request contains a no-op.")
+    if len(json.dumps(job, indent=2, allow_nan=False).encode("utf-8")) > MAX_REQUEST:
+        raise BridgeError("Staged gem request exceeds local size limit.")
+    return job
+
+
 def validate_request(job, league, level, budget):
+    if isinstance(job, dict) and job.get("kind") == "gem":
+        return validate_gem_request(job, league)
     if isinstance(job, dict) and job.get("kind") == "passive":
         return validate_passive_request(job, league)
     if isinstance(job, dict) and job.get("kind") == "combination":
@@ -438,7 +490,156 @@ def validate_passive_report(report, job):
     return report
 
 
+def validate_gem_report(report, job):
+    common = {"version", "kind", "id", "league", "generatedAt", "status"}
+    if (not isinstance(report, dict) or type(report.get("version")) is not int
+            or any(report.get(k) != job[k] for k in ("version", "kind", "id", "league"))
+            or type(report.get("generatedAt")) is not int or report["generatedAt"] <= 0):
+        raise BridgeError("Gem result identity or timestamp mismatch.")
+    if report.get("status") == "error":
+        if set(report) != common | {"reason"} or report["reason"] != "offline calculation unavailable":
+            raise BridgeError("Invalid gem error.")
+        return report
+    if report.get("status") != "ok" or set(report) != common | {"baseline", "candidates"}:
+        raise BridgeError("Invalid gem result fields.")
+
+    def numeric_map(value):
+        return isinstance(value, dict) and bool(value) and all(finite_number(v) for v in value.values())
+
+    def flag(stats, key, allowed=(-1, 0, 1), default=-1):
+        v = stats.get(key, default)
+        if type(v) is not int or v not in allowed:
+            raise BridgeError("Invalid gem evidence flag: " + key)
+        return v
+
+    def aggregate(values):
+        return 0 if 0 in values else 1 if all(v == 1 for v in values) else -1
+
+    def near(a, b):
+        return finite_number(a) and finite_number(b) and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-8)
+
+    baseline = report["baseline"]
+    if (not numeric_map(baseline) or type(baseline.get("CharacterLevel")) is not int
+            or baseline["CharacterLevel"] != job["expectedLevel"]
+            or type(baseline.get("AIGemPreservationCategories")) is not int
+            or baseline["AIGemPreservationCategories"] != 7):
+        raise BridgeError("Gem baseline or preservation mismatch.")
+    expected = {r["id"]: len(r["changes"]) for r in job["candidates"]}
+    expected["reference"] = 0
+    rows = report["candidates"]
+    if not isinstance(rows, list) or len(rows) != len(expected):
+        raise BridgeError("Invalid gem result count.")
+    seen, evaluated, rejected, previous, reference = set(), [], False, None, None
+    tier = {1: 2, -1: 1, 0: 0}
+    weighted = ("CombinedDPS", "TotalEHP", "Life")
+    deltas = weighted + ("LifeUnreserved", "ManaUnreserved")
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                or row["id"] not in expected or row["id"] in seen):
+            raise BridgeError("Gem result identity mismatch.")
+        key = row["id"]
+        seen.add(key)
+        if row.get("status") == "rejected":
+            if (key == "reference" or set(row) != {"id", "status", "reason", "code", "preservationCategories"}
+                    or row["reason"] != "gem unavailable" or type(row["code"]) is not int
+                    or row["code"] not in {5, 11, 12, 13, 14, 15, 16, 21, 99}
+                    or type(row["preservationCategories"]) is not int or row["preservationCategories"] != 7):
+                raise BridgeError("Invalid rejected gem candidate.")
+            rejected = True
+            continue
+        fields = {"id", "status", "stats", "changes"}
+        if (rejected or row.get("status") != "evaluated" or set(row) not in (fields, fields | {"score"})
+                or type(row["changes"]) is not int or row["changes"] != expected[key]
+                or not numeric_map(row["stats"])):
+            raise BridgeError("Invalid evaluated gem candidate.")
+        stats = row["stats"]
+        if (flag(stats, "AIGemPreservationMet") != 1
+                or type(stats.get("AIGemPreservationCategories")) is not int
+                or stats["AIGemPreservationCategories"] != 7
+                or type(stats.get("AIGemChanges")) is not int or stats["AIGemChanges"] != row["changes"]):
+            raise BridgeError("Gem candidate preservation or change count mismatch.")
+        requirements = aggregate([flag(stats, k) for k in (
+            "AIGemAttributesMet", "AIGemSocketsMet", "AIGemSupportsMet", "AIGemActiveSkillsMet", "AIGemTriggersMet")])
+        if flag(stats, "AIGemRequirementsMet") != requirements:
+            raise BridgeError("Gem requirement evidence mismatch.")
+        hard = aggregate([requirements] + [flag(stats, k) for k in (
+            "AttributeRequirementsMet", "ElementalResistanceCapsMet", "AIGemItemsMet", "AIGemMainSkillMet")])
+        if flag(stats, "AIGemCompatibility") != hard:
+            raise BridgeError("Gem compatibility mismatch.")
+        activation = flag(stats, "AIGemResourceActivationMet")
+        reservation = flag(stats, "AIGemResourceReservationMet")
+        margins = [stats.get(k) for k in ("AIManaFullPoolBurstMargin", "AIManaAllRatesCombatMargin",
+                                           "AIRecoveryLifeAllRatesCombatMargin")]
+        complete = [flag(stats, k, (0, 1), 0) for k in ("AIResourceManaComplete", "AIResourceLifeComplete")]
+        life_burst = stats.get("AIGemResourceLifeBurstMargin")
+        count, calculated = stats.get("AIResourceSkillCount"), stats.get("AIResourceCalculatedCount")
+        for n in (count, calculated):
+            if n is not None and (type(n) is not int or n < 0):
+                raise BridgeError("Invalid gem resource skill count.")
+        resource = (0 if activation == 0 or reservation == 0 or any(v is not None and v < 0 for v in margins)
+                    or (life_burst is not None and life_burst <= 0) else
+                    1 if activation == reservation == 1 and all(v is not None for v in margins)
+                    and complete == [1, 1] and life_burst is not None and count is not None
+                    and 1 <= count <= 24 and calculated == count else -1)
+        if flag(stats, "AIGemResourceStatus") != resource:
+            raise BridgeError("Gem resource evidence mismatch.")
+        if activation == 1 and (stats.get("AIGemResourceUnaffordableSkills") != 0
+                                or stats.get("AIGemResourceUnsupportedCosts") != 0):
+            raise BridgeError("Gem activation evidence mismatch.")
+        if reservation == 1:
+            for pool in ("Life", "Mana"):
+                total, free, reserved = stats.get(pool), stats.get(pool + "Unreserved"), stats.get("AIGemResource" + pool + "Reserved")
+                if not all(finite_number(v) for v in (total, free, reserved)) or min(total, free, reserved) < 0:
+                    raise BridgeError("Invalid gem reservation pools.")
+                if abs(total-free-reserved) > 1e-6 * max(1, total) or (pool == "Life" and free <= 0):
+                    raise BridgeError("Gem reservation accounting mismatch.")
+        known = flag(stats, "AIGemScoreKnown", (0, 1))
+        eligible = flag(stats, "AIGemRecommendationEligible", (0, 1))
+        score = row.get("score")
+        if ((known and (not finite_number(score) or not near(score, stats.get("AIGemWeightedGain"))))
+                or (not known and ("score" in row or "AIGemWeightedGain" in stats))):
+            raise BridgeError("Gem score mismatch.")
+        if known and row["changes"]:
+            if not near(stats.get("AIGemGainPerChange"), score / row["changes"]):
+                raise BridgeError("Gem gain per change mismatch.")
+        elif "AIGemGainPerChange" in stats:
+            raise BridgeError("Unexpected gem gain per change.")
+        if key == "reference":
+            if eligible or (known and score != 0):
+                raise BridgeError("Invalid gem reference.")
+            for stat in weighted + ("Mana", "ManaUnreserved", "LifeUnreserved", "Str", "Dex", "Int",
+                                     "FireResist", "ColdResist", "LightningResist", "ChaosResist", "ManaCost"):
+                if stat not in baseline or not near(stats.get(stat), baseline[stat]):
+                    raise BridgeError("Gem reference statistics mismatch.")
+            reference = (hard, resource, known, stats)
+        for stat in deltas:
+            if stat in baseline and stat in stats:
+                if not near(stats.get("AIGemDelta" + stat), stats[stat]-baseline[stat]):
+                    raise BridgeError("Gem delta mismatch.")
+            elif "AIGemDelta" + stat in stats:
+                raise BridgeError("Unexpected gem delta.")
+        evaluated.append((key, hard, resource, known, score, eligible, stats))
+        if type(stats.get("AIGemRank")) is not int or stats["AIGemRank"] != len(evaluated):
+            raise BridgeError("Gem rank mismatch.")
+        sort_key = (-tier[hard], -tier[resource], -known, -(score or 0), row["changes"], key != "reference", key)
+        if previous is not None and sort_key < previous:
+            raise BridgeError("Gem ranking order mismatch.")
+        previous = sort_key
+    if reference is None:
+        raise BridgeError("Missing gem reference.")
+    for key, hard, resource, known, score, eligible, stats in evaluated:
+        expected_eligible = int(key != "reference" and known == 1 and score > 1e-6
+                                and reference[:3] == (1, 1, 1) and hard == 1 and resource == 1)
+        if eligible != expected_eligible:
+            raise BridgeError("Gem recommendation evidence mismatch.")
+        if known and any(not finite_number(stats.get(k)) or stats[k] < 0 for k in weighted):
+            raise BridgeError("Missing gem score inputs.")
+    return report
+
+
 def validate_report(report, job):
+    if job.get("kind") == "gem":
+        return validate_gem_report(report, job)
     if job.get("kind") == "passive":
         return validate_passive_report(report, job)
     if job.get("kind") == "combination":
@@ -505,7 +706,7 @@ def cycle(root, args):
     if job is None:
         return "No request in private mailbox."
     job = validate_request(job, args.league, args.level, args.max_chaos)
-    analysis = job.get("kind") in {"analysis", "combination", "passive"}
+    analysis = job.get("kind") in {"analysis", "combination", "passive", "gem"}
     filename = "result-" + job["id"] + ".json"
     remote_path = "results/" + filename
     if read_remote(remote_path, branch, MAX_REPORT) is not None:
