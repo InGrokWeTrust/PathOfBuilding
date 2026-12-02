@@ -2083,6 +2083,103 @@ local function bridgeRankPassives(baseline, reference, candidates)
 	return rows
 end
 
+-- Gem ranking uses exactly the existing equipment/passive performance weights.
+-- Hard compatibility and resource evidence take precedence over numeric gains.
+local function bridgeGemRankCompatibility(stats)
+	local unknown = false
+	for _, key in ipairs({"AIGemRequirementsMet","AttributeRequirementsMet","ElementalResistanceCapsMet",
+		"AIGemItemsMet","AIGemMainSkillMet"}) do
+		if stats[key] == 0 then return 0 end
+		if stats[key] ~= 1 then unknown = true end
+	end
+	return unknown and -1 or 1
+end
+
+local function bridgeGemRankSnapshot(build, output, native, override, reference)
+	local stats = bridgeGemResourceSnapshot(build, output, native, override)
+	local compatibility = bridgeGemCompatibility(build, output, native, reference)
+	for _, key in ipairs({"requirementsMet","attributesMet","socketsMet","supportsMet","activeSkillsMet","triggersMet",
+		"changedSupports","appliedChangedSupports","lostSupports","disabledSkills","changedTriggerGroups"}) do
+		stats["AIGem" .. key:sub(1,1):upper() .. key:sub(2)] = compatibility[key]
+	end
+	stats.AIGemUnusedCount = #compatibility.unused
+	stats.AIGemItemsMet, stats.AIGemMainSkillMet = -1, -1
+	if type(native.effectiveItems) == "table" and type(reference.effectiveItems) == "table" then
+		local same = true
+		for slot,item in pairs(reference.effectiveItems) do
+			if native.effectiveItems[slot] ~= item then same = false end
+		end
+		for slot,item in pairs(native.effectiveItems) do
+			if reference.effectiveItems[slot] ~= item then same = false end
+		end
+		stats.AIGemItemsMet = same and 1 or 0
+	end
+	-- Explicit main skill replacement is allowed by the native API. Require
+	-- an enabled mapped main instance, not the same effect ID as reference.
+	if native.mainSkill and native.mainSkill.activeEffect and native.mainSkill.skillFlags then
+		stats.AIGemMainSkillMet = not native.mainSkill.skillFlags.disable and 1 or 0
+	end
+	-- Count actual edits, not submitted no-op entries, for deterministic ties.
+	local changes = 0
+	if #native.skillGroups == #reference.skillGroups then
+		for i,group in ipairs(native.skillGroups) do
+			local original = reference.skillGroups[i]
+			if #group.gemList ~= #original.gemList then changes = nil; break end
+			for j,gem in ipairs(group.gemList) do
+				local old = original.gemList[j]
+				if gem.gemId ~= old.gemId or gem.level ~= old.level or gem.quality ~= old.quality then
+					changes = changes + 1
+				end
+			end
+		end
+	else changes = nil end
+	stats.AIGemChanges = changes
+	stats.AIGemCompatibility = bridgeGemRankCompatibility(stats)
+	return {stats=stats,nativeOutput=output,changes=changes}
+end
+
+local function bridgeRankGems(reference, candidates)
+	local rows = {reference}
+	for _,row in ipairs(candidates) do rows[#rows+1] = row end
+	local referenceCompatibility = bridgeGemRankCompatibility(reference.stats)
+	local referenceResources = bridgeGemResourceStatus(reference.stats)
+	local referenceScore = bridgePassiveScore(reference.nativeOutput, reference.nativeOutput)
+	for _,row in ipairs(rows) do
+		local stats = row.stats
+		stats.AIGemCompatibility = bridgeGemRankCompatibility(stats)
+		stats.AIGemResourceStatus = bridgeGemResourceStatus(stats)
+		row.score = bridgePassiveScore(reference.nativeOutput, row.nativeOutput)
+		stats.AIGemScoreKnown = row.score ~= nil and 1 or 0
+		stats.AIGemWeightedGain = row.score
+		stats.AIGemGainPerChange = row.score and row.changes and row.changes > 0 and row.score / row.changes or nil
+		-- Retain full native life/available-life evidence separately from the
+		-- agreed performance weights. No invented reservation penalty.
+		for _,key in ipairs({"CombinedDPS","TotalEHP","Life","LifeUnreserved","ManaUnreserved"}) do
+			local a,b = bridgeRecoveryNumber(reference.nativeOutput[key]),bridgeRecoveryNumber(row.nativeOutput[key])
+			if a ~= nil and b ~= nil then stats["AIGemDelta" .. key] = b-a end
+		end
+		stats.AIGemRecommendationEligible = (row ~= reference and referenceScore ~= nil
+			and referenceCompatibility == 1 and referenceResources == 1
+			and reference.changes == 0 and row.changes and row.changes > 0
+			and row.score and row.score > 1e-6
+			and stats.AIGemCompatibility == 1 and stats.AIGemResourceStatus == 1) and 1 or 0
+	end
+	table.sort(rows,function(a,b)
+		local ac,bc = bridgePassiveRankTier(a.stats.AIGemCompatibility),bridgePassiveRankTier(b.stats.AIGemCompatibility)
+		if ac ~= bc then return ac > bc end
+		local ar,br = bridgePassiveRankTier(a.stats.AIGemResourceStatus),bridgePassiveRankTier(b.stats.AIGemResourceStatus)
+		if ar ~= br then return ar > br end
+		if (a.score ~= nil) ~= (b.score ~= nil) then return a.score ~= nil end
+		if a.score ~= b.score then return a.score > b.score end
+		local an,bn = a.changes or math.huge,b.changes or math.huge
+		if an ~= bn then return an < bn end
+		if a == reference or b == reference then return a == reference and b ~= reference end
+		return a.id < b.id
+	end)
+	for i,row in ipairs(rows) do row.stats.AIGemRank = i end
+	return rows
+end
+
 local function bridgeValidationRank(candidate)
 	local attr = candidate.stats.AttributeRequirementsMet
 	local mana = candidate.stats.MainSkillManaAffordable
