@@ -2340,6 +2340,11 @@ local function bridgeEvaluateGem(build, reference, id, groupIndex, changes)
 		if #changes == 1 then
 			local change = changes[1]
 			if type(change) ~= "table" then return nil,11 end
+			for key in pairs(changes) do if key ~= 1 then return nil,11 end end
+			for key in pairs(change) do
+				if key ~= "gemIndex" and key ~= "expectedGemId" and key ~= "gemId"
+					and key ~= "level" and key ~= "quality" then return nil,11 end
+			end
 			output,native,override = calcs.getAIGemChangeOutput(build,groupIndex,change.gemIndex,
 				change.expectedGemId,change.gemId,change.level,change.quality)
 		else
@@ -4287,6 +4292,157 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		bridgeRecoverySnapshot(output, report.baseline)
 		-- Fixed native gem resource fixture. No reservation or gem edits are saved.
 		-- Native and policy-only ranking validation, never a saved gem edit.
+		-- Full guarded pipeline fixture, including rejected and exceptional exits.
+		if request.id == "jug-gem-preservation-20261202-01" then
+			local stats = report.baseline
+			stats.AIGemPreservationTest = -1
+			local fixtureOK,fixtureError = pcall(function()
+				local calcs = build.calcsTab.calcs
+				local groups = build.skillsTab.socketGroupList
+				local main = build.calcsTab.mainEnv.player.mainSkill
+				local groupIndex,critIndex,damageIndex
+				for i,group in ipairs(groups) do
+					if group == main.socketGroup then
+						groupIndex = i
+						for j,gem in ipairs(group.gemList) do
+							local id = gem.gemData and gem.gemData.grantedEffectId
+							if id == "SupportIncreasedCriticalStrikes" then critIndex = j
+							elseif id == "SupportIncreasedCriticalDamage" then damageIndex = j end
+						end
+					end
+				end
+				assert(groupIndex and critIndex and damageIndex,"fixture requires critical Sunder group")
+				local checks,passed,audits,auditPassed = 0,0,0,0
+				local function check(value)
+					checks = checks+1
+					if value then passed = passed+1 end
+					stats.AIGemPreservationChecks,stats.AIGemPreservationPassed = checks,passed
+				end
+				local function auditOK(audit)
+					audits = audits+1
+					local good = audit and audit.unchanged == 1 and audit.categories == 7 and audit.category == 0
+					if good then auditPassed = auditPassed+1 end
+					stats.AIGemPreservationAuditChecks,stats.AIGemPreservationAuditPassed = audits,auditPassed
+					check(good)
+					if not good then
+						stats.AIGemPreservationFailedCategory = audit and audit.category or 0
+						error("guard preservation failed")
+					end
+				end
+				local original = bridgeGemPreservationSnapshot(build)
+				local reference,reason,audit = bridgeGemReference(build)
+				stats.AIGemPreservationReferenceReason = reason or 0
+				auditOK(audit)
+				assert(reference,"reference unavailable")
+				check(reference.stats.AIGemPreservationMet == 1 and reference.changes == 0)
+				local objectCount = 0
+				for category,objects in pairs(original.objects) do
+					local count = 0
+					for _ in pairs(objects) do count = count+1 end
+					stats["AIGemPreservationObjects_" .. category] = count
+					objectCount = objectCount+count
+				end
+				stats.AIGemPreservationObjectCount = objectCount
+				local function copy(source)
+					local out = {}; for key,value in pairs(source) do out[key] = value end; return out
+				end
+				local function quality(index)
+					local gem = groups[groupIndex].gemList[index]
+					return {gemIndex=index,expectedGemId=gem.gemId,gemId=gem.gemId,level=gem.level,
+						quality=gem.quality == 0 and 20 or 0}
+				end
+				local function evaluate(id,changes)
+					local row,code,a = bridgeEvaluateGem(build,reference,id,groupIndex,changes)
+					stats["AIGemPreservation" .. id .. "Reason"] = code or 0
+					auditOK(a)
+					return row,code
+				end
+				local a,b = quality(critIndex),quality(damageIndex)
+				local single = evaluate("Single",{a})
+				assert(single,"single unavailable")
+				check(single.stats.AIGemPreservationMet == 1 and single.changes == 1)
+				local pair = evaluate("Pair",{a,b})
+				assert(pair,"pair unavailable")
+				check(pair.stats.AIGemPreservationMet == 1 and pair.changes == 2)
+				local incompatible = copy(a); incompatible.gemId = "Metadata/Items/Gems/SkillGemSupportSpellEcho"
+				local bad = evaluate("Incompatible",{incompatible})
+				assert(bad,"incompatible native result unavailable")
+				check(bad.stats.AIGemCompatibility == 0 and bad.stats.AIGemPreservationMet == 1)
+				local stale = copy(a); stale.expectedGemId = "stale"
+				local level = copy(a); level.level = 0
+				local role = copy(a); role.gemId = "Metadata/Items/Gems/SkillGemSunder"
+				local extra = copy(a); extra.unexpected = true
+				local invalids = {{id="Stale",changes={stale},code=12},{id="Level",changes={level},code=14},
+					{id="Role",changes={role},code=13},{id="Duplicate",changes={a,a},code=11},
+					{id="Extra",changes={extra},code=11}}
+				local rejected = 0
+				for _,case in ipairs(invalids) do
+					local row,code = evaluate(case.id,case.changes)
+					local good = row == nil and code == case.code
+					check(good); if good then rejected = rejected+1 end
+				end
+				stats.AIGemPreservationRejectedCount = rejected
+				-- Controlled exception after a successful native call. Never
+				-- monkeypatch the calculator or mutate a live build to test it.
+				local reached = false
+				local row,code,faultAudit = bridgeGuardGemEvaluation(build,reference.expected,function()
+					local out = calcs.getAIGemChangeOutput(build,groupIndex,a.gemIndex,a.expectedGemId,a.gemId,a.level,a.quality)
+					assert(out,"controlled exception setup failed")
+					reached = true
+					error("controlled post-calculation exception")
+				end)
+				auditOK(faultAudit)
+				check(reached and row == nil and code == 21)
+				stats.AIGemPreservationControlledException = reached and row == nil and code == 21 and 1 or 0
+				-- Compare synthetic snapshot copies, not mutations of live objects.
+				local categories = {"tree","paths","selections","equipment","skills","config","calculation"}
+				local detectionCount = 0
+				for i,key in ipairs(categories) do
+					local changed = copy(original); changed[key] = copy(original[key]); changed[key].auditFixtureOnly = true
+					local same,count,category = bridgeGemPreservationCompare(original,changed)
+					local good = not same and count == 6 and category == i
+					check(good); if good then detectionCount = detectionCount+1 end
+				end
+				stats.AIGemPreservationSyntheticCategories = detectionCount
+				local objectDetection = 0
+				for _,key in ipairs({"equipment","skills","config","calculation"}) do
+					local changed = copy(original)
+					changed.objects = copy(original.objects)
+					changed.objects[key] = copy(original.objects[key])
+					local object,fields = next(changed.objects[key])
+					assert(object,"missing audit object")
+					changed.objects[key][object] = copy(fields)
+					changed.objects[key][object].auditFixtureOnly = true
+					local same,count = bridgeGemPreservationCompare(original,changed)
+					check(not same and count == 6)
+					if not same and count == 6 then objectDetection = objectDetection+1 end
+				end
+				stats.AIGemPreservationSyntheticObjects = objectDetection
+				local staleSnapshot = copy(original); staleSnapshot.config = copy(original.config)
+				staleSnapshot.config.auditFixtureOnly = true
+				local entered = false
+				local denied,denial,denialAudit = bridgeGuardGemEvaluation(build,staleSnapshot,function() entered = true; return {} end)
+				check(not entered and denied == nil and denial == 20 and denialAudit.category == 6)
+				stats.AIGemPreservationStaleBlocked = not entered and denied == nil and denial == 20 and 1 or 0
+				local unverified = copy(single); unverified.stats = copy(single.stats); unverified.stats.AIGemPreservationMet = nil
+				local blocked,blockedCode,blockedAudit = bridgeRankPreservedGems(build,reference,{unverified})
+				auditOK(blockedAudit)
+				check(blocked == nil and blockedCode == 22)
+				local ranked,rankCode,rankAudit = bridgeRankPreservedGems(build,reference,{bad,single,pair})
+				auditOK(rankAudit)
+				check(rankCode == nil and ranked and #ranked == 4 and ranked[1] == pair and ranked[2] == single and ranked[3] == reference)
+				check(pair.stats.AIGemRecommendationEligible == 1 and single.stats.AIGemRecommendationEligible == 1
+					and bad.stats.AIGemRecommendationEligible == 0)
+				local same,count = bridgeGemPreservationCompare(original,bridgeGemPreservationSnapshot(build))
+				stats.AIGemPreservationFinalCategories = count
+				check(same and count == 7)
+				stats.AIGemPreservationTest = checks == passed and audits == auditPassed and 1 or 0
+			end)
+			if not fixtureOK then
+				stats.AIGemPreservationTest = -1
+				stats.AIGemPreservationErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
+			end
+		end
 		if request.id == "jug-gem-ranking-20261202-01" then
 			local stats = report.baseline
 			stats.AIGemRankingTest = -1
