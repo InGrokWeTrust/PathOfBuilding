@@ -544,7 +544,7 @@ end
 
 
 -- One isolated native calculation for the entire override, never a sum of deltas.
-local function aiPassiveOutput(build, override)
+local function aiPassiveOutput(build, override, captureReservation)
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
 	local phase = 51
 	local ok, output, extra, native = pcall(function()
@@ -563,7 +563,9 @@ local function aiPassiveOutput(build, override)
 		if not applied() then return nil end
 		env.triggerSourceCache = {}
 		phase = 53
+		if captureReservation then env.aiReservationCapture = {} end
 		if calcs.perform(env) == false then return nil end
+		local reservation = env.aiReservationCapture
 		phase = 54
 		if not applied() then return nil end
 		phase = 55
@@ -581,7 +583,7 @@ local function aiPassiveOutput(build, override)
 		phase = 57
 		return env.player.output, extra, {
 			effectiveItems = env.player.itemList, mainSkill = env.player.mainSkill,
-			activeSkills = env.player.activeSkillList,
+			activeSkills = env.player.activeSkillList, reservation = reservation,
 		}
 	end)
 	GlobalCache.cachedData["CALCULATOR"] = priorCache
@@ -618,6 +620,18 @@ function calcs.getAIGemBaseline(build)
 	if not output then return nil, reason, phaseOrExtra, nativeOrErrorLine end
 	nativeOrErrorLine.skillGroups = groups
 	return output, nativeOrErrorLine
+end
+
+-- Native reservation evidence for an unchanged detached skill view.
+-- Flat and percentage contributions are recorded separately at calculation time.
+-- Do not sum per-skill rounded display amounts to infer total reservation.
+function calcs.getAIReservationBaseline(build)
+	local groups = aiDetachedSkillGroups(build)
+	local output, reason, phase, native = aiPassiveOutput(build, { aiSkillGroups = groups }, true)
+	if not output then return nil, reason, phase, native end
+	if not native.reservation or type(native.reservation.skills) ~= "table" then return nil, 5 end
+	native.skillGroups = groups
+	return output, native
 end
 
 -- Prepare one ordinary gem in a detached view. No native calculation is
