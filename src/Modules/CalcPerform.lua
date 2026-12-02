@@ -562,7 +562,7 @@ end
 
 -- Calculate life/mana reservation
 ---@param actor table
-function doActorLifeManaReservation(actor, addAura)
+function doActorLifeManaReservation(actor, addAura, aiReservationCapture)
 	local modDB = actor.modDB
 	---@class Output
 	local output = actor.output
@@ -570,10 +570,11 @@ function doActorLifeManaReservation(actor, addAura)
 
 	for _, pool in pairs({"Life", "Mana"}) do
 		local max = output[pool]
-		local reserved
+		local reserved, percentAmount
 		if max > 0 then
 			local lowPerc = modDB:Sum("BASE", nil, "Low" .. pool .. "Percentage")
-			reserved = (actor["reserved_"..pool.."Base"] or 0) + m_ceil(max * (actor["reserved_"..pool.."Percent"] or 0) / 100)
+			percentAmount = m_ceil(max * (actor["reserved_"..pool.."Percent"] or 0) / 100)
+			reserved = (actor["reserved_"..pool.."Base"] or 0) + percentAmount
 			uncancellableReservation = actor["uncancellable_"..pool.."Reservation"] or 0
 			output[pool.."Reserved"] = m_min(reserved, max)
 			output[pool.."ReservedPercent"] = m_min(reserved / max * 100, 100)
@@ -586,6 +587,19 @@ function doActorLifeManaReservation(actor, addAura)
 			end
 		else
 			reserved = 0
+		end
+		-- Preserve the uncapped demand as well as the published capped reservation.
+		-- A subsequent native pass replaces this evidence with its final pool.
+		if aiReservationCapture then
+			aiReservationCapture.pools = aiReservationCapture.pools or {}
+			aiReservationCapture.pools[pool] = {
+				max = max, base = actor["reserved_"..pool.."Base"] or 0,
+				percent = actor["reserved_"..pool.."Percent"] or 0,
+				percentAmount = percentAmount, rawReserved = reserved,
+				reserved = max > 0 and output[pool.."Reserved"] or nil,
+				unreserved = max > 0 and output[pool.."Unreserved"] or nil,
+				uncancellablePercent = actor["uncancellable_"..pool.."Reservation"] or 0,
+			}
 		end
 		if addAura then
 			for _, value in ipairs(modDB:List(nil, "GrantReserved"..pool.."AsAura")) do
@@ -2022,6 +2036,17 @@ function calcs.perform(env, skipEHP)
 	env.player.reserved_ManaPercent = 0
 	env.player.uncancellable_LifeReservation = modDB:Sum("BASE", nil, "ExtraLifeReserved")
 	env.player.uncancellable_ManaReservation = modDB:Sum("BASE", nil, "ExtraManaReserved")
+	if aiReservationCapture then
+		-- Capture the actual native non-skill seeds, not an inferred modifier.
+		-- ExtraManaReserved is an uncancellable flag here, not a reservation seed.
+		aiReservationCapture.initial = {
+			Life = {base = env.player.reserved_LifeBase, percent = env.player.reserved_LifePercent,
+				uncancellablePercent = env.player.uncancellable_LifeReservation},
+			Mana = {base = env.player.reserved_ManaBase, percent = env.player.reserved_ManaPercent,
+				uncancellablePercent = env.player.uncancellable_ManaReservation},
+		}
+		aiReservationCapture.pools = {}
+	end
 	if breakdown then
 		breakdown.LifeReserved = { reservations = { } }
 		breakdown.ManaReserved = { reservations = { } }
@@ -2154,7 +2179,7 @@ function calcs.perform(env, skipEHP)
 	end
 
 	-- Set the life/mana reservations (hold off on GrantReserved"..pool.."AsAura)
-	doActorLifeManaReservation(env.player, not modDB:Flag(nil, "ManaIncreasedByOvercappedLightningRes"))
+	doActorLifeManaReservation(env.player, not modDB:Flag(nil, "ManaIncreasedByOvercappedLightningRes"), aiReservationCapture)
 	if env.mode_combat then
 		doActorShrineBuffs(env.player, "rest")
 	end
@@ -3479,7 +3504,7 @@ function calcs.perform(env, skipEHP)
 		calcs.resistances(tempResistActor)
 		-- Set the life/mana reservations again as we now have increased mana from overcapped lightning resistance
 		doActorLifeMana(env.player)
-		doActorLifeManaReservation(env.player, true)
+		doActorLifeManaReservation(env.player, true, aiReservationCapture)
 	end
 
 	if modDB:Flag(env.player.mainSkill.skillCfg, "Condition:CanInflictHallowingFlame") then
