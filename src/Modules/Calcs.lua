@@ -619,11 +619,10 @@ function calcs.getAIGemBaseline(build)
 	return output, nativeOrErrorLine
 end
 
--- Evaluate a single existing socketed gem, without editing the live skill set.
+-- Prepare one ordinary gem in a detached view. No native calculation is
+-- performed here, so multiple changes can be applied before a single pass.
 -- IDs are canonical data.gems keys, not display names or gameId aliases.
--- The caller supplies the expected original ID to guard against stale targets.
--- This first bounded evaluator handles ordinary single-effect gems only.
-function calcs.getAIGemChangeOutput(build, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
+local function aiPrepareGemChange(build, groups, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
 	local function integer(value, low, high)
 		return type(value) == "number" and value >= low and value <= high and value % 1 == 0
 	end
@@ -654,7 +653,6 @@ function calcs.getAIGemChangeOutput(build, groupIndex, gemIndex, expectedGemId, 
 		or type(gemData.reqStr) ~= "number" or type(gemData.reqDex) ~= "number"
 		or type(gemData.reqInt) ~= "number" then return nil, 14 end
 
-	local groups = aiDetachedSkillGroups(build)
 	local changed = groups[groupIndex].gemList[gemIndex]
 	changed.gemId, changed.skillId, changed.nameSpec = gemId, gemData.grantedEffectId, gemData.name
 	changed.gemData, changed.grantedEffect = gemData, nil
@@ -686,6 +684,12 @@ function calcs.getAIGemChangeOutput(build, groupIndex, gemIndex, expectedGemId, 
 	changed.matchesSocket = sockets and (sockets.colourAlwaysMatches or
 		(socket and socket.color == colours[effect.color])) or false
 
+	return changed
+end
+
+-- One native calculation for the complete detached skill view.
+local function aiGemOutput(build, groups, changedGems)
+	local originalGroups = build.skillsTab.socketGroupList
 	local main = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.mainSkill
 	if not main or not main.activeEffect or not main.socketGroup then return nil, 15 end
 	local mainIndex, mainGemIndex
@@ -700,17 +704,81 @@ function calcs.getAIGemChangeOutput(build, groupIndex, gemIndex, expectedGemId, 
 	end
 	if not mainIndex or not mainGemIndex then return nil, 15 end
 	local expectedMain = main.activeEffect.grantedEffect
-	if mainIndex == groupIndex and mainGemIndex == gemIndex then expectedMain = effect end
+	local candidateMain = groups[mainIndex].gemList[mainGemIndex]
+	for _, changed in ipairs(changedGems) do
+		if changed == candidateMain then expectedMain = changed.gemData.grantedEffect; break end
+	end
 	local override = { aiSkillGroups = groups }
 	local output, reason, phase, native = aiPassiveOutput(build, override)
 	if not output then return nil, reason, phase, native end
 	if not native.mainSkill or native.mainSkill.socketGroup ~= groups[mainIndex]
 		or native.mainSkill.activeEffect.srcInstance ~= groups[mainIndex].gemList[mainGemIndex]
 		or native.mainSkill.activeEffect.grantedEffect ~= expectedMain then return nil, 15 end
-	native.skillGroups, native.changedGem = groups, changed
+	native.skillGroups, native.changedGems = groups, changedGems
 	-- Native effect lists and outputs are evidence, not a compatibility verdict.
 	-- Socket, requirement, resource and recommendation policy follow separately.
 	return output, native, override
+end
+
+-- Retain the validated single-gem API and its diagnostics.
+function calcs.getAIGemChangeOutput(build, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
+	local groups = aiDetachedSkillGroups(build)
+	local changed, reason = aiPrepareGemChange(build, groups, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
+	if not changed then return nil, reason end
+	local output, native, override, errorLine = aiGemOutput(build, groups, {changed})
+	if not output then return nil, native, override, errorLine end
+	native.changedGem = changed
+	return output, native, override
+end
+
+-- Bounded simultaneous support changes in one existing linked group.
+-- Explicit two or three distinct socketed support targets; no auto-enumeration.
+-- The final group is constructed before calculating, including support swaps.
+function calcs.getAIGemCombinationOutput(build, groupIndex, changes)
+	local function integer(value, low, high)
+		return type(value) == "number" and value >= low and value <= high and value % 1 == 0
+	end
+	local originalGroups = build.skillsTab.socketGroupList
+	if not integer(groupIndex, 1, #originalGroups) or type(changes) ~= "table"
+		or #changes < 2 or #changes > 3 then return nil, 11 end
+	local count = 0
+	for key in pairs(changes) do
+		if not integer(key, 1, #changes) then return nil, 11 end
+		count = count + 1
+	end
+	if count ~= #changes then return nil, 11 end
+	local group = originalGroups[groupIndex]
+	if not group or group.source or not group.enabled or not group.slot or group.slotEnabled == false then return nil, 11 end
+	local groups = aiDetachedSkillGroups(build)
+	local changedGems, seen, changedSet = {}, {}, {}
+	for _, change in ipairs(changes) do
+		if type(change) ~= "table" then return nil, 11 end
+		for key in pairs(change) do
+			if key ~= "gemIndex" and key ~= "expectedGemId" and key ~= "gemId" and key ~= "level" and key ~= "quality" then return nil, 11 end
+		end
+		local index = change.gemIndex
+		if not integer(index, 1, #group.gemList) or seen[index] then return nil, 11 end
+		seen[index] = true
+		local original = group.gemList[index]
+		if not original.gemData or not original.gemData.grantedEffect or not original.gemData.grantedEffect.support then return nil, 13 end
+		local changed, reason = aiPrepareGemChange(build, groups, groupIndex, index,
+			change.expectedGemId, change.gemId, change.level, change.quality)
+		if not changed then return nil, reason end
+		changedGems[#changedGems + 1] = changed
+		changedSet[changed] = true
+	end
+	-- Reject duplicate final support effects involving a changed target.
+	-- Native supersession and other support interactions are audited separately.
+	local finalEffects = {}
+	for _, gem in ipairs(groups[groupIndex].gemList) do
+		local effect = gem.gemData and gem.gemData.grantedEffect
+		if gem.enabled and effect and effect.support then
+			local previous = finalEffects[effect.id]
+			if previous and (changedSet[gem] or changedSet[previous]) then return nil, 16 end
+			finalEffects[effect.id] = gem
+		end
+	end
+	return aiGemOutput(build, groups, changedGems)
 end
 
 -- Evaluate one ordinary passive. Point availability is checked separately.
