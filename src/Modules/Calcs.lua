@@ -786,7 +786,7 @@ local function aiPrepareGemChange(build, groups, groupIndex, gemIndex, expectedG
 end
 
 -- One native calculation for the complete detached skill view.
-local function aiGemOutput(build, groups, changedGems, captureReservation)
+local function aiGemOutput(build, groups, changedGems, captureReservation, efficiency)
 	local originalGroups = build.skillsTab.socketGroupList
 	local main = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.mainSkill
 	if not main or not main.activeEffect or not main.socketGroup then return nil, 15 end
@@ -806,7 +806,7 @@ local function aiGemOutput(build, groups, changedGems, captureReservation)
 	for _, changed in ipairs(changedGems) do
 		if changed == candidateMain then expectedMain = changed.gemData.grantedEffect; break end
 	end
-	local override = { aiSkillGroups = groups }
+	local override = { aiSkillGroups = groups, aiReservationEfficiency = efficiency }
 	local output, reason, phase, native = aiPassiveOutput(build, override, captureReservation)
 	if not output then return nil, reason, phase, native end
 	if not native.mainSkill or native.mainSkill.socketGroup ~= groups[mainIndex]
@@ -829,11 +829,8 @@ function calcs.getAIGemChangeOutput(build, groupIndex, gemIndex, expectedGemId, 
 	return output, native, override
 end
 
--- Ordinary, already socketed reservation aura changes only. The existing
--- gem preparation path enforces base level, quality and target identity.
--- Require actual native reservation evidence for the changed instance.
-function calcs.getAIAuraChangeOutput(build, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
-	local groups = aiDetachedSkillGroups(build)
+-- Shared preparation for single and simultaneous ordinary reservation auras.
+local function aiPrepareAuraChange(build, groups, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
 	local changed, reason = aiPrepareGemChange(build, groups, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
 	if not changed then return nil, reason end
 	local original = build.skillsTab.socketGroupList[groupIndex].gemList[gemIndex]
@@ -848,23 +845,92 @@ function calcs.getAIAuraChangeOutput(build, groupIndex, gemIndex, expectedGemId,
 	local main = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.mainSkill
 	if main and main.activeEffect.srcInstance == original then return nil, 17 end
 	if original.gemId == gemId and original.level == level and original.quality == quality then return nil, 18 end
-	local output, native, override, errorLine = aiGemOutput(build, groups, {changed}, true)
+	return changed
+end
+
+local function aiAuraOutput(build, groups, changedGems, efficiency)
+	local output, native, override, errorLine = aiGemOutput(build, groups, changedGems, true, efficiency)
 	if not output then return nil, native, override, errorLine end
 	local capture = native.reservation
 	local accounting, why = calcs.getAIReservationAccounting(output, capture)
 	if not accounting then return nil, 30+why end
-	local matched
+	local matched, wanted = {}, {}
+	for i,gem in ipairs(changedGems) do wanted[gem] = i end
 	for _,row in ipairs(capture.skills) do
 		local skill = row.skill
-		if skill.activeEffect.srcInstance == changed then
-			if matched or row.status ~= 1 or skill.skillFlags.disable
-				or skill.activeEffect.grantedEffect ~= changed.gemData.grantedEffect then return nil, 19 end
-			matched = row
+		local index = wanted[skill.activeEffect.srcInstance]
+		if index then
+			if matched[index] or row.status ~= 1 or skill.skillFlags.disable
+				or skill.activeEffect.grantedEffect ~= changedGems[index].gemData.grantedEffect then return nil, 19 end
+			matched[index] = row
 		end
 	end
-	if not matched then return nil, 19 end
-	native.changedGem, native.changedReservation, native.accounting = changed, matched, accounting
+	for i in ipairs(changedGems) do if not matched[i] then return nil, 19 end end
+	native.changedReservations, native.accounting = matched, accounting
+	if #changedGems == 1 then native.changedGem, native.changedReservation = changedGems[1], matched[1] end
 	return output, native, override
+end
+
+-- Preserve the validated single-aura API and diagnostics.
+function calcs.getAIAuraChangeOutput(build, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
+	local groups = aiDetachedSkillGroups(build)
+	local changed, reason = aiPrepareAuraChange(build, groups, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
+	if not changed then return nil, reason end
+	return aiAuraOutput(build, groups, {changed})
+end
+
+-- Construct the final detached view before any native calculation.
+-- Two to four distinct socketed auras; optionally combine with one bounded
+-- hypothetical efficiency modifier. No arbitrary modifier strings or edits.
+function calcs.getAIAuraCombinationOutput(build, changes, scope, delta)
+	local function integer(v, lo, hi)
+		return type(v) == "number" and v >= lo and v <= hi and v % 1 == 0
+	end
+	if type(changes) ~= "table" or #changes < 2 or #changes > 4 then return nil, 11 end
+	local count = 0
+	for key in pairs(changes) do
+		if not integer(key,1,#changes) then return nil, 11 end
+		count = count + 1
+	end
+	if count ~= #changes then return nil, 11 end
+	local efficiency
+	if scope ~= nil or delta ~= nil then
+		local names = {All="ReservationEfficiency",Life="LifeReservationEfficiency",Mana="ManaReservationEfficiency"}
+		if type(scope) ~= "string" or not names[scope] or not integer(delta,-50,100) or delta == 0 then return nil, 11 end
+		efficiency = {[names[scope]]=delta}
+	end
+	local groups = aiDetachedSkillGroups(build)
+	local changedGems, changedSet, seen = {},{},{}
+	local allowed = {groupIndex=true,gemIndex=true,expectedGemId=true,gemId=true,level=true,quality=true}
+	for _,change in ipairs(changes) do
+		if type(change) ~= "table" then return nil, 11 end
+		for key in pairs(change) do if not allowed[key] then return nil, 11 end end
+		local i,j = change.groupIndex,change.gemIndex
+		if not integer(i,1,#groups) or not integer(j,1,#groups[i].gemList) then return nil, 11 end
+		local key = i..":"..j
+		if seen[key] then return nil, 11 end
+		seen[key] = true
+		local changed,reason = aiPrepareAuraChange(build,groups,i,j,change.expectedGemId,change.gemId,change.level,change.quality)
+		if not changed then return nil, reason end
+		changedGems[#changedGems+1] = changed
+		changedSet[changed] = true
+	end
+	-- Reject duplicate enabled final effects involving an edited aura, even
+	-- across socket groups; do not reject an unrelated existing duplicate.
+	local effects = {}
+	for _,group in ipairs(groups) do
+		if group.enabled and group.slotEnabled ~= false then
+			for _,gem in ipairs(group.gemList) do
+				local effect = gem.gemData and gem.gemData.grantedEffect
+				if gem.enabled and effect and not effect.support then
+					local previous = effects[effect.id]
+					if previous and (changedSet[gem] or changedSet[previous]) then return nil, 16 end
+					effects[effect.id] = gem
+				end
+			end
+		end
+	end
+	return aiAuraOutput(build,groups,changedGems,efficiency)
 end
 
 -- Bounded simultaneous support changes in one existing linked group.
