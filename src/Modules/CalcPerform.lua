@@ -2011,6 +2011,11 @@ function calcs.perform(env, skipEHP)
 	end
 
 	-- Calculate skill life and mana reservations
+	-- Optional, isolated AI evidence only; record native values before aggregation.
+	local aiReservationCapture = env.aiReservationCapture
+	if aiReservationCapture then
+		aiReservationCapture.skills = {}
+	end
 	env.player.reserved_LifeBase = 0
 	env.player.reserved_LifePercent = modDB:Sum("BASE", nil, "ExtraLifeReserved")
 	env.player.reserved_ManaBase = 0
@@ -2026,7 +2031,13 @@ function calcs.perform(env, skipEHP)
 			activeSkill.skillFlags.disable = true
 			activeSkill.disableReason = "This skill requires reserving Mana"
 		end
-		if (activeSkill.skillTypes[SkillType.HasReservation] or activeSkill.skillData.triggeredByAutoexertion ) and not activeSkill.skillTypes[SkillType.ReservationBecomesCost] and not activeSkill.skillFlags.disable then
+		local reservationEligible = (activeSkill.skillTypes[SkillType.HasReservation] or activeSkill.skillData.triggeredByAutoexertion ) and not activeSkill.skillTypes[SkillType.ReservationBecomesCost] and not activeSkill.skillFlags.disable
+		local aiReservationRow
+		if aiReservationCapture then
+			aiReservationRow = { skill = activeSkill, status = activeSkill.skillFlags.disable and -1 or (reservationEligible and 1 or 0) }
+			t_insert(aiReservationCapture.skills, aiReservationRow)
+		end
+		if reservationEligible then
 			local skillModList = activeSkill.skillModList
 			local skillCfg = activeSkill.skillCfg
 			local mult = floor(skillModList:More(skillCfg, "SupportManaMultiplier"), 4)
@@ -2093,6 +2104,14 @@ function calcs.perform(env, skipEHP)
 				if activeSkill.skillCfg.skillName == "Blood Sacrament" and activeSkill.activeStageCount then
 					values.reservedFlat = values.reservedFlat * (activeSkill.activeStageCount + 1)
 					values.reservedPercent = values.reservedPercent * (activeSkill.activeStageCount + 1)
+				end
+				if aiReservationRow then
+					aiReservationRow[name] = {
+						baseFlat = values.baseFlat, basePercent = values.basePercent,
+						reservedFlat = values.reservedFlat, reservedPercent = values.reservedPercent,
+						efficiency = values.efficiency, efficiencyMore = values.efficiencyMore,
+						supportMultiplier = mult,
+					}
 				end
 				if values.reservedFlat ~= 0 then
 					activeSkill.skillData[name.."ReservedBase"] = values.reservedFlat
