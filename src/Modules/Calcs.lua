@@ -968,7 +968,7 @@ function calcs.getAIPassiveChangeOutput(build, addIds, removeIds, confirmedFree,
 	return output, details, override
 end
 
-function calcs.getAIResourceProbe(build, override, expectedMain)
+function calcs.getAIResourceProbe(build, override, expectedMain, gemEvidence)
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
 	local ok, result = pcall(function()
 		GlobalCache.cachedData["CALCULATOR"] = { }
@@ -979,6 +979,12 @@ function calcs.getAIResourceProbe(build, override, expectedMain)
 			AIResourceManaComplete = 0, AIResourceLifeComplete = 0,
 		}
 		if #skills == 0 or #skills > 24 then return totals end
+		if gemEvidence then
+			totals.AIGemResourceActivationMet = -1
+			totals.AIGemResourceUnsupportedCosts = 0
+			totals.AIGemResourceUnaffordableSkills = 0
+		end
+		local activationStatus = 1
 		local manaComplete, lifeComplete, ordinaryMana = true, true, true
 		local manaCost, manaRate, lifeCost, lifeRate = 0, 0, 0, 0
 		local mainRate
@@ -1004,6 +1010,33 @@ function calcs.getAIResourceProbe(build, override, expectedMain)
 			local out = probe.player.output
 			if type(out) ~= "table" then return totals end
 			totals.AIResourceCalculatedCount = totals.AIResourceCalculatedCount + 1
+			if gemEvidence then
+				local status = 1
+				if selected.skillFlags.disable then status = -1 end
+				-- Check every skill's native payable pool, not the main skill alone.
+				if valid(out.ManaCost) and valid(out.ManaCostPayablePool) then
+					if out.ManaCost > out.ManaCostPayablePool then status = 0 end
+				elseif status ~= 0 then status = -1 end
+				if valid(out.LifeCost) and valid(out.LifeUnreserved) then
+					if out.LifeCost > 0 and out.LifeCost >= out.LifeUnreserved then status = 0 end
+				elseif status ~= 0 then status = -1 end
+				-- Do not certify unusual resource systems from ordinary mana/life
+				-- margins. Zero-cost evidence must be explicit, not missing.
+				local unsupported = false
+				for _, key in ipairs({"ManaPercentCost","ManaPercentPerSecondCost","LifePercentCost",
+					"LifePercentPerSecondCost","ESCost","ESPerSecondCost","RageCost","SoulCost"}) do
+					if not valid(out[key]) or out[key] ~= 0 then unsupported = true end
+				end
+				if out.ManaCostPayablePool ~= out.ManaUnreserved then unsupported = true end
+				if unsupported then
+					totals.AIGemResourceUnsupportedCosts = totals.AIGemResourceUnsupportedCosts + 1
+					if status ~= 0 then status = -1 end
+				end
+				if status == 0 then
+					totals.AIGemResourceUnaffordableSkills = totals.AIGemResourceUnaffordableSkills + 1
+					activationStatus = 0
+				elseif status ~= 1 and activationStatus ~= 0 then activationStatus = -1 end
+			end
 			if valid(out.ManaCost) and valid(out.ManaPerSecondCost) then
 				manaCost, manaRate = manaCost + out.ManaCost, manaRate + out.ManaPerSecondCost
 			else manaComplete = false end
@@ -1018,6 +1051,7 @@ function calcs.getAIResourceProbe(build, override, expectedMain)
 			else lifeComplete = false end
 			if skill == env.player.mainSkill then mainRate = out.ManaPerSecondCost end
 		end
+		if gemEvidence then totals.AIGemResourceActivationMet = activationStatus end
 		if lifeComplete then
 			totals.AIResourceLifeComplete = 1
 			totals.AILifeOneUseEach, totals.AILifeSumNativeRates = lifeCost, lifeRate
