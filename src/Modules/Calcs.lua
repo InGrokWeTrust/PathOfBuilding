@@ -786,7 +786,7 @@ local function aiPrepareGemChange(build, groups, groupIndex, gemIndex, expectedG
 end
 
 -- One native calculation for the complete detached skill view.
-local function aiGemOutput(build, groups, changedGems)
+local function aiGemOutput(build, groups, changedGems, captureReservation)
 	local originalGroups = build.skillsTab.socketGroupList
 	local main = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.mainSkill
 	if not main or not main.activeEffect or not main.socketGroup then return nil, 15 end
@@ -807,7 +807,7 @@ local function aiGemOutput(build, groups, changedGems)
 		if changed == candidateMain then expectedMain = changed.gemData.grantedEffect; break end
 	end
 	local override = { aiSkillGroups = groups }
-	local output, reason, phase, native = aiPassiveOutput(build, override)
+	local output, reason, phase, native = aiPassiveOutput(build, override, captureReservation)
 	if not output then return nil, reason, phase, native end
 	if not native.mainSkill or native.mainSkill.socketGroup ~= groups[mainIndex]
 		or native.mainSkill.activeEffect.srcInstance ~= groups[mainIndex].gemList[mainGemIndex]
@@ -826,6 +826,44 @@ function calcs.getAIGemChangeOutput(build, groupIndex, gemIndex, expectedGemId, 
 	local output, native, override, errorLine = aiGemOutput(build, groups, {changed})
 	if not output then return nil, native, override, errorLine end
 	native.changedGem = changed
+	return output, native, override
+end
+
+-- Ordinary, already socketed reservation aura changes only. The existing
+-- gem preparation path enforces base level, quality and target identity.
+-- Require actual native reservation evidence for the changed instance.
+function calcs.getAIAuraChangeOutput(build, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
+	local groups = aiDetachedSkillGroups(build)
+	local changed, reason = aiPrepareGemChange(build, groups, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
+	if not changed then return nil, reason end
+	local original = build.skillsTab.socketGroupList[groupIndex].gemList[gemIndex]
+	local function ordinaryAura(effect)
+		local types = effect and effect.skillTypes
+		return effect and not effect.support and types and types[SkillType.Aura]
+			and types[SkillType.HasReservation] and not types[SkillType.ReservationBecomesCost]
+	end
+	if not ordinaryAura(original.gemData.grantedEffect) or not ordinaryAura(changed.gemData.grantedEffect) then
+		return nil, 17
+	end
+	local main = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.mainSkill
+	if main and main.activeEffect.srcInstance == original then return nil, 17 end
+	if original.gemId == gemId and original.level == level and original.quality == quality then return nil, 18 end
+	local output, native, override, errorLine = aiGemOutput(build, groups, {changed}, true)
+	if not output then return nil, native, override, errorLine end
+	local capture = native.reservation
+	local accounting, why = calcs.getAIReservationAccounting(output, capture)
+	if not accounting then return nil, 30+why end
+	local matched
+	for _,row in ipairs(capture.skills) do
+		local skill = row.skill
+		if skill.activeEffect.srcInstance == changed then
+			if matched or row.status ~= 1 or skill.skillFlags.disable
+				or skill.activeEffect.grantedEffect ~= changed.gemData.grantedEffect then return nil, 19 end
+			matched = row
+		end
+	end
+	if not matched then return nil, 19 end
+	native.changedGem, native.changedReservation, native.accounting = changed, matched, accounting
 	return output, native, override
 end
 
