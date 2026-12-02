@@ -634,6 +634,71 @@ function calcs.getAIReservationBaseline(build)
 	return output, native
 end
 
+-- Reconcile the captured native aggregates without changing the calculator.
+-- Round once across all percentage contributions, including non-skill seeds.
+-- A zero-sized pool has no published reservation output; do not certify it.
+function calcs.getAIReservationAccounting(output, capture)
+	local function finite(v)
+		return type(v) == "number" and v == v and math.abs(v) < 1e12
+	end
+	local function equal(a,b)
+		return finite(a) and finite(b) and math.abs(a-b) <= 1e-9 * math.max(1,math.abs(a),math.abs(b))
+	end
+	if type(output) ~= "table" or type(capture) ~= "table" or type(capture.skills) ~= "table"
+		or type(capture.initial) ~= "table" or type(capture.pools) ~= "table" then return nil, 1 end
+	local result = {}
+	for _,pool in ipairs({"Life","Mana"}) do
+		local initial, native = capture.initial[pool], capture.pools[pool]
+		if type(initial) ~= "table" or type(native) ~= "table" then return nil, 2 end
+		for _,v in ipairs({"base","percent","uncancellablePercent"}) do
+			if not finite(initial[v]) or not finite(native[v]) then return nil, 3 end
+		end
+		if not finite(native.max) or native.max < 0 or not finite(native.rawReserved)
+			or not equal(native.max,output[pool]) then return nil, 3 end
+		local skillBase, skillPercent, individualRounded = 0,0,0
+		for _,row in ipairs(capture.skills) do
+			if row.status == 1 then
+				local r = row[pool]
+				if type(r) ~= "table" or not finite(r.reservedFlat) or not finite(r.reservedPercent)
+					or r.reservedFlat < 0 or r.reservedPercent < 0 then return nil, 4 end
+				skillBase = skillBase + r.reservedFlat
+				skillPercent = skillPercent + r.reservedPercent
+				individualRounded = individualRounded + r.reservedFlat + math.ceil(native.max * r.reservedPercent / 100)
+			elseif (row.status ~= 0 and row.status ~= -1) or row[pool] ~= nil then return nil, 4 end
+		end
+		local row = {
+			max = native.max, skillBase = skillBase, skillPercent = skillPercent,
+			nonSkillBase = initial.base, nonSkillPercent = initial.percent,
+			nativeBase = native.base, nativePercent = native.percent,
+			nativeRawReserved = native.rawReserved,
+			initialUncancellablePercent = initial.uncancellablePercent,
+			nativeUncancellablePercent = native.uncancellablePercent,
+			contributionsMet = equal(skillBase + initial.base,native.base)
+				and equal(skillPercent + initial.percent,native.percent) and 1 or 0,
+			poolKnown = 0, accountingMet = -1, overreserved = -1,
+		}
+		if native.max > 0 then
+			if not finite(native.percentAmount) or not finite(native.reserved) or not finite(native.unreserved)
+				or not finite(output[pool.."Reserved"]) or not finite(output[pool.."Unreserved"]) then return nil, 5 end
+			row.poolKnown = 1
+			row.nativePercentAmount = native.percentAmount
+			row.nativeReserved, row.nativeUnreserved = native.reserved, native.unreserved
+			row.individualRounded = individualRounded + initial.base + math.ceil(native.max * initial.percent / 100)
+			row.roundingDifference = row.individualRounded - native.rawReserved
+			row.overreserved = native.rawReserved > native.max and 1 or 0
+			row.accountingMet = row.contributionsMet == 1
+				and equal(native.percentAmount,math.ceil(native.max * native.percent / 100))
+				and equal(native.rawReserved,native.base + native.percentAmount)
+				and equal(native.reserved,math.min(native.rawReserved,native.max))
+				and equal(native.unreserved,native.max-native.rawReserved)
+				and equal(native.reserved,output[pool.."Reserved"])
+				and equal(native.unreserved,output[pool.."Unreserved"]) and 1 or 0
+		end
+		result[pool] = row
+	end
+	return result
+end
+
 -- Prepare one ordinary gem in a detached view. No native calculation is
 -- performed here, so multiple changes can be applied before a single pass.
 -- IDs are canonical data.gems keys, not display names or gameId aliases.
