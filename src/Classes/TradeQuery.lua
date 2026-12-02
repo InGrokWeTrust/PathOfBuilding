@@ -3310,6 +3310,140 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			stats.AIReservationAccountingChecks,stats.AIReservationAccountingPassed = checks,passed
 			stats.AIReservationAccountingFailedCount = failed
 		end
+		-- Hypothetical global efficiency sensitivity; not an item recommendation.
+		if request.id == "jug-reservation-efficiency-20261202-01" then
+			local stats = report.baseline
+			stats.AIReservationEfficiencyTest = -1
+			local checks,passed,failed = 0,0,0
+			local function check(value)
+				checks = checks + 1
+				if value then passed = passed + 1 else
+					failed = failed + 1
+					if failed <= 16 then stats["AIReservationEfficiencyFailedCheck"..failed] = checks end
+				end
+			end
+			local function equal(a,b)
+				return type(a) == "number" and type(b) == "number"
+					and math.abs(a-b) <= 1e-9 * math.max(1,math.abs(a),math.abs(b))
+			end
+			local calcs = build.calcsTab.calcs
+			local ok,err = pcall(function()
+				local expected = bridgeGemPreservationSnapshot(build)
+				local function evaluate(scope,delta)
+					local result,reason,audit = bridgeGuardGemEvaluation(build,expected,function()
+						local out,native
+						if scope then out,native = calcs.getAIReservationEfficiencyOutput(build,scope,delta)
+						else out,native = calcs.getAIReservationBaseline(build) end
+						if not out then return nil,native end
+						local accounting,why = calcs.getAIReservationAccounting(out,native.reservation)
+						if not accounting then return nil,why end
+						return {output=out,native=native,accounting=accounting}
+					end)
+					check(audit.categories == 7 and audit.unchanged == 1)
+					return result,reason
+				end
+				local reference,why = evaluate()
+				if not reference then stats.AIReservationEfficiencyReason = why or 0; error("baseline unavailable") end
+				for _,key in ipairs({"Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","TotalEHP","CombinedDPS"}) do
+					check(equal(reference.output[key],output[key]))
+				end
+				local function index(result)
+					local rows = {}
+					for _,row in ipairs(result.native.reservation.skills) do
+						if row.status == 1 then
+							local id = row.skill.activeEffect.grantedEffect.id
+							assert(id and not rows[id],"ambiguous fixture skill identity")
+							rows[id] = row
+						end
+					end
+					return rows
+				end
+				local baseRows = index(reference)
+				local cases = {
+					{"ManaGain","Mana",20},{"LifeGain","Life",20},
+					{"AllGain","All",20},{"ManaLoss","Mana",-20},
+					{"ManaRepeat","Mana",20},
+				}
+				local first
+				for i,case in ipairs(cases) do
+					local label,scope,delta = case[1],case[2],case[3]
+					local prefix = "AIReservationEfficiency"..label
+					local result,reason = evaluate(scope,delta)
+					check(result ~= nil)
+					if not result then stats[prefix.."Reason"] = reason or 0
+					else
+						local rows = index(result)
+						local count = 0
+						for id,base in pairs(baseRows) do
+							local row = rows[id]
+							check(row ~= nil)
+							if row then
+								count = count + 1
+								for _,pool in ipairs({"Life","Mana"}) do
+									local r,b = row[pool],base[pool]
+									local applies = scope == "All" or scope == pool
+									check(equal(r.efficiency,b.efficiency+(applies and delta or 0)))
+									check(equal(r.efficiencyMore,b.efficiencyMore))
+									check(equal(r.supportMultiplier,b.supportMultiplier))
+									if not applies then
+										check(equal(r.reservedFlat,b.reservedFlat) and equal(r.reservedPercent,b.reservedPercent))
+									elseif delta > 0 then
+										check(r.reservedFlat <= b.reservedFlat and r.reservedPercent <= b.reservedPercent)
+									else
+										check(r.reservedFlat >= b.reservedFlat and r.reservedPercent >= b.reservedPercent)
+									end
+								end
+							end
+						end
+						local actualCount = 0
+						for _ in pairs(rows) do actualCount = actualCount + 1 end
+						check(count == actualCount and count == 4)
+						check(#result.native.reservation.skills == #reference.native.reservation.skills)
+						for _,pool in ipairs({"Life","Mana"}) do
+							local r,b = result.accounting[pool],reference.accounting[pool]
+							check(r.accountingMet == 1 and r.poolKnown == 1 and r.overreserved == 0)
+							check(equal(r.max,b.max))
+							local applies = scope == "All" or scope == pool
+							if not applies then check(equal(r.nativeRawReserved,b.nativeRawReserved))
+							elseif delta > 0 then check(r.nativeRawReserved < b.nativeRawReserved)
+							else check(r.nativeRawReserved > b.nativeRawReserved) end
+							stats[prefix..pool.."Reserved"] = r.nativeReserved
+							stats[prefix..pool.."Unreserved"] = r.nativeUnreserved
+							stats[prefix..pool.."Freed"] = r.nativeUnreserved-b.nativeUnreserved
+						end
+						for _,key in ipairs({"CombinedDPS","TotalEHP","ManaCost"}) do
+							local value = result.output[key]
+							check(type(value) == "number" and value == value and math.abs(value) < 1e12)
+							stats[prefix..key] = value
+						end
+						if i == 1 then first = result
+						elseif i == #cases then
+							check(first ~= nil)
+							if first then
+								for _,key in ipairs({"LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","CombinedDPS","TotalEHP"}) do
+									check(equal(first.output[key],result.output[key]))
+								end
+							end
+						end
+					end
+				end
+				for _,case in ipairs({{"Unknown",20},{"Mana",0},{"Mana",101},{"Life",-51},{"All",1.5},{"Life","20"}}) do
+					local result,reason = evaluate(case[1],case[2])
+					check(result == nil and reason == 11)
+				end
+				local after = evaluate()
+				check(after ~= nil)
+				if after then
+					for _,key in ipairs({"Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","TotalEHP","CombinedDPS"}) do
+						check(equal(after.output[key],reference.output[key]))
+					end
+				end
+			end)
+			if not ok then stats.AIReservationEfficiencyErrorLine = tonumber(tostring(err):match(":(%d+):")) or 0
+			else stats.AIReservationEfficiencyTest = checks == passed and 1 or 0 end
+			stats.AIReservationEfficiencyChecks,stats.AIReservationEfficiencyPassed = checks,passed
+			stats.AIReservationEfficiencyFailedCount = failed
+		end
 		-- Fixed offline baseline fixture; no actual gem or configuration changes.
 		if request.id == "jug-gem-baseline-20261201-01" then
 			local stats = report.baseline
