@@ -711,6 +711,23 @@ function calcs.initEnv(build, mode, override, specEnv)
 		end
 	end
 
+	-- Bounded hypothetical reservation modifiers for isolated AI evaluations.
+	-- Add after the cached base is created so each native environment gets them
+	-- exactly once, including Full DPS and trigger calculations.
+	if override.aiReservationEfficiency then
+		assert(mode == "CALCULATOR" and type(override.aiReservationEfficiency) == "table",
+			"AI reservation efficiency requires CALCULATOR mode")
+		local allowed = {ReservationEfficiency=true, LifeReservationEfficiency=true, ManaReservationEfficiency=true}
+		local count = 0
+		for name, value in pairs(override.aiReservationEfficiency) do
+			assert(allowed[name] and type(value) == "number" and value >= -50 and value <= 100
+				and value % 1 == 0 and value ~= 0, "invalid AI reservation efficiency")
+			count = count + 1
+			modDB:NewMod(name, "INC", value, "AI reservation scenario")
+		end
+		assert(count >= 1 and count <= 3, "invalid AI reservation efficiency count")
+	end
+
 	if override.conditions then
 		for _, flag in ipairs(override.conditions) do
 			modDB.conditions[flag] = true
