@@ -2180,6 +2180,195 @@ local function bridgeRankGems(reference, candidates)
 	return rows
 end
 
+-- Extend the seven validated preservation categories with all saved sets,
+-- full shallow skill-instance fields, display lists and CALCS state. Native
+-- immutable gem definitions and arbitrary shared engine graphs are not cloned.
+local function bridgeGemPreservationSnapshot(build)
+	local snapshot = bridgePassivePreservationSnapshot(build)
+	local objects = {equipment={},skills={},config={},calculation={}}
+	snapshot.objects = objects
+	local function capture(category, object, depth)
+		if type(object) ~= "table" or objects[category][object] then return end
+		local fields = {}
+		objects[category][object] = fields
+		for key,value in pairs(object) do
+			fields[key] = value
+			if depth > 0 and type(value) == "table" then capture(category,value,depth-1) end
+		end
+	end
+	local function root(category, owner, key, depth)
+		local object = owner[key]
+		snapshot[category]["gemAudit:" .. key] = object
+		capture(category,object,depth)
+	end
+	local function skillGroups(groups)
+		capture("skills",groups,0)
+		for _,group in ipairs(groups or {}) do
+			capture("skills",group,0)
+			capture("skills",group.gemList,0)
+			for _,gem in ipairs(group.gemList or {}) do capture("skills",gem,0) end
+			for _,key in ipairs({"displayGemList","displaySkillList","displaySkillListCalcs"}) do
+				capture("skills",group[key],1)
+			end
+		end
+	end
+	local skills,items,config,tab = build.skillsTab,build.itemsTab,build.configTab,build.calcsTab
+	root("skills",skills,"skillSets",0)
+	root("skills",skills,"skillSetOrderList",0)
+	skillGroups(skills.socketGroupList)
+	for _,set in pairs(skills.skillSets or {}) do
+		capture("skills",set,0)
+		skillGroups(set.socketGroupList)
+	end
+	root("equipment",items,"itemSets",2)
+	root("equipment",items,"itemSetOrderList",0)
+	for _,item in pairs(items.items or {}) do
+		capture("equipment",item,0)
+		capture("equipment",item.sockets,1)
+	end
+	root("config",config,"configSets",0)
+	root("config",config,"configSetOrderList",0)
+	root("config",config,"input",1)
+	for _,set in pairs(config.configSets or {}) do
+		capture("config",set,0)
+		capture("config",set.input,1)
+		capture("config",set.placeholder,1)
+		capture("config",set.customModsList,1)
+	end
+	root("calculation",tab,"mainOutput",0)
+	root("calculation",tab,"calcsOutput",0)
+	root("calculation",tab,"calcsEnv",0)
+	root("calculation",tab,"miscCalculator",0)
+	for _,env in ipairs({tab.mainEnv,tab.calcsEnv}) do
+		if env and env.player then
+			capture("calculation",env.player,0)
+			capture("calculation",env.player.activeSkillList,0)
+			for _,skill in ipairs(env.player.activeSkillList or {}) do
+				capture("calculation",skill,0)
+				capture("calculation",skill.skillFlags,0)
+				capture("calculation",skill.activeEffect,0)
+				capture("calculation",skill.effectList,1)
+			end
+		end
+	end
+	local cache = tab.calcs.getAIPassiveCacheSnapshot(true)
+	for mode,row in pairs(cache) do
+		snapshot.calculation["gemAudit:cache:" .. mode] = row.reference
+		for key,value in pairs(row.entries) do snapshot.calculation["gemAudit:cache:" .. mode .. ":" .. tostring(key)] = value end
+	end
+	return snapshot
+end
+
+local function bridgeGemPreservationCompare(before, after)
+	local same,count,category = bridgePassivePreservationCompare(before,after)
+	local failures = {}
+	local categories = {"tree","paths","selections","equipment","skills","config","calculation"}
+	local function equal(a,b)
+		return a == b or (type(a) == "number" and type(b) == "number" and a ~= a and b ~= b)
+	end
+	-- Count categories once even when both the base and extended audit differ.
+	for i,key in ipairs(categories) do
+		local a,b = before[key],after[key]
+		for field,value in pairs(a) do if not equal(value,b[field]) then failures[i] = true; break end end
+		for field in pairs(b) do if a[field] == nil then failures[i] = true; break end end
+		local objectsA,objectsB = before.objects[key] or {},after.objects[key] or {}
+		for object,fields in pairs(objectsA) do
+			local other = objectsB[object]
+			if not other then failures[i] = true; break end
+			for field,value in pairs(fields) do if not equal(value,other[field]) then failures[i] = true; break end end
+			for field in pairs(other) do if fields[field] == nil then failures[i] = true; break end end
+			if failures[i] then break end
+		end
+		for object in pairs(objectsB) do if not objectsA[object] then failures[i] = true; break end end
+	end
+	count,category = 0,0
+	for i=1,#categories do
+		if not failures[i] then count = count+1 elseif category == 0 then category = i end
+	end
+	return same and count == 7,count,category
+end
+
+-- The callback is internal only. Never expose callbacks or arbitrary overrides
+-- to mailbox input. Check the saved build even when the calculation rejects or
+-- throws. A preservation failure invalidates the whole batch; do not repair it.
+local function bridgeGuardGemEvaluation(build, expected, evaluate)
+	local audit = {categories=0,category=0,unchanged=0}
+	local beforeOK,before = pcall(bridgeGemPreservationSnapshot,build)
+	if not beforeOK then return nil,22,audit end
+	if expected then
+		local same,count,category = bridgeGemPreservationCompare(expected,before)
+		audit.categories,audit.category = count,category
+		if not same then return nil,20,audit end
+	end
+	local ok,result,reason = pcall(evaluate)
+	local afterOK,after = pcall(bridgeGemPreservationSnapshot,build)
+	if not afterOK then return nil,22,audit end
+	local same,count,category = bridgeGemPreservationCompare(before,after)
+	audit.categories,audit.category,audit.unchanged = count,category,same and 1 or 0
+	if not same then return nil,20,audit end
+	if not ok then return nil,21,audit end
+	if not result then return nil,reason or 99,audit end
+	return result,nil,audit
+end
+
+local function bridgeGemReference(build)
+	local ok,expected = pcall(bridgeGemPreservationSnapshot,build)
+	if not ok then return nil,22,{categories=0,category=0,unchanged=0} end
+	local reference,reason,audit = bridgeGuardGemEvaluation(build,expected,function()
+		local output,native = build.calcsTab.calcs.getAIGemBaseline(build)
+		if not output then return nil,native end
+		local row = bridgeGemRankSnapshot(build,output,native,{aiSkillGroups=native.skillGroups},native)
+		row.id,row.native = "reference",native
+		return row
+	end)
+	if reference then
+		reference.stats.AIGemPreservationCategories = audit.categories
+		reference.stats.AIGemPreservationMet = audit.unchanged
+		reference.expected = expected
+	end
+	return reference,reason,audit
+end
+
+local function bridgeEvaluateGem(build, reference, id, groupIndex, changes)
+	if not reference or not reference.expected or reference.stats.AIGemPreservationMet ~= 1 then
+		return nil,22,{categories=0,category=0,unchanged=0}
+	end
+	local row,reason,audit = bridgeGuardGemEvaluation(build,reference.expected,function()
+		local output,native,override
+		local calcs = build.calcsTab.calcs
+		if type(changes) ~= "table" then return nil,11 end
+		if #changes == 1 then
+			local change = changes[1]
+			if type(change) ~= "table" then return nil,11 end
+			output,native,override = calcs.getAIGemChangeOutput(build,groupIndex,change.gemIndex,
+				change.expectedGemId,change.gemId,change.level,change.quality)
+		else
+			output,native,override = calcs.getAIGemCombinationOutput(build,groupIndex,changes)
+		end
+		if not output then return nil,native end
+		local result = bridgeGemRankSnapshot(build,output,native,override,reference.native)
+		result.id = id
+		return result
+	end)
+	if row then
+		row.stats.AIGemPreservationCategories = audit.categories
+		row.stats.AIGemPreservationMet = audit.unchanged
+	end
+	return row,reason,audit
+end
+
+local function bridgeRankPreservedGems(build, reference, candidates)
+	if not reference or not reference.expected or reference.stats.AIGemPreservationMet ~= 1 then
+		return nil,22,{categories=0,category=0,unchanged=0}
+	end
+	return bridgeGuardGemEvaluation(build,reference.expected,function()
+		for _,row in ipairs(candidates) do
+			if row.stats.AIGemPreservationMet ~= 1 or row.stats.AIGemPreservationCategories ~= 7 then return nil,22 end
+		end
+		return bridgeRankGems(reference,candidates)
+	end)
+end
+
 local function bridgeValidationRank(candidate)
 	local attr = candidate.stats.AttributeRequirementsMet
 	local mana = candidate.stats.MainSkillManaAffordable
