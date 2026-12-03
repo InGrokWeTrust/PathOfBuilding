@@ -476,6 +476,13 @@ function buildMode:Init(dbFileName, buildName, buildXML, convertBuild, importLin
 		self.viewMode = "COMPARE"
 	end)
 	self.controls.modeCompare.locked = function() return self.viewMode == "COMPARE" end
+	self.controls.modeAIOptimiser = new("ButtonControl"):ButtonControl({"LEFT",self.controls.modeCompare,"RIGHT"}, {4, 0, 148, 20}, "AI Optimiser", function()
+		if self.viewMode ~= "AI_OPTIMISER" then
+			self.aiOptimiserReturnMode = self.viewMode
+			self.viewMode = "AI_OPTIMISER"
+		end
+	end)
+	self.controls.modeAIOptimiser.locked = function() return self.viewMode == "AI_OPTIMISER" end
 	-- Skills
 	self.controls.mainSkillLabel = new("LabelControl"):LabelControl({"TOPLEFT",self.anchorSideBar,"TOPLEFT"}, {0, 80, 300, 16}, "^7Main Skill:")
 	self.controls.mainSocketGroup = new("DropDownControl"):DropDownControl({"TOPLEFT",self.controls.mainSkillLabel,"BOTTOMLEFT"}, {0, 2, 300, 18}, nil, function(index, value)
@@ -622,6 +629,8 @@ function buildMode:Init(dbFileName, buildName, buildXML, convertBuild, importLin
 	-- ensure that we don't refer to outdated calc tab sections
 	self.breakdownIndex = nil
 	self.compareTab = new("CompareTab"):CompareTab(self)
+	self.aiOptimiserTab = new("AIOptimiserTab"):AIOptimiserTab(self)
+	self.aiOptimiserReturnMode = nil
 	-- Used for pined calcs panes
 	self.overlayPanes = { }
 
@@ -973,6 +982,8 @@ function buildMode:Shutdown()
 	self.abortSave = nil
 
 	self.savers = nil
+	self.aiOptimiserTab = nil
+	self.aiOptimiserReturnMode = nil
 end
 
 function buildMode:GetArgs()
@@ -987,7 +998,8 @@ end
 function buildMode:Load(xml, fileName)
 	self.targetVersion = xml.attrib.targetVersion or legacyTargetVersion
 	if xml.attrib.viewMode then
-		self.viewMode = xml.attrib.viewMode
+		-- The optimiser is session-local; tolerate an unexpected saved view.
+		self.viewMode = xml.attrib.viewMode == "AI_OPTIMISER" and "TREE" or xml.attrib.viewMode
 	end
 	self.characterLevel = tonumber(xml.attrib.level) or 1
 	self.characterLevelAutoMode = xml.attrib.characterLevelAutoMode == "true"
@@ -1028,7 +1040,8 @@ end
 function buildMode:Save(xml)
 	xml.attrib = {
 		targetVersion = self.targetVersion,
-		viewMode = self.viewMode,
+		-- Retain a stock PoB view mode for saved-build compatibility.
+		viewMode = self.viewMode == "AI_OPTIMISER" and (self.aiOptimiserReturnMode or "TREE") or self.viewMode,
 		level = tostring(self.characterLevel),
 		className = self.spec.curClassName,
 		ascendClassName = self.spec.curAscendClassName,
@@ -1330,6 +1343,8 @@ function buildMode:OnFrame(inputEvents)
 		self.calcsTab:Draw(tabViewPort, inputEvents)
 	elseif self.viewMode == "COMPARE" then
 		self.compareTab:Draw(tabViewPort, inputEvents)
+	elseif self.viewMode == "AI_OPTIMISER" then
+		self.aiOptimiserTab:Draw(tabViewPort, inputEvents)
 	end
 
 	-- Draw overlay panes on top of all tab content (last = topmost)
