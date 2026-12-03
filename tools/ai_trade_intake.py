@@ -11,6 +11,7 @@ import time
 from threading import Lock
 
 from ai_trade_approval import consume_manual_approval
+from ai_trade_evidence import validate_manual_listing_batch
 from ai_trade_mailbox import BridgeError, acquire_mailbox_lock
 from ai_trade_search import validate_trade_search_plan
 
@@ -53,7 +54,12 @@ class _ManualIntake:
         with self._mutex:
             return self._submit(rows)
 
-    def _submit(self, rows):
+    def submit_listings(self, rows):
+        """Validate self-reported evidence inside the single-use session."""
+        with self._mutex:
+            return self._submit(rows, listings=True)
+
+    def _submit(self, rows, listings=False):
         self._check()
         try:
             if (type(rows) is not list or len(rows) > self._plan["maxCandidates"]
@@ -64,6 +70,10 @@ class _ManualIntake:
                 raise BridgeError("Manual listing batch exceeds size limit.")
             detached = json.loads(encoded)
             self._check()
+            if listings:
+                detached = validate_manual_listing_batch(
+                    self._plan, detached, issued_at=self._receipt_issued, now=int(time.time()))
+                self._check()
         except (TypeError, ValueError, UnicodeError, RecursionError):
             self._state = "failed"
             raise BridgeError("Invalid manual listing batch.") from None
