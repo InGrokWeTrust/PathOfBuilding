@@ -147,4 +147,55 @@ function progression.rankEquipment(reference, candidates)
 	return rows
 end
 
+-- Account an explicitly ordered same-slot replacement route. Each step
+-- must have independently calculated before/after evidence at its own level.
+-- No passive/gem dependencies, sale credit, currency income or market claims.
+-- Multi-slot retained equipment states belong to combined progression.
+function progression.budgetSequence(maxChaos, startLevel, steps)
+	local budget = require("Modules.AIBudget")
+	if budget.individual(maxChaos,1,"chaos").AIBudgetLimitKnown ~= 1
+		or not integer(startLevel,1,100) or type(steps) ~= "table"
+		or #steps < 1 or #steps > 3 then return nil end
+	local count = 0
+	for key in pairs(steps) do
+		if not integer(key,1,#steps) then return nil end
+		count = count+1
+	end
+	if count ~= #steps then return nil end
+	local result = {steps={},gate=1,marketConfirmed=0,recommendationEligible=0}
+	local costs,seen = {},{reference=true}
+	local lastLevel,lastId,slot = startLevel,"reference",nil
+	local allPrices = true
+	for i,step in ipairs(steps) do
+		if type(step) ~= "table" or type(step.id) ~= "string" or #step.id < 1
+			or #step.id > 64 or not step.id:match("^[%w_-]+$") or seen[step.id]
+			or type(step.slot) ~= "string" or step.slot == "" or (slot and step.slot ~= slot)
+			or not integer(step.level,lastLevel,100) or step.fromLevel ~= step.level
+			or step.fromId ~= lastId then return nil end
+		seen[step.id] = true
+		slot,lastLevel,lastId = step.slot,step.level,step.id
+		local price = budget.individual(maxChaos,step.amount,step.currency)
+		if price.AIBudgetPriceKnown ~= 1 then allPrices = false end
+		costs[i] = {amount=price.AIBudgetPriceChaos}
+		local account = allPrices and budget.account(maxChaos,costs) or nil
+		local affordable = account and (account.affordable and 1 or 0) or -1
+		-- Even with earlier unknown prices, a single known unaffordable
+		-- purchase proves failure; missing cost never establishes affordability.
+		if price.AIBudgetAffordable == 0 then affordable = 0 end
+		local value = budget.value(step.marginalScore,price.AIBudgetPriceChaos)
+		local improvement = finite(step.marginalScore) and (step.marginalScore > 1e-6 and 1 or 0) or -1
+		local gate = budget.allEvidence({prior=result.gate,before=step.fromGate,after=step.toGate,
+			reference=step.referenceGate,improvement=improvement,affordable=affordable},
+			{"prior","before","after","reference","improvement","affordable"})
+		local row = {id=step.id,level=step.level,fromId=step.fromId,gate=gate,
+			priceKnown=price.AIBudgetPriceKnown,affordable=affordable,
+			cost=price.AIBudgetPriceChaos,marginalScore=value.gain,perChaos=value.perChaos,
+			totalCost=account and account.totalChaos,remaining=account and account.remainingChaos,
+			scenarioEligible=gate == 1 and 1 or 0,marketConfirmed=0,recommendationEligible=0}
+		result.steps[i],result.gate = row,gate
+	end
+	result.scenarioEligible = result.gate == 1 and 1 or 0
+	return result
+end
+
 return progression
