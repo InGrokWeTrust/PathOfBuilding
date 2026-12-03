@@ -3675,6 +3675,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	end
 	state("Calculating: " .. request.id)
 	local report = { version = 1, kind = request.kind, id = request.id, league = request.league, generatedAt = now }
+	local passiveFailureDiagnostic
 	local success, calcError = pcall(function()
 		if request.kind == "budget" then
 			local processed,reason,audit=bridgeProcessBudgetRequest(build,request,report)
@@ -3683,10 +3684,15 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		end
 		-- Compare a bounded sample of native shortest paths at future levels.
 		-- The unchanged build at each target level is the marginal reference.
-		if request.kind == "analysis" and request.id == "jug-progression-passive-20261203-02" then
+		if request.kind == "analysis" and request.id == "jug-progression-passive-20261203-03" then
+			-- Fixed numeric error-only payload: no character stats or raw errors.
+			passiveFailureDiagnostic = {stage=1,reason=0,errorLine=0,categories=0,category=0}
 			local progression = require("Modules.AIProgression")
 			local diagnostic = {AIProgressionPassiveStage=1}
-			local function stage(n) diagnostic.AIProgressionPassiveStage = n end
+			local function stage(n)
+				diagnostic.AIProgressionPassiveStage = n
+				passiveFailureDiagnostic.stage = n
+			end
 			local function record(key,value)
 				if type(value) == "number" and value == value and math.abs(value) < math.huge then
 					diagnostic["AIProgressionPassive"..key] = value
@@ -3782,7 +3788,13 @@ function TradeQueryClass:PollAIBuildAnalysis()
 					record("ReferenceReason"..distance,why or 0)
 					record("ReferenceErrorLine"..distance,refAudit.errorLine or 0)
 					record("ReferenceAudit"..distance,refAudit.unchanged)
-					if not reference or refAudit.categories ~= 7 or refAudit.unchanged ~= 1 then return nil,why or 20 end
+					if not reference or refAudit.categories ~= 7 or refAudit.unchanged ~= 1 then
+						passiveFailureDiagnostic.reason = why or 20
+						passiveFailureDiagnostic.errorLine = refAudit.errorLine or 0
+						passiveFailureDiagnostic.categories = refAudit.categories
+						passiveFailureDiagnostic.category = refAudit.category
+						return nil,why or 20
+					end
 					check(reference.gate == 1)
 					result[group.."ReferenceGate"] = reference.gate
 					result[group.."ReferenceDPS"] = reference.output.CombinedDPS
@@ -3813,7 +3825,13 @@ function TradeQueryClass:PollAIBuildAnalysis()
 						record("CandidateReason"..distance..i,why or 0)
 						record("CandidateErrorLine"..distance..i,rowAudit.errorLine or 0)
 						record("CandidateAudit"..distance..i,rowAudit.unchanged)
-						if rowAudit.categories ~= 7 or rowAudit.unchanged ~= 1 then return nil,20 end
+						if rowAudit.categories ~= 7 or rowAudit.unchanged ~= 1 then
+							passiveFailureDiagnostic.reason = why or 20
+							passiveFailureDiagnostic.errorLine = rowAudit.errorLine or 0
+							passiveFailureDiagnostic.categories = rowAudit.categories
+							passiveFailureDiagnostic.category = rowAudit.category
+							return nil,20
+						end
 						result[prefix.."Preservation"] = rowAudit.categories
 						check(row ~= nil)
 						if not row then result[prefix.."Reason"] = why or 99
@@ -3884,6 +3902,12 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			-- If preservation fails, keep the existing hard error and never
 			-- publish a candidate or baseline. If preserved, a diagnostic-only
 			-- analysis can report the reason without certifying a calculation.
+			if passiveFailureDiagnostic.reason == 0 then
+				passiveFailureDiagnostic.reason = reason or 0
+				passiveFailureDiagnostic.errorLine = audit.errorLine or 0
+				passiveFailureDiagnostic.categories = audit.categories
+				passiveFailureDiagnostic.category = audit.category
+			end
 			assert(audit.categories == 7 and audit.unchanged == 1,
 				"progression passive preservation unavailable: "..tostring(reason)
 				.." stage "..diagnostic.AIProgressionPassiveStage.." category "..tostring(audit.category))
@@ -8059,6 +8083,11 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		report.baseline, report.skills, report.skillCount, report.combinations, report.candidates = nil, nil, nil, nil, nil
 		report.maxChaos, report.best, report.allocations, report.marginal, report.rawFrontier, report.validatedFrontier = nil,nil,nil,nil,nil,nil
 		report.status, report.reason = "error", "offline calculation unavailable"
+		if request.kind == "analysis" and request.id == "jug-progression-passive-20261203-03" then
+			local d = passiveFailureDiagnostic or {stage=0,reason=0,errorLine=0,categories=0,category=0}
+			if d.errorLine == 0 then d.errorLine = tonumber(tostring(calcError):match(":(%d+):")) or 0 end
+			report.diagnostic = d
+		end
 	end
 	local encodedOk, encoded = pcall(dkjson.encode, report, { indent = true })
 	if not encodedOk or type(encoded) ~= "string" then state("Encoding error: " .. tostring(encoded)); return end
