@@ -3836,6 +3836,230 @@ function TradeQueryClass:RunAIEquipmentProgressionFixture(build, request, report
 	report.baseline = result
 end
 
+-- Same-slot budget sequencing. The carried intermediate equipment is
+-- recalculated at the next level before a replacement is compared to it.
+-- All prices are explicit synthetic chaos amounts, not trade quotes.
+function TradeQueryClass:RunAIBudgetProgressionFixture(build, request, report)
+	local d = {stage=1,reason=0,errorLine=0,categories=0,category=0}
+	report.diagnostic = d
+	local snapshot = self.AIProgressionPreservationSnapshot
+	local function record(reason,audit)
+		if d.reason == 0 then
+			d.reason,d.errorLine = reason or 0,audit.errorLine or 0
+			d.categories,d.category = audit.categories,audit.category
+		end
+	end
+	local result,reason,audit = bridgeGuardGemEvaluation(build,nil,function()
+		local calcs = build.calcsTab.calcs
+		local progression = require("Modules.AIProgression")
+		local budget = require("Modules.AIBudget")
+		local level = build.characterLevel
+		local _,base = build.calcsTab:GetMiscCalculator()
+		if type(base) ~= "table" or type(base.Life) ~= "number" or level > 98 then return nil,12 end
+		local stats = bridgeSnapshot(base)
+		local prefix = "AIProgressionBudget"
+		stats.CharacterLevel,stats[prefix.."FirstLevel"],stats[prefix.."SecondLevel"] = level,level+1,level+2
+		stats[prefix.."MaxChaos"] = 1
+		local checks,failed = 0,0
+		local function check(value)
+			checks = checks+1
+			if not value then
+				failed = failed+1
+				if failed <= 16 then stats[prefix.."FailedCheck"..failed] = checks end
+			end
+		end
+		local expected = snapshot(build)
+		local function guarded(fn)
+			local row,why,a = bridgeGuardGemEvaluation(build,expected,fn,snapshot)
+			if not row or a.categories ~= 7 or a.unchanged ~= 1 then
+				record(why or 20,a); return nil,why or 20
+			end
+			row.preservation = a.categories
+			return row
+		end
+		d.stage = 2
+		local tab = build.itemsTab
+		local control = tab.slots.Amulet
+		local original = control and tab.items[control.selItemId]
+		if not original or original.rarity ~= "RARE"
+			or progression.equipmentLevel(original,level,true) ~= 1 then return nil,31 end
+		local raw = original:BuildRaw()
+		local high,count = raw:gsub("\nLevelReq: [^\n\r]+","\nLevelReq: "..(level+2))
+		if count ~= 1 then return nil,32 end
+		local earlyRaw,lateRaw = raw.."\n+50 to maximum Life",high.."\n+100 to maximum Life"
+		local function reference(target)
+			return guarded(function()
+				local out,native,override = calcs.getAIProgressionLevelOutput(build,target)
+				if not out then return nil,native end
+				local row = bridgeGemRankSnapshot(build,out,native,override,native)
+				row.native,row.level,row.id = native,target,"reference"
+				row.gate = budget.allEvidence({c=bridgeGemRankCompatibility(row.stats),
+					r=bridgeGemResourceStatus(row.stats),
+					s= native.playerLevel == target and native.effectiveItems.Amulet == original
+						and row.changes == 0 and bridgePassiveScore(out,out) == 0 and 1 or 0},
+					{"c","r","s"})
+				return row
+			end)
+		end
+		local function evaluate(ref,id,text)
+			return guarded(function()
+				local item = new("Item"):Item(text)
+				if not item or not item.base then return nil,33 end
+				local replacements = {Amulet=item}
+				local row = bridgeEvaluateCombination(build,ref.nativeOutput,replacements,{},nil,nil,true,ref.level)
+				if not row then return nil,34 end
+				bridgeBudgetCompatibility(build,row,replacements,ref)
+				local n,v = row.budgetNative,row.stats
+				row.level,row.id,row.item = ref.level,id,item
+				row.levelGate = progression.equipmentLevel(item,ref.level,true)
+				row.compat = budget.allEvidence(v,{"AttributeRequirementsMet","ElementalResistanceCapsMet",
+					"MainSkillManaAffordable","AISocketRequirementsMet","AICombinationMainSkillMet",
+					"AIBudgetItemsMet","AIBudgetSkillsMet","AIBudgetSupportsMet","AIBudgetActiveSkillsMet","AIBudgetTriggersMet"})
+				row.resources = bridgeGemResourceStatus(v)
+				row.coverage = v.AIResourceSkillCount == ref.stats.AIResourceSkillCount
+					and v.AIResourceCalculatedCount == v.AIResourceSkillCount and 1 or 0
+				row.structure = n and n.playerLevel == ref.level and n.enemyLevel == ref.native.enemyLevel
+					and n.extraPoints == ref.native.extraPoints and n.override
+					and n.override.aiCharacterLevel == ref.level and n.override.aiSkillGroups == n.skillGroups
+					and n.effectiveItems.Amulet == item and item ~= original and 1 or 0
+				row.score = bridgePassiveScore(ref.nativeOutput,row.nativeOutput)
+				row.gate = budget.allEvidence({ref=ref.gate,level=row.levelGate,compat=row.compat,
+					resources=row.resources,coverage=row.coverage,structure=row.structure,
+					score=row.score ~= nil and 1 or -1},{"ref","level","compat","resources","coverage","structure","score"})
+				return row
+			end)
+		end
+		d.stage = 3
+		local ref1,why = reference(level+1)
+		if not ref1 then return nil,why end
+		local ref2,why = reference(level+2)
+		if not ref2 then return nil,why end
+		d.stage = 4
+		local early1,why = evaluate(ref1,"early",earlyRaw)
+		if not early1 then return nil,why end
+		local late1,why = evaluate(ref1,"late",lateRaw)
+		if not late1 then return nil,why end
+		d.stage = 5
+		local early2,why = evaluate(ref2,"early",earlyRaw)
+		if not early2 then return nil,why end
+		local late2,why = evaluate(ref2,"late",lateRaw)
+		if not late2 then return nil,why end
+		local rows = {ref1,ref2,early1,late1,early2,late2}
+		for i,row in ipairs(rows) do
+			local q = prefix.."Native"..i
+			local v = row.stats
+			stats[q.."Level"],stats[q.."Gate"],stats[q.."Preservation"] = row.level,row.gate,row.preservation
+			stats[q.."RequiredLevel"] = row.item and row.item.requirements.level or nil
+			stats[q.."LevelGate"],stats[q.."Compatibility"],stats[q.."Resources"] = row.levelGate,row.compat,row.resources
+			stats[q.."Score"] = row.score or (row.id == "reference" and 0 or nil)
+			stats[q.."SkillCount"],stats[q.."CalculatedCount"] = v.AIResourceSkillCount,v.AIResourceCalculatedCount
+			check(row.preservation == 7)
+			check(v.AIResourceSkillCount > 0 and v.AIResourceCalculatedCount == v.AIResourceSkillCount)
+			for _,key in ipairs({"CombinedDPS","TotalEHP","Life","Mana","LifeUnreserved","ManaUnreserved"}) do
+				stats[q..key] = bridgeRecoveryNumber(row.nativeOutput[key])
+				check(stats[q..key] ~= nil)
+			end
+			if row.item then
+				check(row.structure == 1 and row.coverage == 1)
+				check(row.compat == 1 and row.resources == 1)
+				check(row.score and row.score > 1e-6)
+			end
+		end
+		check(ref1.gate == 1 and ref2.gate == 1)
+		check(early1.gate == 1 and early2.gate == 1 and late2.gate == 1)
+		check(late1.gate == 0 and late1.levelGate == 0 and late2.levelGate == 1)
+		check(late1.item.requirements.level == level+2 and late2.item.requirements.level == level+2)
+		d.stage = 10
+		-- Marginal score is a fresh native-output comparison at the SAME
+		-- level, not a sum or subtraction of gains from different levels.
+		local function step(ref,before,after,amount,currency)
+			assert(before.level == ref.level and after.level == ref.level)
+			return {id=after.id,slot="Amulet",level=after.level,fromLevel=before.level,fromId=before.id,
+				fromGate=before.gate,toGate=after.gate,referenceGate=ref.gate,
+				marginalScore=bridgePassiveScore(before.nativeOutput,after.nativeOutput),
+				amount=amount,currency=currency or "chaos"}
+		end
+		local first = step(ref1,ref1,early1,0.4)
+		local second = step(ref2,early2,late2,0.6)
+		local direct = step(ref2,ref2,late2,0.6)
+		local locked = step(ref1,ref1,late1,0.6)
+		local function copy(row,changes)
+			local result = {}
+			for k,v in pairs(row) do result[k] = v end
+			for k,v in pairs(changes or {}) do result[k] = v end
+			return result
+		end
+		local function seq(steps) return progression.budgetSequence(1,level,steps) end
+		local function route(index,steps)
+			local result = seq(steps)
+			if not result then return nil end
+			local q = prefix.."Route"..index
+			stats[q.."Gate"],stats[q.."Eligible"] = result.gate,result.scenarioEligible
+			check(result.marketConfirmed == 0 and result.recommendationEligible == 0)
+			for i,row in ipairs(result.steps) do
+				local p = q.."Step"..i
+				for _,key in ipairs({"level","gate","priceKnown","affordable","cost","totalCost","remaining",
+					"marginalScore","perChaos","scenarioEligible","marketConfirmed","recommendationEligible"}) do
+					stats[p..key:sub(1,1):upper()..key:sub(2)] = row[key]
+				end
+				check(row.marketConfirmed == 0 and row.recommendationEligible == 0)
+			end
+			return result
+		end
+		local staged = route(1,{first,second})
+		local waited = route(2,{direct})
+		local over = route(3,{first,copy(second,{amount=0.7})})
+		local unknownPrice = copy(second); unknownPrice.amount = nil
+		local unknown = route(4,{first,unknownPrice})
+		local premature = route(5,{locked})
+		if not staged or not waited or not over or not unknown or not premature then return nil,35 end
+		check(staged.gate == 1 and staged.steps[1].totalCost == 0.4 and staged.steps[1].remaining == 0.6)
+		check(staged.steps[2].totalCost == 1 and staged.steps[2].remaining == 0)
+		check(waited.gate == 1 and waited.steps[1].totalCost == 0.6 and waited.steps[1].remaining == 0.4)
+		check(staged.steps[2].marginalScore == bridgePassiveScore(early2.nativeOutput,late2.nativeOutput))
+		check(waited.steps[1].marginalScore == late2.score and staged.steps[2].marginalScore > 1e-6)
+		check(staged.steps[2].marginalScore < waited.steps[1].marginalScore)
+		check(over.gate == 0 and over.steps[2].affordable == 0
+			and over.steps[2].totalCost == 1.1 and over.steps[2].remaining == -0.1)
+		check(unknown.gate == -1 and unknown.steps[2].priceKnown == 0 and unknown.steps[2].affordable == -1
+			and unknown.steps[2].totalCost == nil and unknown.steps[2].remaining == nil)
+		check(premature.gate == 0 and premature.steps[1].affordable == 1)
+		d.stage = 20
+		-- Exercise route guards without another native calculation.
+		check(not seq({second}))
+		check(not seq({first,copy(second,{fromLevel=level+1})}))
+		check(not seq({first,copy(second,{level=level,fromLevel=level})}))
+		check(not seq({first,copy(second,{slot="Ring 1"})}))
+		check(not seq({first,copy(second,{id="early"})}))
+		check(not progression.budgetSequence(0,level,{first}))
+		check(not progression.budgetSequence(1,0,{first}))
+		check(not seq({[1]=first,[3]=second}))
+		check(seq({copy(first,{toGate=0}),second}).gate == 0)
+		check(seq({copy(first,{fromGate=-1}),second}).gate == -1)
+		check(seq({copy(first,{referenceGate=0}),second}).gate == 0)
+		check(seq({copy(first,{marginalScore=0}),second}).gate == 0)
+		check(seq({copy(first,{marginalScore=-1}),second}).gate == 0)
+		check(seq({copy(first,{currency="divine"}),second}).gate == -1)
+		check(seq({copy(first,{amount=0}),second}).gate == -1)
+		check(seq({copy(first,{amount=0.0000001}),second}).gate == -1)
+		local unknownFirst = copy(first); unknownFirst.amount = nil
+		check(seq({unknownFirst,copy(second,{amount=1.1})}).gate == 0)
+		check(seq({copy(first,{amount=0.400001}),second}).gate == 0)
+		stats[prefix.."NativeEvaluated"] = #rows
+		stats[prefix.."RoutesEvaluated"] = 5
+		stats[prefix.."Checks"],stats[prefix.."Passed"],stats[prefix.."Failed"] = checks,checks-failed,failed
+		stats[prefix.."Test"] = failed == 0 and 1 or 0
+		d.stage = 50
+		return stats
+	end,snapshot)
+	record(reason,audit)
+	assert(result and audit.categories == 7 and audit.unchanged == 1,
+		"budget progression fixture unavailable: "..tostring(reason))
+	result.AIProgressionBudgetPreservationCategories = audit.categories
+	result.AIProgressionBudgetPreservationMet = audit.unchanged
+	report.baseline = result
+end
+
 -- Future-level same-gem progression, using the existing native gem ranking.
 -- All candidates are independent alternatives at the same target level.
 function TradeQueryClass:RunAIGemProgressionFixture(build, request, report)
@@ -4567,7 +4791,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	state("Calculating: " .. request.id)
 	local report = { version = 1, kind = request.kind, id = request.id, league = request.league, generatedAt = now }
 	local success, calcError
-	if request.kind == "analysis" and request.id == "jug-progression-equipment-20261203-01" then
+	if request.kind == "analysis" and request.id == "jug-progression-budget-20261203-01" then
+		success, calcError = pcall(self.RunAIBudgetProgressionFixture,self,build,request,report)
+	elseif request.kind == "analysis" and request.id == "jug-progression-equipment-20261203-01" then
 		success, calcError = pcall(self.RunAIEquipmentProgressionFixture,self,build,request,report)
 	elseif request.kind == "analysis" and request.id == "jug-progression-gem-20261203-01" then
 		success, calcError = pcall(self.RunAIGemProgressionFixture,self,build,request,report)
@@ -8532,7 +8758,8 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		report.status, report.reason = "error", "offline calculation unavailable"
 		if request.kind == "analysis" and (request.id == "jug-progression-passive-20261203-04"
 			or request.id == "jug-progression-gem-20261203-01"
-			or request.id == "jug-progression-equipment-20261203-01") then
+			or request.id == "jug-progression-equipment-20261203-01"
+			or request.id == "jug-progression-budget-20261203-01") then
 			local d = report.diagnostic or {stage=0,reason=0,errorLine=0,categories=0,category=0}
 			if d.errorLine == 0 then d.errorLine = tonumber(tostring(calcError):match(":(%d+):")) or 0 end
 			report.diagnostic = d
