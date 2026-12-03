@@ -101,6 +101,12 @@ class BuildOrchestrationTests(unittest.TestCase):
     def test_recompute_assessment_and_require_preservation(self):
         published = validate_report(self.report, self.job)
         self.assertEqual(build_plan(published, "Covens", 78, 10), self.plan())
+        published["orchestration"] = self.plan()
+        self.assertEqual(build_plan(published, "Covens", 78, 10, self.inputs), self.plan(self.inputs))
+        published["orchestration"]["dispatchAuthorized"] = 1
+        with self.assertRaises(BridgeError):
+            build_plan(published, "Covens", 78, 10)
+        published["orchestration"] = self.plan()
         published["assessment"]["priorities"] = []
         with self.assertRaises(BridgeError):
             build_plan(published, "Covens", 78, 10)
