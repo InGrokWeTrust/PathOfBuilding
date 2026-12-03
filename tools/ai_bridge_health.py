@@ -24,6 +24,7 @@ POB_STATES = (
     ("Rejected: invalid reservation request", "request_invalid"),
     ("Rejected: invalid budget request", "request_invalid"),
     ("Rejected: invalid progression request", "request_invalid"),
+    ("Rejected: invalid assessment request", "request_invalid"),
     ("Rejected: invalid manual trade plan", "request_invalid"),
     ("Rejected: invalid local manual evidence", "request_invalid"),
     ("Waiting: local manual approval and evidence", "awaiting_manual_approval"),
@@ -104,7 +105,7 @@ def snapshot(root, commit, state, failures):
         request_mtime = request_path.stat().st_mtime
         result["requestAgeSeconds"] = min(max(0, int(time.time() - request_mtime)), 31536000)
         status_path = root / "analysis-status.txt"
-        if job.get("kind") not in {"analysis", "combination", "passive", "gem", "reservation", "budget", "progression", "trade_search"}:
+        if job.get("kind") not in {"analysis", "combination", "passive", "gem", "reservation", "budget", "progression", "trade_search", "assessment"}:
             result["pobState"] = "manual_trade"
         else:
             status_mtime = status_path.stat().st_mtime
