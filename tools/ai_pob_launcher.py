@@ -6,10 +6,12 @@ from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import subprocess
+import time
 
 from ai_trade_mailbox import BridgeError, acquire_mailbox_lock, cycle
 from ai_bridge_health import HealthReporter, mailbox_state, error_state
 from ai_pob_update import update_after_close
+from ai_polling import AdaptivePolling, wait_for_cycle
 
 
 def run_session(root, pob_root, args, logger):
@@ -25,6 +27,7 @@ def run_session(root, pob_root, args, logger):
         previous = None
         failures = 0
         health = HealthReporter(root, pob_root)
+        polling = AdaptivePolling(time.monotonic())
         def publish(state, force=False, update_state=None):
             try:
                 health.publish(state, failures, force=force, update_state=update_state)
@@ -33,7 +36,6 @@ def run_session(root, pob_root, args, logger):
                 logger.warning("Health report unavailable: %s", type(exc).__name__)
         try:
             while process.poll() is None:
-                delay = 30
                 try:
                     message = cycle(root, args)
                     failures = 0
@@ -44,21 +46,20 @@ def run_session(root, pob_root, args, logger):
                 except BridgeError as exc:
                     failures += 1
                     state = error_state(exc)
-                    delay = min(300, 30 * 2 ** min(failures - 1, 4))
+                    delay = polling.delay(state, failures, time.monotonic())
                     logger.warning("Mailbox retry in %ss: %s", delay, exc)
                     previous = None
                 except Exception as exc:
                     failures += 1
                     state = "internal_error"
-                    delay = min(300, 30 * 2 ** min(failures - 1, 4))
+                    delay = polling.delay(state, failures, time.monotonic())
                     logger.warning("Mailbox retry in %ss: %s", delay, type(exc).__name__)
                     previous = None
                 if process.poll() is None:
                     publish(state)
-                try:
-                    process.wait(timeout=delay)
-                except subprocess.TimeoutExpired:
-                    pass
+                if not failures:
+                    delay = polling.delay(state, failures, time.monotonic())
+                wait_for_cycle(process, root, state, failures, delay)
         finally:
             logger.info("Quiet mailbox session ended.")
             # Apply source updates only after a normal exit, under the mailbox lock.
