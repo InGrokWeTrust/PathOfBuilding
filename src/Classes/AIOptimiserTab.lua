@@ -4,7 +4,7 @@
 -- Read-only native evidence and session-local planning preferences; no execution or save actions.
 local AIOptimiserTabClass = newClass("AIOptimiserTab", "ControlHost", "Control")
 
--- Stable panel IDs. Dashboard, settings and equipment evidence are implemented.
+-- Stable panel IDs. Dashboard, settings, equipment and passive evidence are implemented.
 local panels = {
 	{id="dashboard",label="Dashboard",description="Current build assessment and compatibility."},
 	{id="settings",label="Settings",description="Budget, target level and optimisation priorities."},
@@ -55,6 +55,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.dashboardPage = "overview"
 	self.equipmentPage = "results"
 	self.equipmentIndex = 1
+	self.passiveIndex = 1
+	self.passivePage = "results"
 	self.panels = {}
 	for index, panel in ipairs(panels) do
 		self.panels[panel.id] = panel
@@ -91,6 +93,24 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			return count>0 and self.equipmentIndex+delta>=1 and self.equipmentIndex+delta<=count
 		end
 		self.controls[delta<0 and "equipment_previous" or "equipment_next"]=button
+	end
+	for index,page in ipairs({{"results","Comparisons"},{"changes","Node changes"}}) do
+		local id=page[1]
+		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*136,110,130,22},page[2],function() self.passivePage=id end)
+		button.locked=function() return self.passivePage==id end
+		self.controls["passive_"..id]=button
+	end
+	for index,step in ipairs({-1,1}) do
+		local delta=step
+		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*88,140,82,22},delta<0 and "Previous" or "Next",
+			function() self:MovePassiveRow(delta) end)
+		button.enabled=function()
+			local view=self:GetPassiveView()
+			return view.result~=nil and integer(self.passiveIndex+delta,1,#view.result.rows)
+		end
+		self.controls[delta<0 and "passive_previous" or "passive_next"]=button
 	end
 	local ok,passed,total=pcall(self.SettingsFixture)
 	self.settingsFixturePassed=ok and passed==total and total==14
@@ -349,6 +369,82 @@ function AIOptimiserTabClass:DrawEquipment(x,y,width)
 	DrawString(x,y+240,"LEFT",14,"VAR","^8Preservation "..number(result.preservation).."/7 | Market unverified")
 end
 
+function AIOptimiserTabClass:GetPassiveView()
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	if trade then
+		local ok,view=pcall(trade.AIGetPassiveView,trade,self.build)
+		if ok and type(view)=="table" then
+			if self.passiveResult~=view.result then
+				self.passiveResult=view.result
+				self.passiveIndex=1
+			end
+			return view
+		end
+	end
+	return {state="unavailable"}
+end
+
+function AIOptimiserTabClass:MovePassiveRow(delta)
+	local view=self:GetPassiveView()
+	local index=self.passiveIndex+delta
+	if view.result and integer(index,1,#view.result.rows) then self.passiveIndex=index end
+end
+
+function AIOptimiserTabClass:DrawPassives(x,y,width)
+	local view=self:GetPassiveView()
+	local headroom=type(view.ceiling)=="number" and type(view.used)=="number" and view.ceiling-view.used or nil
+	drawRow(x,y+30,width,"Allocated / point ceiling",number(view.used).." / "..number(view.ceiling))
+	drawRow(x,y+48,width,"Headroom (upper bound only)",number(headroom))
+	if view.state~="current" then
+		local messages={not_evaluated="No passive comparison in this session.",stale="Passive comparison outdated.",
+			failed="Latest passive evaluation failed.",unavailable="Passive evidence unavailable."}
+		drawWrapped(x,y+78,width,"^7"..(messages[view.state] or messages.unavailable))
+		drawWrapped(x,y+130,width,"^7A fresh guarded passive request is required. No points are allocated here.")
+		return
+	end
+	local result=view.result
+	local row=result.rows[self.passiveIndex]
+	if not row then return end
+	local changes=result.changes[row.id] or {add={},remove={}}
+	local s=row.stats or {}
+	local ref=result.reference or {}
+	DrawString(x,y+70,"LEFT",14,"VAR","^7"..fitText("Row "..self.passiveIndex.."/"..#result.rows..": "..row.id,width))
+	drawRow(x,y+90,width,"Confirmed free / refund limit",number(result.confirmedFree).." / "..number(result.refundBudget))
+	if self.passivePage=="changes" then
+		local offset=112
+		for _,kind in ipairs({"add","remove"}) do
+			local nodes=changes[kind]
+			DrawString(x,y+offset,"LEFT",14,"VAR","^7"..(kind=="add" and "Proposed additions" or "Proposed refunds").." ("..#nodes..")")
+			offset=offset+17
+			for _,node in ipairs(nodes) do
+				DrawString(x,y+offset,"LEFT",14,"VAR","^7"..fitText(number(node.id)..": "..(node.name or "Unknown node"),width))
+				offset=offset+17
+			end
+		end
+		return
+	end
+	if row.status=="rejected" then
+		DrawString(x,y+112,"LEFT",14,"VAR","^1Candidate rejected (code "..number(row.code)..")")
+		drawRow(x,y+134,width,"Requested adds / refunds",#changes.add.." / "..#changes.remove)
+		drawWrapped(x,y+158,width,"^7No candidate performance is available. See Node changes for the rejected proposal.")
+		return
+	end
+	local rows={
+		{"Weighted gain / rank",number(row.score,"%+.3f%%").." / "..number(s.AIPassiveRank)},
+		{"Adds / refunds / resulting points",number(row.pointsAdded).." / "..number(row.refundsRequired).." / "..number(row.pointsAfter)},
+		{"Gain per change",number(s.AIPassiveGainPerChange,"%.3f%%")},
+		{"Compatibility / resources",gate(s.AIPassiveCompatibility).." ^7/ "..gate(s.AIPassiveResourceStatus)},
+		{"DPS (current / candidate)",number(ref.CombinedDPS).." / "..number(s.CombinedDPS)},
+		{"EHP (current / candidate)",number(ref.TotalEHP).." / "..number(s.TotalEHP)},
+		{"Life (current / candidate)",number(ref.Life).." / "..number(s.Life)},
+	}
+	for i,pair in ipairs(rows) do drawRow(x,y+94+i*18,width,pair[1],pair[2]) end
+	local status=row.id=="reference" and "^7Current tree" or s.AIPassiveRecommendationEligible==1
+		and "^2Validated improvement" or "^xFFD080Not a validated improvement"
+	DrawString(x,y+234,"LEFT",14,"VAR",status)
+	DrawString(x,y+252,"LEFT",14,"VAR","^8Preservation "..number(result.preservation).."/7 | No points spent")
+end
+
 function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	self.x,self.y = viewPort.x,viewPort.y
 	self.width,self.height = viewPort.width,viewPort.height
@@ -372,6 +468,9 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 				((key=="results" or key=="approval") or self.equipmentPage=="results")
 		end
 	end
+	for _,id in ipairs({"results","changes","previous","next"}) do
+		self.controls["passive_"..id].shown=function() return wide and self.panelId=="passives" end
+	end
 	self:ProcessControlsInput(inputEvents,viewPort)
 	SetDrawColor(1,1,1)
 	if not wide then
@@ -386,6 +485,11 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	SetDrawColor(1,1,1)
 	local panel = self.panels[self.panelId] or self.panels.dashboard
 	DrawString(self.x+196,self.y+84,"LEFT",18,"VAR",panel.label)
+	if panel.id=="passives" then
+		self:DrawPassives(self.x+196,self.y+140,self.width-220)
+		self:DrawControls(viewPort)
+		return
+	end
 	if panel.id=="equipment" then
 		self:DrawEquipment(self.x+196,self.y+140,self.width-220)
 		self:DrawControls(viewPort)
