@@ -200,4 +200,156 @@ function progression.budgetSequence(maxChaos, startLevel, steps)
 	return result
 end
 
+-- Roadmaps use a bounded internal catalog and independently calculated
+-- states keyed by level and the exact sorted set of retained action IDs.
+-- Every transition AND every level checkpoint needs its own native evidence.
+-- No resale, refunds, same-slot replacement, assumed income or market claims.
+function progression.rankRoadmaps(maxChaos,startLevel,endLevel,actions,states,routes)
+	local budget = require("Modules.AIBudget")
+	local function dense(t,min,max)
+		if type(t) ~= "table" or #t < min or #t > max then return false end
+		local n = 0
+		for k in pairs(t) do if not integer(k,1,#t) then return false end; n=n+1 end
+		return n == #t
+	end
+	local function id(v)
+		return type(v) == "string" and #v >= 1 and #v <= 32 and v:match("^[%w_-]+$") and v ~= "reference"
+	end
+	if budget.individual(maxChaos,1,"chaos").AIBudgetLimitKnown ~= 1
+		or not integer(startLevel,1,99) or not integer(endLevel,startLevel+1,math.min(100,startLevel+6))
+		or not dense(actions,1,6) or type(states) ~= "table" or not dense(routes,1,8) then return nil end
+	local catalog = {}
+	for _,a in ipairs(actions) do
+		if type(a) ~= "table" or not id(a.id) or catalog[a.id]
+			or (a.kind ~= "item" and a.kind ~= "passive" and a.kind ~= "natural_gem")
+			or not integer(a.earliest,startLevel+1,endLevel) then return nil end
+		if a.kind == "item" then
+			if type(a.slot) ~= "string" or a.slot == "" then return nil end
+		elseif a.slot ~= nil or a.amount ~= nil or a.currency ~= nil then return nil end
+		catalog[a.id] = a
+	end
+	local function key(selected)
+		local ids = {}
+		for name in pairs(selected) do ids[#ids+1] = name end
+		table.sort(ids)
+		return #ids == 0 and "reference" or table.concat(ids,"+")
+	end
+	local function evidence(level,selected)
+		local name = key(selected)
+		local group = states[level]
+		local row = type(group) == "table" and group[name]
+		if type(row) ~= "table" or row.level ~= level or row.key ~= name then return nil,-1 end
+		local scoreKnown = finite(row.score) and 1 or -1
+		if name == "reference" and row.score ~= 0 then scoreKnown = 0 end
+		local gate = budget.allEvidence({native=row.gate,preservation=row.preservation == 7 and 1 or -1,
+			score=scoreKnown},{"native","preservation","score"})
+		return finite(row.score) and row.score or nil,gate
+	end
+	local function evaluate(route)
+		if not dense(route.checkpoints,endLevel-startLevel,endLevel-startLevel) then return nil end
+		local selected,slots,knownCosts = {},{},{}
+		local row = {id=route.id,gate=1,steps={},checkpoints={},marketConfirmed=0,recommendationEligible=0}
+		local allPrices,allScores = true,true
+		local itemCount,earlySum = 0,0
+		local function account()
+			if itemCount == 0 then return 0,maxChaos,1 end
+			local a = #knownCosts > 0 and budget.account(maxChaos,knownCosts) or nil
+			local affordable = a and not a.affordable and 0 or (allPrices and 1 or -1)
+			return allPrices and a and a.totalChaos or nil,allPrices and a and a.remainingChaos or nil,affordable
+		end
+		local function gate(values,keys)
+			values.prior = row.gate
+			keys[#keys+1] = "prior"
+			row.gate = budget.allEvidence(values,keys)
+		end
+		for i,checkpoint in ipairs(route.checkpoints) do
+			local level = startLevel+i
+			if type(checkpoint) ~= "table" or checkpoint.level ~= level or not dense(checkpoint.actions,0,6) then return nil end
+			local _,referenceGate = evidence(level,{})
+			local before,beforeGate = evidence(level,selected)
+			gate({reference=referenceGate,carry=beforeGate},{"reference","carry"})
+			for _,name in ipairs(checkpoint.actions) do
+				local a = type(name) == "string" and catalog[name]
+				if not a or selected[name] then return nil end
+				local allowed = level >= a.earliest and 1 or 0
+				if a.kind == "item" then
+					if slots[a.slot] or itemCount >= 3 then return nil end
+					slots[a.slot] = true
+					itemCount=itemCount+1
+					local p = budget.individual(maxChaos,a.amount,a.currency)
+					if p.AIBudgetPriceKnown == 1 then knownCosts[#knownCosts+1] = {amount=p.AIBudgetPriceChaos}
+					else allPrices = false end
+				end
+				selected[name] = true
+				local after,afterGate = evidence(level,selected)
+				local cost,remaining,affordable = account()
+				gate({allowed=allowed,native=afterGate,affordable=affordable},{"allowed","native","affordable"})
+				row.steps[#row.steps+1] = {id=name,level=level,gate=row.gate,nativeGate=afterGate,
+					totalCost=cost,remaining=remaining,affordable=affordable,score=after,
+					-- Same-level score difference, in percentage points only.
+					delta=finite(before) and finite(after) and after-before or nil}
+				before = after
+			end
+			local score,finalGate = evidence(level,selected)
+			gate({native=finalGate},{"native"})
+			if not finite(score) then allScores = false
+			elseif level < endLevel then earlySum=earlySum+score end
+			row.checkpoints[i] = {level=level,key=key(selected),score=score,gate=row.gate}
+			row.finalScore = score
+		end
+		row.totalCost,row.remaining,row.affordable = account()
+		row.earlyScore = allScores and earlySum/(endLevel-startLevel > 1 and endLevel-startLevel-1 or 1) or nil
+		row.actionCount = #row.steps
+		row.scenarioEligible = row.gate == 1 and finite(row.finalScore) and row.finalScore > 1e-6 and 1 or 0
+		row.tier = row.scenarioEligible == 1 and 4 or row.id == "reference" and 3
+			or row.gate == -1 and 2 or row.gate == 1 and 1 or 0
+		return row
+	end
+	local fallback = {id="reference",checkpoints={}}
+	for level=startLevel+1,endLevel do fallback.checkpoints[#fallback.checkpoints+1]={level=level,actions={}} end
+	local result = {rows={evaluate(fallback)},eligible=0,marketConfirmed=0,recommendationEligible=0}
+	local seen = {reference=true}
+	for _,route in ipairs(routes) do
+		if type(route) ~= "table" or not id(route.id) or seen[route.id] then return nil end
+		seen[route.id]=true
+		local row=evaluate(route)
+		if not row then return nil end
+		result.rows[#result.rows+1]=row
+		result.eligible=result.eligible+row.scenarioEligible
+	end
+	-- Fixed, transparent lexicographic policy: valid positive routes first,
+	-- final gain, lower spend, earlier checkpoint gain, fewer actions, ID.
+	-- Earlier gains are not added to the final performance score.
+	table.sort(result.rows,function(a,b)
+		if a.tier ~= b.tier then return a.tier > b.tier end
+		for _,field in ipairs({"finalScore","totalCost","earlyScore"}) do
+			local x,y=a[field],b[field]
+			if finite(x) ~= finite(y) then return finite(x) end
+			if finite(x) and x ~= y then
+				if field == "totalCost" then return x < y else return x > y end
+			end
+		end
+		if a.actionCount ~= b.actionCount then return a.actionCount < b.actionCount end
+		return a.id < b.id
+	end)
+	for i,row in ipairs(result.rows) do
+		row.rank=i
+		-- Pareto alternatives expose earlier performance versus saving,
+		-- without silently weighting the duration of a character level.
+		row.frontier=0
+		if row.gate == 1 and (row.scenarioEligible == 1 or row.id == "reference") then
+			row.frontier=1
+			for _,other in ipairs(result.rows) do
+				if other ~= row and other.gate == 1 and (other.scenarioEligible == 1 or other.id == "reference")
+					and other.finalScore >= row.finalScore and other.totalCost <= row.totalCost
+					and other.earlyScore >= row.earlyScore
+					and (other.finalScore > row.finalScore or other.totalCost < row.totalCost
+						or other.earlyScore > row.earlyScore) then row.frontier=0; break end
+			end
+		end
+	end
+	result.best=result.rows[1].id
+	return result
+end
+
 return progression
