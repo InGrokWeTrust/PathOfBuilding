@@ -3696,7 +3696,16 @@ function TradeQueryClass:AIEvaluateTradeEquipment(build,slot,expectedLevel,maxLe
 		end
 		local baseStats = metrics(reference.nativeOutput)
 		if not baseStats then return nil,34 end
-		local result = {reference=baseStats,rows=array(),preservation=7}
+		local referenceCompatibility = bridgeGemRankCompatibility(reference.stats)
+		local referenceResources = bridgeGemResourceStatus(reference.stats)
+		local refCount = reference.stats.AIResourceSkillCount
+		local refCoverage = type(refCount) == "number" and refCount > 0
+			and reference.stats.AIResourceCalculatedCount == refCount and 1 or -1
+		local referenceGate = budget.allEvidence({compat=referenceCompatibility,resources=referenceResources,
+			coverage=refCoverage},{"compat","resources","coverage"})
+		local result = {reference=baseStats,rows=array(),preservation=7,
+			referenceCompatibility=referenceCompatibility,referenceResources=referenceResources,
+			referenceCoverage=refCoverage,referenceGate=referenceGate,referenceSkillCount=refCount}
 		local rawOriginal = original:BuildRaw()
 		for _,entry in ipairs(candidates) do
 			local row,code,rowAudit = bridgeGuardGemEvaluation(build,expected,function()
@@ -3724,13 +3733,38 @@ function TradeQueryClass:AIEvaluateTradeEquipment(build,slot,expectedLevel,maxLe
 				local declared = tonumber(entry.itemText:match("\nLevelReq: (%d+)")
 					or entry.itemText:match("\nRequires Level: (%d+)") or entry.itemText:match("\nLevel: (%d+)"))
 				local levelGate = progression.equipmentLevel(item,maxLevel,declared ~= nil and declared == required)
-				-- Native no-op comparison, not a claim of upgrade eligibility.
+				bridgeBudgetCompatibility(build,candidate,replacement,reference)
+				local v = candidate.stats
+				local compatibility = budget.allEvidence(v,{"AttributeRequirementsMet","ElementalResistanceCapsMet",
+					"MainSkillManaAffordable","AISocketRequirementsMet","AICombinationMainSkillMet",
+					"AIBudgetItemsMet","AIBudgetSkillsMet","AIBudgetSupportsMet","AIBudgetActiveSkillsMet","AIBudgetTriggersMet"})
+				local resources = bridgeGemResourceStatus(v)
+				local coverage = -1
+				if type(refCount) == "number" and refCount > 0 and type(v.AIResourceSkillCount) == "number"
+					and type(v.AIResourceCalculatedCount) == "number" then
+					coverage = v.AIResourceSkillCount == refCount and v.AIResourceCalculatedCount == refCount and 1 or 0
+				end
+				local gate = budget.allEvidence({reference=referenceGate,level=levelGate,compat=compatibility,
+					resources=resources,coverage=coverage},{"reference","level","compat","resources","coverage"})
+				local evidence = {}
+				for _,key in ipairs({"AttributeRequirementsMet","ElementalResistanceCapsMet","MainSkillManaAffordable",
+					"AISocketRequirementsMet","AICombinationMainSkillMet","AIBudgetItemsMet","AIBudgetSkillsMet",
+					"AIBudgetSupportsMet","AIBudgetActiveSkillsMet","AIBudgetTriggersMet","AIResourceSkillCount",
+					"AIResourceCalculatedCount","AIResourceManaComplete","AIResourceLifeComplete",
+					"AIGemResourceActivationMet","AIGemResourceReservationMet","AIGemResourceLifeBurstMargin",
+					"AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin",
+					"Str","Dex","Int","ReqStr","ReqDex","ReqInt","FireResist","ColdResist","LightningResist","ChaosResist",
+					"MissingFireResist","MissingColdResist","MissingLightningResist","MissingChaosResist"}) do
+					evidence[key] = bridgeRecoveryNumber(v[key])
+				end
+				-- Gate is technical evidence only, not purchase eligibility.
 				return {id=entry.id,available=1,score=score,stats=stats,levelGate=levelGate,
+					compatibility=compatibility,resources=resources,coverage=coverage,gate=gate,evidence=evidence,
 					requiredLevel=bridgeRecoveryNumber(required),sameItem=item:BuildRaw()==rawOriginal and 1 or 0,
 					marketConfirmed=0,recommendationEligible=0}
 			end,snapshot)
 			if rowAudit.categories ~= 7 or rowAudit.unchanged ~= 1 or not row and code == 21 then return nil,code or 20 end
-			row = row or {id=entry.id,available=0,reason=code or 99,marketConfirmed=0,recommendationEligible=0}
+			row = row or {id=entry.id,available=0,reason=code or 99,gate=-1,marketConfirmed=0,recommendationEligible=0}
 			row.preservation = rowAudit.categories
 			result.rows[#result.rows+1] = row
 		end
@@ -3756,6 +3790,15 @@ function TradeQueryClass:RunAITradeEquipmentFixture(build,request,report)
 		local rows = {{id="same",itemText=raw,amount=1},
 			{id="enhanced",itemText=raw.."\n+100 to maximum Life",amount=1},
 			{id="locked",itemText=high,amount=1}}
+		local compatibilityFixture = request.id == "jug-trade-compatibility-20261203-01"
+		if compatibilityFixture then
+			rows[#rows+1] = {id="incompatible",amount=1,itemText=table.concat({
+				"Rarity: RARE","AI Compatibility Amulet","Amber Amulet","--------",
+				"Item Level: 75","--------","Requires Level: 60","--------",
+				"+100 to maximum Life","+100 to Strength"},"\n")}
+			rows[#rows+1] = {id="resource_stress",amount=1,
+				itemText=raw.."\n1000% increased Mana Cost of Skills"}
+		end
 		local result,why = self:AIEvaluateTradeEquipment(build,"Amulet",level,level,10,rows)
 		if not result then return nil,why end
 		local stats = {}
@@ -3767,7 +3810,15 @@ function TradeQueryClass:RunAITradeEquipmentFixture(build,request,report)
 			checks = checks+1
 			if value then passed=passed+1 end
 		end
-		check(#result.rows == 3 and result.preservation == 7)
+		check(#result.rows == #rows and result.preservation == 7)
+		if compatibilityFixture then
+			stats.AITradeEquipmentReferenceGate = result.referenceGate
+			stats.AITradeEquipmentReferenceCompatibility = result.referenceCompatibility
+			stats.AITradeEquipmentReferenceResources = result.referenceResources
+			stats.AITradeEquipmentReferenceCoverage = result.referenceCoverage
+			stats.AITradeEquipmentReferenceSkillCount = result.referenceSkillCount
+			check(result.referenceGate == 1 and result.referenceCoverage == 1)
+		end
 		for i,row in ipairs(result.rows) do
 			check(row.id == rows[i].id and row.available == 1)
 			check(row.preservation == 7 and row.marketConfirmed == 0 and row.recommendationEligible == 0)
@@ -3783,6 +3834,16 @@ function TradeQueryClass:RunAITradeEquipmentFixture(build,request,report)
 					check(require("Modules.AIProgression").reference(result.reference,row.stats,row.score).AIProgressionReferenceMet == 1)
 				elseif i == 2 then check(row.score > 1e-6 and row.stats.Life > result.reference.Life and row.levelGate == 1)
 				elseif i == 3 then check(row.levelGate == 0) end
+				if compatibilityFixture then
+					stats[prefix.."Gate"],stats[prefix.."Compatibility"] = row.gate,row.compatibility
+					stats[prefix.."Resources"],stats[prefix.."Coverage"] = row.resources,row.coverage
+					for key,value in pairs(row.evidence) do stats[prefix..key] = value end
+					if i == 1 or i == 2 then
+						check(row.compatibility == 1 and row.resources == 1 and row.coverage == 1 and row.gate == 1)
+					elseif i == 3 then check(row.gate == 0)
+					elseif i == 4 then check(row.compatibility == 0 and row.gate == 0)
+					elseif i == 5 then check(row.resources == 0 and row.gate == 0) end
+				end
 			end
 		end
 		stats.AITradeEquipmentChecks,stats.AITradeEquipmentPassed,stats.AITradeEquipmentFailed = checks,passed,checks-passed
@@ -5535,7 +5596,8 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	local success, calcError
 	if request.kind == "progression" then
 		success, calcError = pcall(self.RunAIProgressionRequest,self,build,request,report)
-	elseif request.kind == "analysis" and request.id == "jug-trade-equipment-native-20261203-01" then
+	elseif request.kind == "analysis" and (request.id == "jug-trade-equipment-native-20261203-01"
+		or request.id == "jug-trade-compatibility-20261203-01") then
 		success, calcError = pcall(self.RunAITradeEquipmentFixture,self,build,request,report)
 	elseif request.kind == "analysis" and request.id == "jug-progression-roadmap-20261203-01" then
 		success, calcError = pcall(self.RunAIRoadmapProgressionFixture,self,build,request,report)
