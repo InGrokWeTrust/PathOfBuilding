@@ -2719,12 +2719,12 @@ end
 -- Shared offline combination evaluation. Physical socket fit is evaluated
 -- against the entire effective item set, not independent item deltas.
 -- Socket evidence is explicit for each changed item; missing evidence is unknown.
-local function bridgeEvaluateCombination(build, baseline, replacements, socketEvidence, amount, diagnostic, detached)
+local function bridgeEvaluateCombination(build, baseline, replacements, socketEvidence, amount, diagnostic, detached, futureLevel)
 	local function phase(value)
 		if diagnostic then diagnostic.AICombinationEvalPhase = value end
 	end
 	phase(1)
-	local output, details, failure, line = build.calcsTab.calcs.getAICombinationOutput(build, replacements, detached)
+	local output, details, failure, line = build.calcsTab.calcs.getAICombinationOutput(build, replacements, detached, futureLevel)
 	if not output or not details then
 		if diagnostic then
 			diagnostic.AICombinationNativeFailure = failure or 99
@@ -3072,7 +3072,7 @@ local function bridgeBudgetCompatibility(build,row,replacements,reference)
 		end
 	end
 	local resource = bridgeGemResourceSnapshot(build,output,native,
-		{repItems=row.repItems,aiSkillGroups=native.skillGroups})
+		native.override or {repItems=row.repItems,aiSkillGroups=native.skillGroups})
 	for key,value in pairs(resource) do
 		if key:match("^AIResource") or key:match("^AIGemResource") or key:match("^AIMana")
 			or key:match("^AILife") or key:match("^AIRecovery") then stats[key] = value end
@@ -3638,6 +3638,202 @@ function TradeQueryClass.AIProgressionPreservationSnapshot(target)
 		end
 	end
 	return snapshot
+end
+
+-- Future equipment progression: isolated native item scenarios, no prices
+-- or trade lookup. Use the strengthened equipment/tree/skill audit.
+function TradeQueryClass:RunAIEquipmentProgressionFixture(build, request, report)
+	local d = {stage=1,reason=0,errorLine=0,categories=0,category=0}
+	report.diagnostic = d
+	local snapshot = self.AIProgressionPreservationSnapshot
+	local function record(reason,audit)
+		if d.reason == 0 then
+			d.reason,d.errorLine = reason or 0,audit.errorLine or 0
+			d.categories,d.category = audit.categories,audit.category
+		end
+	end
+	local result,reason,audit = bridgeGuardGemEvaluation(build,nil,function()
+		local calcs = build.calcsTab.calcs
+		local progression = require("Modules.AIProgression")
+		local budget = require("Modules.AIBudget")
+		local _,base = build.calcsTab:GetMiscCalculator()
+		local level = build.characterLevel
+		if type(base) ~= "table" or type(base.Life) ~= "number" or level >= 99 then return nil,12 end
+		local target = level+1
+		local stats = bridgeSnapshot(base)
+		stats.CharacterLevel,stats.AIProgressionEquipmentTargetLevel = level,target
+		local prefix = "AIProgressionEquipment"
+		local checks,failed = 0,0
+		local function check(value)
+			checks = checks+1
+			if not value then
+				failed = failed+1
+				if failed <= 16 then stats[prefix.."FailedCheck"..failed] = checks end
+			end
+		end
+		d.stage = 2
+		local expected = snapshot(build)
+		local tab = build.itemsTab
+		local control = tab.slots["Amulet"]
+		local original = control and tab.items[control.selItemId]
+		if not original or original.rarity ~= "RARE" or not original.requirements
+			or progression.equipmentLevel(original,level,true) ~= 1 then return nil,31 end
+		local raw = original:BuildRaw()
+		local highRaw,count = raw:gsub("\nLevelReq: [^\n\r]+","\nLevelReq: "..(target+1))
+		if count ~= 1 then return nil,32 end
+		local enhanced = raw.."\n+100 to maximum Life"
+		-- Same previously verified synthetic incompatibility pattern. The
+		-- enhanced and high-level copies share modifiers; only level differs.
+		local incompatible = table.concat({"Rarity: RARE","AI Progression Amulet","Amber Amulet",
+			"--------","Item Level: 75","--------","Requires Level: 60",
+			"--------","+100 to maximum Life","+100 to Strength"},"\n")
+		local proposals = {
+			{id="enhanced",raw=enhanced,confirmed=true,levelGate=1},
+			{id="no_op",raw=raw,confirmed=true,levelGate=1},
+			{id="level_locked",raw=highRaw.."\n+100 to maximum Life",confirmed=true,levelGate=0},
+			{id="unknown_level",raw=enhanced,confirmed=false,levelGate=-1},
+			{id="incompatible",raw=incompatible,confirmed=true,levelGate=1},
+		}
+		d.stage = 3
+		local reference,why,refAudit = bridgeGuardGemEvaluation(build,expected,function()
+			local out,native,override = calcs.getAIProgressionLevelOutput(build,target)
+			if not out then return nil,native end
+			local row = bridgeGemRankSnapshot(build,out,native,override,native)
+			row.id,row.native,row.level,row.score = "reference",native,target,bridgePassiveScore(out,out)
+			row.gate = budget.allEvidence({c=bridgeGemRankCompatibility(row.stats),
+				r=bridgeGemResourceStatus(row.stats)},{"c","r"})
+			return row
+		end,snapshot)
+		if not reference or refAudit.categories ~= 7 or refAudit.unchanged ~= 1 then
+			record(why or 20,refAudit); return nil,why or 20
+		end
+		check(reference.native.playerLevel == target and reference.changes == 0 and reference.score == 0)
+		check(reference.gate == 1)
+		check(reference.native.effectiveItems.Amulet == original)
+		check(reference.stats.AIResourceSkillCount > 0
+			and reference.stats.AIResourceCalculatedCount == reference.stats.AIResourceSkillCount)
+		stats[prefix.."ReferencePreservation"] = refAudit.categories
+		stats[prefix.."ReferenceGate"] = reference.gate
+		stats[prefix.."ReferenceSkillCount"] = reference.stats.AIResourceSkillCount
+		for _,key in ipairs({"CombinedDPS","TotalEHP","Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved"}) do
+			stats[prefix.."Reference"..key] = bridgeRecoveryNumber(reference.nativeOutput[key])
+			check(stats[prefix.."Reference"..key] ~= nil)
+		end
+		d.stage = 4
+		-- Invalid plans must fail before native computation; these calls are
+		-- inside the same transaction guard, with no saved items replaced.
+		local clone = new("Item"):Item(raw)
+		if not clone or not clone.base then return nil,33 end
+		for _,bad in ipairs({level-1,101,level+0.5,"79"}) do
+			local out,_,code = calcs.getAICombinationOutput(build,{Amulet=clone},true,bad)
+			check(not out and code == 9)
+		end
+		local out,_,code = calcs.getAICombinationOutput(build,{Amulet=clone},false,target)
+		check(not out and code == 9)
+		out,_,code = calcs.getAICombinationOutput(build,{Helmet=clone},true,target)
+		check(not out and code == 3)
+		out,_,code = calcs.getAICombinationOutput(build,{["Weapon 1"]=clone},true,target)
+		check(not out and code == 5)
+		-- Unknown evidence is not rescued by a high item level.
+		check(progression.equipmentLevel({base={req={level=1}},itemLevel=100,requirements={}},target,true) == -1)
+		check(progression.equipmentLevel({base={req={level=target+1}},requirements={level=1}},target,true) == 0)
+		local candidates = {}
+		for i,p in ipairs(proposals) do
+			d.stage = 10+i
+			local row,why,rowAudit = bridgeGuardGemEvaluation(build,expected,function()
+				local item = new("Item"):Item(p.raw)
+				if not item or not item.base then return nil,33 end
+				local replacements = {Amulet=item}
+				local candidate = bridgeEvaluateCombination(build,reference.nativeOutput,replacements,{},nil,nil,true,target)
+				if not candidate then return nil,34 end
+				bridgeBudgetCompatibility(build,candidate,replacements,reference)
+				candidate.item = item
+				candidate.id,candidate.level,candidate.changes = p.id,target,1
+				candidate.score = bridgePassiveScore(reference.nativeOutput,candidate.nativeOutput)
+				return candidate
+			end,snapshot)
+			if not row or rowAudit.categories ~= 7 or rowAudit.unchanged ~= 1 then
+				record(why or 20,rowAudit); return nil,why or 20
+			end
+			local v,n = row.stats,row.budgetNative
+			local q = prefix.."Row"..i
+			local structure = n and n.playerLevel == target and n.enemyLevel == reference.native.enemyLevel
+				and n.extraPoints == reference.native.extraPoints and n.override
+				and n.override.aiCharacterLevel == target and n.override.aiSkillGroups == n.skillGroups
+				and n.effectiveItems.Amulet == row.item and row.item ~= original
+				and n.skillGroups ~= build.skillsTab.socketGroupList
+			local itemLevelGate = progression.equipmentLevel(row.item,target,p.confirmed)
+			local compat = budget.allEvidence(v,{"AttributeRequirementsMet","ElementalResistanceCapsMet",
+				"MainSkillManaAffordable","AISocketRequirementsMet","AICombinationMainSkillMet",
+				"AIBudgetItemsMet","AIBudgetSkillsMet","AIBudgetSupportsMet","AIBudgetActiveSkillsMet","AIBudgetTriggersMet"})
+			local resources = bridgeGemResourceStatus(v)
+			local coverage = v.AIResourceSkillCount == reference.stats.AIResourceSkillCount
+				and v.AIResourceCalculatedCount == v.AIResourceSkillCount and 1 or 0
+			row.gate = budget.allEvidence({structure=structure and 1 or 0,level=itemLevelGate,
+				compat=compat,resources=resources,coverage=coverage,preserved=rowAudit.unchanged,
+				score=row.score ~= nil and 1 or -1},{"structure","level","compat","resources","coverage","preserved","score"})
+			check(structure)
+			check(itemLevelGate == p.levelGate)
+			check(v.AIBudgetItemsMet == 1 and v.AICombinationMainSkillMet == 1)
+			check(coverage == 1)
+			check(v.AIBudgetCostKnown == 0 and v.AIBudgetValueKnown == 0)
+			check(row.score ~= nil and v.AIBudgetWeightedGain == row.score)
+			stats[q.."RequiredLevel"] = row.item.requirements.level
+			stats[q.."ItemLevel"] = bridgeRecoveryNumber(row.item.itemLevel)
+			stats[q.."LevelGate"],stats[q.."Compatibility"],stats[q.."Resources"] = itemLevelGate,compat,resources
+			stats[q.."StructureMet"],stats[q.."Preservation"],stats[q.."Gate"] = structure and 1 or 0,rowAudit.categories,row.gate
+			stats[q.."Score"],stats[q.."CostKnown"] = row.score,v.AIBudgetCostKnown
+			for _,key in ipairs({"CombinedDPS","TotalEHP","Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved"}) do
+				stats[q..key] = bridgeRecoveryNumber(row.nativeOutput[key])
+				check(stats[q..key] ~= nil)
+			end
+			for _,key in ipairs({"AttributeRequirementsMet","ElementalResistanceCapsMet","AISocketRequirementsMet",
+				"AICombinationMainSkillMet","AIBudgetItemsMet","AIBudgetSkillsMet","AIBudgetSupportsMet","AIBudgetActiveSkillsMet",
+				"AIBudgetTriggersMet","AIResourceSkillCount","AIResourceCalculatedCount","AIManaFullPoolBurstMargin",
+				"AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin"}) do
+				stats[q..key] = bridgeRecoveryNumber(v[key])
+			end
+			if i == 1 then check(row.gate == 1 and row.score > 1e-6)
+			elseif i == 2 then
+				local match = progression.reference(reference.nativeOutput,row.nativeOutput,row.score)
+				check(match.AIProgressionReferenceMet == 1 and match.AIProgressionReferenceMatched == 8)
+				check(row.gate == 1)
+			elseif i == 3 then check(row.gate == 0 and row.item.requirements.level == target+1)
+			elseif i == 4 then check(row.gate == -1)
+			elseif i == 5 then check(compat == 0 and row.gate == 0) end
+			candidates[i] = row
+		end
+		d.stage = 40
+		local ranked = progression.rankEquipment(reference,candidates)
+		if not ranked then return nil,35 end
+		check(#ranked == 6 and ranked[1] == candidates[1] and reference.rank < candidates[2].rank)
+		check(candidates[1].eligible == 1)
+		check(candidates[2].eligible == 0 and candidates[3].eligible == 0
+			and candidates[4].eligible == 0 and candidates[5].eligible == 0)
+		check(candidates[4].rank < candidates[3].rank and candidates[4].rank < candidates[5].rank)
+		local eligible = 0
+		for i,row in ipairs(candidates) do
+			local q = prefix.."Row"..i
+			stats[q.."Rank"],stats[q.."ScenarioEligible"] = row.rank,row.eligible
+			stats[q.."MarketConfirmed"],stats[q.."RecommendationEligible"] = row.marketConfirmed,row.recommendationEligible
+			check(row.marketConfirmed == 0 and row.recommendationEligible == 0)
+			eligible = eligible+row.eligible
+		end
+		check(not progression.rankEquipment(reference,{{id="wrong-level",level=target+1,changes=1}}))
+		check(not progression.rankEquipment(reference,{{id="duplicate",level=target,changes=1},{id="duplicate",level=target,changes=1}}))
+		stats[prefix.."ReferenceRank"] = reference.rank
+		stats[prefix.."Evaluated"],stats[prefix.."Eligible"] = #candidates,eligible
+		stats[prefix.."Checks"],stats[prefix.."Passed"],stats[prefix.."Failed"] = checks,checks-failed,failed
+		stats[prefix.."Test"] = failed == 0 and eligible == 1 and 1 or 0
+		d.stage = 50
+		return stats
+	end,snapshot)
+	record(reason,audit)
+	assert(result and audit.categories == 7 and audit.unchanged == 1,
+		"equipment progression fixture unavailable: "..tostring(reason))
+	result.AIProgressionEquipmentPreservationCategories = audit.categories
+	result.AIProgressionEquipmentPreservationMet = audit.unchanged
+	report.baseline = result
 end
 
 -- Future-level same-gem progression, using the existing native gem ranking.
@@ -4371,7 +4567,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	state("Calculating: " .. request.id)
 	local report = { version = 1, kind = request.kind, id = request.id, league = request.league, generatedAt = now }
 	local success, calcError
-	if request.kind == "analysis" and request.id == "jug-progression-gem-20261203-01" then
+	if request.kind == "analysis" and request.id == "jug-progression-equipment-20261203-01" then
+		success, calcError = pcall(self.RunAIEquipmentProgressionFixture,self,build,request,report)
+	elseif request.kind == "analysis" and request.id == "jug-progression-gem-20261203-01" then
 		success, calcError = pcall(self.RunAIGemProgressionFixture,self,build,request,report)
 	elseif request.kind == "analysis" and (request.id == "jug-progression-passive-20261203-04"
 		or request.id == "jug-progression-level-20261203-01"
@@ -8333,7 +8531,8 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		report.maxChaos, report.best, report.allocations, report.marginal, report.rawFrontier, report.validatedFrontier = nil,nil,nil,nil,nil,nil
 		report.status, report.reason = "error", "offline calculation unavailable"
 		if request.kind == "analysis" and (request.id == "jug-progression-passive-20261203-04"
-			or request.id == "jug-progression-gem-20261203-01") then
+			or request.id == "jug-progression-gem-20261203-01"
+			or request.id == "jug-progression-equipment-20261203-01") then
 			local d = report.diagnostic or {stage=0,reason=0,errorLine=0,categories=0,category=0}
 			if d.errorLine == 0 then d.errorLine = tonumber(tostring(calcError):match(":(%d+):")) or 0 end
 			report.diagnostic = d
