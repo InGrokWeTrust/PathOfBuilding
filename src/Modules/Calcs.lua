@@ -452,7 +452,12 @@ local function aiDetachedSkillGroups(build)
 end
 
 -- Optional detached mode for the budget optimiser; legacy callers are unchanged.
-function calcs.getAICombinationOutput(build, replacements, detached)
+function calcs.getAICombinationOutput(build, replacements, detached, futureLevel)
+	-- Progression uses the same item/weapon/slot validation and native
+	-- calculator as ordinary combinations. Never allow a saved-group view.
+	if futureLevel ~= nil and (not detached or type(futureLevel) ~= "number"
+		or type(build.characterLevel) ~= "number" or futureLevel < build.characterLevel
+		or futureLevel > 100 or futureLevel % 1 ~= 0) then return nil,nil,9 end
 	if type(replacements) ~= "table" then return nil, nil, 1 end
 	local count, items = 0, {}
 	local tab = build.itemsTab
@@ -483,7 +488,7 @@ function calcs.getAICombinationOutput(build, replacements, detached)
 	local ok, output, details, rejected = pcall(function()
 		GlobalCache.cachedData["CALCULATOR"] = {}
 		local groups = detached and aiDetachedSkillGroups(build) or nil
-		local override = { repItems = items, aiSkillGroups = groups }
+		local override = { repItems = items, aiSkillGroups = groups, aiCharacterLevel = futureLevel }
 		local env, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = calcs.initEnv(build, "CALCULATOR", override)
 		phase = 11
 		for slot, item in pairs(replacements) do
@@ -497,6 +502,8 @@ function calcs.getAICombinationOutput(build, replacements, detached)
 		for slot, item in pairs(replacements) do
 			if env.player.itemList[slot] ~= item then return nil, nil, 8 end
 		end
+		if futureLevel ~= nil and env.player.level ~= futureLevel then return nil,nil,9 end
+		local extra = futureLevel ~= nil and env.modDB:Sum("BASE",nil,"ExtraPoints") or nil
 		phase = 14
 		local full = calcs.calcFullDPS(build, "CALCULATOR", override, {
 			cachedPlayerDB = cachedPlayerDB, cachedEnemyDB = cachedEnemyDB,
@@ -511,6 +518,8 @@ function calcs.getAICombinationOutput(build, replacements, detached)
 		return env.player.output, {
 			repItems = items, effectiveItems = env.player.itemList, skillGroups = groups,
 			mainSkill = env.player.mainSkill, activeSkills = env.player.activeSkillList,
+			playerLevel = env.player.level, enemyLevel = env.enemyLevel, extraPoints = extra,
+			override = override,
 		}
 	end)
 	GlobalCache.cachedData["CALCULATOR"] = priorCache
