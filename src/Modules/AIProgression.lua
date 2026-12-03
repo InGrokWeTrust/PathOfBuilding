@@ -68,4 +68,35 @@ function progression.gate(stats)
 	return unknown and -1 or 1
 end
 
+-- Rank only within one target level. The caller supplies actual native
+-- marginal scores relative to the unchanged native build at that level.
+-- A bounded candidate sample is not an exhaustive tree search.
+function progression.rankPassives(reference, candidates)
+	local rows, seen = {reference}, {[reference.id]=true}
+	if reference.points ~= 0 or reference.score ~= 0 then return nil end
+	for _, row in ipairs(candidates) do
+		if row.level ~= reference.level or seen[row.id] or not integer(row.points,1,6) then return nil end
+		seen[row.id] = true
+		rows[#rows+1] = row
+	end
+	local function tier(row)
+		return row.gate == 1 and 2 or row.gate == 0 and 0 or 1
+	end
+	for _,row in ipairs(rows) do
+		row.eligible = (row ~= reference and reference.gate == 1 and row.gate == 1
+			and finite(row.score) and row.score > 1e-6) and 1 or 0
+		row.perPoint = row.points > 0 and finite(row.score) and row.score / row.points or nil
+	end
+	table.sort(rows,function(a,b)
+		if tier(a) ~= tier(b) then return tier(a) > tier(b) end
+		local ak,bk = finite(a.score),finite(b.score)
+		if ak ~= bk then return ak end
+		if ak and a.score ~= b.score then return a.score > b.score end
+		if a.points ~= b.points then return a.points < b.points end
+		return a.id < b.id
+	end)
+	for i,row in ipairs(rows) do row.rank = i end
+	return rows
+end
+
 return progression
