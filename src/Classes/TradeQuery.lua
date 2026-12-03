@@ -5682,6 +5682,52 @@ function TradeQueryClass:RunAIManualTradeEvaluation(build,request,report,batch)
 	report.evaluation=evaluation
 end
 
+-- Bounded current-build assessment: reuse native reference, resource and
+-- compatibility evidence. Numeric diagnostics only, no candidate changes.
+function TradeQueryClass:RunAIBuildAssessment(build,request,report)
+	local progression=require("Modules.AIProgression")
+	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+		if build.characterLevel~=request.expectedLevel then return nil,12 end
+		local _,base=build.calcsTab:GetMiscCalculator()
+		local out,native,override=build.calcsTab.calcs.getAIProgressionLevelOutput(build,request.expectedLevel)
+		if not out or not native or type(base)~="table" then return nil,32 end
+		local match=progression.reference(base,out,bridgePassiveScore(base,out))
+		if match.AIProgressionReferenceMet~=1 then return nil,32 end
+		local ref=bridgeGemRankSnapshot(build,out,native,override,native)
+		local source=ref.stats
+		local used,asc,secondary=build.spec:CountAllocNodes()
+		local points=progression.points(build.characterLevel,used,asc,secondary,build:GetAIPassivePointCeiling(),
+			build.calcsTab.mainOutput.ExtraPoints or 0,native.extraPoints)
+		local stats={CharacterLevel=build.characterLevel,AIAssessmentReferenceMet=1}
+		for _,key in ipairs({"CombinedDPS","TotalEHP","Life","Mana","ManaReserved","LifeReserved","ManaUnreserved","LifeUnreserved"}) do
+			stats[key]=bridgeRecoveryNumber(out[key])
+			if stats[key]==nil then return nil,34 end
+		end
+		for _,key in ipairs({"AttributeRequirementsMet","ElementalResistanceCapsMet","ChaosResistanceCapMet",
+			"MainSkillManaAffordable","AIGemRequirementsMet","AIGemSocketsMet","AIGemSupportsMet",
+			"AIGemActiveSkillsMet","AIGemTriggersMet","AIGemMainSkillMet","AIGemItemsMet",
+			"AIGemResourceActivationMet","AIGemResourceReservationMet","AIGemResourceStatus"}) do
+			local v=source[key]
+			stats[key]=(v==0 or v==1) and v or -1
+		end
+		for _,key in ipairs({"AIGemUnusedCount","AIResourceSkillCount","AIResourceCalculatedCount",
+			"Str","Dex","Int","ReqStr","ReqDex","ReqInt","FireResist","ColdResist","LightningResist","ChaosResist",
+			"MissingFireResist","MissingColdResist","MissingLightningResist","MissingChaosResist",
+			"AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin",
+			"AIGemResourceLifeBurstMargin","CritChance","HitChance","PhysicalMaximumHitTaken","ChaosMaximumHitTaken"}) do
+			stats[key]=bridgeRecoveryNumber(source[key])
+		end
+		for _,key in ipairs({"AIProgressionPointCeilingMet","AIProgressionPointsUsed",
+			"AIProgressionPointCeiling","AIProgressionPointHeadroom"}) do
+			stats[key]=points[key]
+		end
+		return stats
+	end,self.AIProgressionPreservationSnapshot)
+	assert(result and audit.categories==7 and audit.unchanged==1,"assessment unavailable: "..tostring(reason))
+	result.AIAssessmentPreservation=audit.categories
+	report.baseline=result
+end
+
 function TradeQueryClass:PollAIBuildAnalysis()
 	local now = os.time()
 	if self.aiAnalysisPollAt and now >= self.aiAnalysisPollAt and now - self.aiAnalysisPollAt < 5 then return end
@@ -5714,12 +5760,20 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	file:close()
 	if not raw or #raw > 16384 then state("Rejected: request size"); return end
 	local ok, request = pcall(dkjson.decode, raw)
-	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination" and request.kind ~= "passive" and request.kind ~= "gem" and request.kind ~= "reservation" and request.kind ~= "budget" and request.kind ~= "progression" and request.kind ~= "trade_search")
+	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination" and request.kind ~= "passive" and request.kind ~= "gem" and request.kind ~= "reservation" and request.kind ~= "budget" and request.kind ~= "progression" and request.kind ~= "trade_search" and request.kind ~= "assessment")
 		or type(request.id) ~= "string" or #request.id < 1 or #request.id > 64
 		or not request.id:match("^[%w_-]+$") or type(request.league) ~= "string"
 		or #request.league < 1 or #request.league > 100 then state("Waiting: request is not a valid offline analysis"); return end
 	local manualBatch
-	if request.kind == "trade_search" then
+	if request.kind == "assessment" then
+		if type(request.expectedLevel)~="number" or request.expectedLevel%1~=0
+			or request.expectedLevel<1 or request.expectedLevel>100 then state("Rejected: invalid assessment request"); return end
+		for key in pairs(request) do
+			if key~="version" and key~="kind" and key~="id" and key~="league" and key~="expectedLevel" then
+				state("Rejected: invalid assessment request"); return
+			end
+		end
+	elseif request.kind == "trade_search" then
 		if not bridgeManualTradePlanValid(request) then state("Rejected: invalid manual trade plan"); return end
 	elseif request.kind == "combination" then
 		if not bridgeCombinationRequestValid(request) then state("Rejected: invalid combination request"); return end
@@ -5756,7 +5810,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	state("Calculating: " .. request.id)
 	local report = { version = 1, kind = request.kind, id = request.id, league = request.league, generatedAt = now }
 	local success, calcError
-	if request.kind == "trade_search" then
+	if request.kind == "assessment" then
+		success, calcError = pcall(self.RunAIBuildAssessment,self,build,request,report)
+	elseif request.kind == "trade_search" then
 		success, calcError = pcall(self.RunAIManualTradeEvaluation,self,build,request,report,manualBatch)
 	elseif request.kind == "progression" then
 		success, calcError = pcall(self.RunAIProgressionRequest,self,build,request,report)
