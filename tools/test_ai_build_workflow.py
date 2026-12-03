@@ -10,7 +10,7 @@ from ai_build_workflow import (ACTIVE_FILE, CHILD_FILE, StopWorkflow, WaitForChi
                                assessment_job, child_id, execute, protect_active,
                                run_child, validate_workflow, workflow_cycle)
 from ai_trade_mailbox import BridgeError, atomic_write, read_local, MAX_REQUEST
-from test_ai_budget_coordination import BudgetCoordinationTests
+import test_ai_budget_coordination as coordination_fixtures
 
 
 class BuildWorkflowTests(unittest.TestCase):
@@ -18,7 +18,7 @@ class BuildWorkflowTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        fixture = BudgetCoordinationTests()
+        fixture = coordination_fixtures.BudgetCoordinationTests()
         fixture.setUp()
         self.base = fixture.assessment
         self.gem = fixture.gem
