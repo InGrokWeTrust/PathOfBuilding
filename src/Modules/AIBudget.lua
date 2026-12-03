@@ -80,4 +80,72 @@ function budget.individual(maxChaos, amount, currency, equipped)
 	return stats
 end
 
+-- Bounded allocation over explicit individual offers, not trade discovery.
+-- At most three candidates, seven subsets, one replacement per ordinary slot.
+local allocationSlots = {Amulet=true,Belt=true,["Ring 1"]=true,["Ring 2"]=true,
+	Helmet=true,Gloves=true,Boots=true,["Body Armour"]=true,["Weapon 1"]=true,["Weapon 2"]=true}
+function budget.plan(maxChaos, offers)
+	if budget.individual(maxChaos,1,"chaos").AIBudgetLimitKnown ~= 1
+		or type(offers) ~= "table" or #offers < 1 or #offers > 3 then return nil end
+	local count, seen = 0, {}
+	for key in pairs(offers) do
+		if type(key) ~= "number" or key % 1 ~= 0 or key < 1 or key > #offers then return nil end
+		count = count + 1
+	end
+	if count ~= #offers then return nil end
+	local result = {plans={},unknown=0,unaffordable=0,conflicts=0,overBudget=0,limit=maxChaos}
+	local available = {}
+	for _,offer in ipairs(offers) do
+		if type(offer) ~= "table" or type(offer.id) ~= "string" or #offer.id < 1
+			or #offer.id > 64 or not offer.id:match("^[%w_-]+$") or seen[offer.id]
+			or not allocationSlots[offer.slot] or offer.equipped ~= nil then return nil end
+		seen[offer.id] = true
+		local price = budget.individual(maxChaos,offer.amount,offer.currency)
+		if price.AIBudgetAffordable == -1 then result.unknown = result.unknown + 1
+		elseif price.AIBudgetAffordable == 0 then result.unaffordable = result.unaffordable + 1
+		else available[#available+1] = {id=offer.id,slot=offer.slot,amount=price.AIBudgetPriceChaos} end
+	end
+	table.sort(available,function(a,b) return a.id < b.id end)
+	for mask=1,2^#available-1 do
+		local slots, items, ids, conflict = {},{},{},false
+		for i,offer in ipairs(available) do
+			if math.floor(mask/2^(i-1)) % 2 == 1 then
+				if slots[offer.slot] then conflict = true end
+				slots[offer.slot] = true
+				items[#items+1],ids[#ids+1] = offer,offer.id
+			end
+		end
+		if conflict then result.conflicts = result.conflicts + 1
+		else
+			local account = budget.account(maxChaos,items)
+			if not account then return nil end
+			if account.affordable then
+				result.plans[#result.plans+1] = {id=table.concat(ids,"+"),items=items,
+					totalUnits=account.totalUnits,totalChaos=account.totalChaos,remainingChaos=account.remainingChaos}
+			else result.overBudget = result.overBudget + 1 end
+		end
+	end
+	return result
+end
+
+-- Choose only among native evaluated gains. Zero-cost no-op wins ties at zero.
+-- Missing or rejected native outputs are counted, never fabricated. This is
+-- a performance leader only, not compatibility or recommendation evidence.
+function budget.leader(plan, gains)
+	local result = {id="current",gain=0,cost=0,remaining=plan.limit,evaluated=0,unknown=0}
+	for _,row in ipairs(plan.plans) do
+		local gain = gains[row.id]
+		if type(gain) ~= "number" or gain ~= gain or math.abs(gain) >= math.huge then
+			result.unknown = result.unknown + 1
+		else
+			result.evaluated = result.evaluated + 1
+			if gain > result.gain or (gain == result.gain and
+				(row.totalChaos < result.cost or (row.totalChaos == result.cost and row.id < result.id))) then
+				result.id,result.gain,result.cost,result.remaining = row.id,gain,row.totalChaos,row.remainingChaos
+			end
+		end
+	end
+	return result
+end
+
 return budget
