@@ -779,7 +779,11 @@ def validate_reservation_report(report, job):
             fits.append(fit)
         if flag(s, "AIReservationAccountingMet") != aggregate(accounts) or flag(s, "AIReservationPoolFit") != aggregate(fits):
             raise BridgeError("Reservation accounting gate mismatch.")
-        hard = aggregate([flag(s, k) for k in ("AIGemRequirementsMet", "AttributeRequirementsMet",
+        requirements = aggregate([flag(s, k) for k in ("AIGemAttributesMet", "AIGemSocketsMet",
+                                 "AIGemSupportsMet", "AIGemActiveSkillsMet", "AIGemTriggersMet")])
+        if flag(s, "AIGemRequirementsMet") != requirements:
+            raise BridgeError("Reservation gem requirements mismatch.")
+        hard = aggregate([requirements] + [flag(s, k) for k in ("AttributeRequirementsMet",
                           "ElementalResistanceCapsMet", "AIGemItemsMet", "AIGemMainSkillMet")])
         if flag(s, "AIReservationCompatibilityMet") != hard:
             raise BridgeError("Reservation compatibility mismatch.")
@@ -795,6 +799,16 @@ def validate_reservation_report(report, job):
                     and 1 <= count <= 24 and calculated == count else -1)
         if flag(s, "AIReservationSustainabilityMet") != resource:
             raise BridgeError("Reservation sustainability mismatch.")
+        if activation == 1 and (s.get("AIGemResourceUnaffordableSkills") != 0
+                                or s.get("AIGemResourceUnsupportedCosts") != 0):
+            raise BridgeError("Reservation activation evidence mismatch.")
+        if reservation == 1:
+            for pool in ("Life", "Mana"):
+                total, free, reserved = s.get(pool), s.get(pool + "Unreserved"), s.get(pool + "Reserved")
+                if not all(finite_number(v) for v in (total, free, reserved)) or min(total, free, reserved) < 0:
+                    raise BridgeError("Invalid reservation resource pools.")
+                if not near(total, free + reserved) or (pool == "Life" and free <= 0):
+                    raise BridgeError("Reservation resource pool mismatch.")
         coverage = flag(s, "AIReservationCoverageMet")
         if coverage == 1 and (type(count) is not int or not 1 <= count <= 24 or calculated != count):
             raise BridgeError("Reservation coverage mismatch.")
