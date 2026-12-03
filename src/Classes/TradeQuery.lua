@@ -3620,7 +3620,7 @@ end
 function TradeQueryClass:RunAIProgressionFixture(build, request, report)
 	-- Compare a bounded sample of native shortest paths at future levels.
 	-- The unchanged build at each target level is the marginal reference.
-	if request.kind == "analysis" and request.id == "jug-progression-passive-20261203-03" then
+	if request.kind == "analysis" and request.id == "jug-progression-passive-20261203-04" then
 		-- Fixed numeric error-only payload: no character stats or raw errors.
 		local passiveFailureDiagnostic = {stage=1,reason=0,errorLine=0,categories=0,category=0}
 		report.diagnostic = passiveFailureDiagnostic
@@ -3634,6 +3634,28 @@ function TradeQueryClass:RunAIProgressionFixture(build, request, report)
 			if type(value) == "number" and value == value and math.abs(value) < math.huge then
 				diagnostic["AIProgressionPassive"..key] = value
 			end
+		end
+		-- Include the contents and identities of any existing node-local
+		-- generated-skill lists, in addition to the extended saved-state guard.
+		local function progressionSnapshot(target)
+			local snapshot = bridgeBudgetPreservationSnapshot(target)
+			local objects = snapshot.objects.tree
+			local function capture(object)
+				if type(object) ~= "table" then return end
+				local fields = {}
+				for key,value in pairs(object) do fields[key] = value end
+				objects[object] = fields
+			end
+			for _,spec in pairs(target.treeTab.specList or {}) do
+				for _,node in pairs(spec.nodes or {}) do
+					local grants = node.grantedSkills
+					if type(grants) == "table" then
+						capture(grants)
+						for _,skill in pairs(grants) do capture(skill) end
+					end
+				end
+			end
+			return snapshot
 		end
 		local stats, reason, audit = bridgeGuardGemEvaluation(build,nil,function()
 			stage(2)
@@ -3657,7 +3679,7 @@ function TradeQueryClass:RunAIProgressionFixture(build, request, report)
 				end
 			end
 			stage(4)
-			local expected = bridgeBudgetPreservationSnapshot(build)
+			local expected = progressionSnapshot(build)
 			-- Deterministic test sample, not a claim of exhaustive optimisation.
 			local ids = {}
 			for id,node in pairs(spec.nodes) do
@@ -3721,7 +3743,7 @@ function TradeQueryClass:RunAIProgressionFixture(build, request, report)
 						bridgeGemResourceStatus(evidence.stats), score == 0 and 1 or -1})
 					return {id="reference",level=targetLevel,points=0,score=score,
 						gate=gate,output=out,native=native,stats=evidence.stats}
-				end,bridgeBudgetPreservationSnapshot)
+				end,progressionSnapshot)
 				record("ReferenceReason"..distance,why or 0)
 				record("ReferenceErrorLine"..distance,refAudit.errorLine or 0)
 				record("ReferenceAudit"..distance,refAudit.unchanged)
@@ -3758,7 +3780,7 @@ function TradeQueryClass:RunAIProgressionFixture(build, request, report)
 						return {id=tostring(proposal.target),level=targetLevel,points=details.pointsAdded,
 							score=score,gate=gate,output=out,details=details,stats=evidence.stats,
 							structure=structure,prefix=prefix}
-					end,bridgeBudgetPreservationSnapshot)
+					end,progressionSnapshot)
 					record("CandidateReason"..distance..i,why or 0)
 					record("CandidateErrorLine"..distance..i,rowAudit.errorLine or 0)
 					record("CandidateAudit"..distance..i,rowAudit.unchanged)
@@ -3835,7 +3857,7 @@ function TradeQueryClass:RunAIProgressionFixture(build, request, report)
 			result.AIProgressionPassiveTest = failed == 0 and 1 or 0
 			stage(50)
 			return result
-		end,bridgeBudgetPreservationSnapshot)
+		end,progressionSnapshot)
 		-- If preservation fails, keep the existing hard error and never
 		-- publish a candidate or baseline. If preserved, a diagnostic-only
 		-- analysis can report the reason without certifying a calculation.
@@ -4138,7 +4160,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	state("Calculating: " .. request.id)
 	local report = { version = 1, kind = request.kind, id = request.id, league = request.league, generatedAt = now }
 	local success, calcError
-	if request.kind == "analysis" and (request.id == "jug-progression-passive-20261203-03"
+	if request.kind == "analysis" and (request.id == "jug-progression-passive-20261203-04"
 		or request.id == "jug-progression-level-20261203-01"
 		or request.id == "jug-progression-baseline-20261203-01") then
 		success, calcError = pcall(self.RunAIProgressionFixture,self,build,request,report)
@@ -8097,7 +8119,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		report.baseline, report.skills, report.skillCount, report.combinations, report.candidates = nil, nil, nil, nil, nil
 		report.maxChaos, report.best, report.allocations, report.marginal, report.rawFrontier, report.validatedFrontier = nil,nil,nil,nil,nil,nil
 		report.status, report.reason = "error", "offline calculation unavailable"
-		if request.kind == "analysis" and request.id == "jug-progression-passive-20261203-03" then
+		if request.kind == "analysis" and request.id == "jug-progression-passive-20261203-04" then
 			local d = report.diagnostic or {stage=0,reason=0,errorLine=0,categories=0,category=0}
 			if d.errorLine == 0 then d.errorLine = tonumber(tostring(calcError):match(":(%d+):")) or 0 end
 			report.diagnostic = d
