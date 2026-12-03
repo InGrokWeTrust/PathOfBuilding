@@ -5609,6 +5609,79 @@ function TradeQueryClass:RunAIProgressionFixture(build, request, report)
 	error("unknown progression fixture")
 end
 
+-- A remote plan is never executable evidence. Only the locally collected
+-- batch (published after explicit one-use consent) enters this offline path.
+local function bridgeManualTradePlanValid(request)
+	if not bridgeExactFields(request,{version=true,kind=true,id=true,realm=true,league=true,slot=true,
+		expectedLevel=true,maxLevel=true,maxChaos=true,maxCandidates=true,currency=true,source=true,minResistance=true}) then return false end
+	local function integer(v,lo,hi) return type(v)=="number" and v>=lo and v<=hi and v%1==0 end
+	return request.version==1 and request.kind=="trade_search" and request.realm=="pc"
+		and request.source=="manual" and request.currency=="chaos" and bridgeSlots[request.slot]
+		and integer(request.expectedLevel,1,100) and integer(request.maxLevel,1,request.expectedLevel)
+		and integer(request.maxChaos,1,10) and integer(request.maxCandidates,1,10)
+		and type(request.minResistance)=="table" and next(request.minResistance)==nil
+end
+
+local function bridgeReadManualBatch(dir,request)
+	local file = io.open(dir.."manual-"..request.id..".json","r")
+	if not file then return nil,"missing" end
+	local raw=file:read(65537)
+	file:close()
+	if not raw or #raw>65536 then return nil,"invalid" end
+	local ok,batch=pcall(dkjson.decode,raw)
+	if not ok or not bridgeExactFields(batch,{version=true,plan=true,issuedAt=true,expiresAt=true,rows=true})
+		or batch.version~=1 or not bridgeManualTradePlanValid(batch.plan)
+		or type(batch.issuedAt)~="number" or batch.issuedAt<=0 or batch.issuedAt%1~=0
+		or batch.expiresAt~=batch.issuedAt+300
+		or not bridgeArraySize(batch.rows,0,request.maxCandidates) then return nil,"invalid" end
+	for key,value in pairs(request) do
+		if key~="minResistance" and batch.plan[key]~=value then return nil,"invalid" end
+	end
+	local budget=require("Modules.AIBudget")
+	local candidates=setmetatable({},{__jsontype="array"})
+	local seen={}
+	for _,row in ipairs(batch.rows) do
+		if type(row)~="table" or type(row.id)~="string" or #row.id~=64 or not row.id:match("^[0-9a-f]+$")
+			or seen[row.id] or row.source~="manual" or row.realm~=request.realm or row.league~=request.league
+			or row.slot~=request.slot or row.currency~="chaos" or row.manualObserved~=1
+			or row.marketConfirmed~=0 or row.recommendationEligible~=0
+			or type(row.observedAt)~="number" or row.observedAt%1~=0 or row.observedAt<batch.issuedAt
+			or row.observedAt>=batch.expiresAt or row.observedAt>os.time()
+			or type(row.itemText)~="string" or #row.itemText<1 or #row.itemText>4096
+			or budget.individual(request.maxChaos,row.amount,"chaos").AIBudgetAffordable~=1
+			or budget.units(row.amount)~=row.priceUnits then return nil,"invalid" end
+		seen[row.id]=true
+		candidates[#candidates+1]={id=row.id,itemText=row.itemText,amount=row.amount}
+	end
+	return {issuedAt=batch.issuedAt,expiresAt=batch.expiresAt,candidates=candidates}
+end
+
+function TradeQueryClass:RunAIManualTradeEvaluation(build,request,report,batch)
+	assert(batch and os.time()>=batch.issuedAt and os.time()<batch.expiresAt,"manual approval expired")
+	local result,reason=self:AIEvaluateTradeEquipment(build,request.slot,request.expectedLevel,
+		request.maxLevel,request.maxChaos,batch.candidates)
+	assert(result and result.preservation==7,"manual evaluation unavailable: "..tostring(reason))
+	assert(os.time()>=batch.issuedAt and os.time()<batch.expiresAt,"manual evaluation expired")
+	local ranking={}
+	for _,row in ipairs(result.ranking.rows) do ranking[row.id]=row end
+	local evaluation={reference=result.reference,referenceGate=result.referenceGate,preservation=result.preservation,
+		rows=setmetatable({},{__jsontype="array"}),bestPerformance=result.bestPerformance,bestValue=result.bestValue}
+	for _,row in ipairs(result.rows) do
+		local rank=ranking[row.id]
+		assert(rank and (row.available==0 or row.gate==rank.validation),"manual ranking mismatch")
+		local out={id=row.id,available=row.available,gate=rank.validation,preservation=row.preservation,
+			cost=rank.cost,remaining=rank.remaining,rank=rank.rank,validation=rank.validation,
+			scenarioEligible=rank.scenarioEligible,marketConfirmed=0,recommendationEligible=0}
+		if row.available==1 then
+			out.score,out.perChaos,out.stats=row.score,rank.perChaos,row.stats
+			out.levelGate,out.compatibility,out.resources,out.coverage=row.levelGate,row.compatibility,row.resources,row.coverage
+		end
+		evaluation.rows[#evaluation.rows+1]=out
+	end
+	-- Only fingerprints and finite native metrics leave the local machine.
+	report.evaluation=evaluation
+end
+
 function TradeQueryClass:PollAIBuildAnalysis()
 	local now = os.time()
 	if self.aiAnalysisPollAt and now >= self.aiAnalysisPollAt and now - self.aiAnalysisPollAt < 5 then return end
@@ -5641,11 +5714,14 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	file:close()
 	if not raw or #raw > 16384 then state("Rejected: request size"); return end
 	local ok, request = pcall(dkjson.decode, raw)
-	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination" and request.kind ~= "passive" and request.kind ~= "gem" and request.kind ~= "reservation" and request.kind ~= "budget" and request.kind ~= "progression")
+	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination" and request.kind ~= "passive" and request.kind ~= "gem" and request.kind ~= "reservation" and request.kind ~= "budget" and request.kind ~= "progression" and request.kind ~= "trade_search")
 		or type(request.id) ~= "string" or #request.id < 1 or #request.id > 64
 		or not request.id:match("^[%w_-]+$") or type(request.league) ~= "string"
 		or #request.league < 1 or #request.league > 100 then state("Waiting: request is not a valid offline analysis"); return end
-	if request.kind == "combination" then
+	local manualBatch
+	if request.kind == "trade_search" then
+		if not bridgeManualTradePlanValid(request) then state("Rejected: invalid manual trade plan"); return end
+	elseif request.kind == "combination" then
 		if not bridgeCombinationRequestValid(request) then state("Rejected: invalid combination request"); return end
 	elseif request.kind == "passive" then
 		if not bridgePassiveRequestValid(request) then state("Rejected: invalid passive request"); return end
@@ -5665,6 +5741,14 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	local path = dir .. "result-" .. request.id .. ".json"
 	local existing = io.open(path, "r")
 	if existing then existing:close(); state("Result exists: " .. request.id); return end
+	if request.kind == "trade_search" then
+		local reason
+		manualBatch,reason=bridgeReadManualBatch(dir,request)
+		if not manualBatch then
+			state(reason=="missing" and "Waiting: local manual approval and evidence" or "Rejected: invalid local manual evidence")
+			return
+		end
+	end
 	local build = self.itemsTab.build
 	if not build or build.buildFlag or not build.calcsTab or not build.calcsTab.miscCalculator then
 		state("Waiting: build calculations not ready"); return
@@ -5672,7 +5756,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	state("Calculating: " .. request.id)
 	local report = { version = 1, kind = request.kind, id = request.id, league = request.league, generatedAt = now }
 	local success, calcError
-	if request.kind == "progression" then
+	if request.kind == "trade_search" then
+		success, calcError = pcall(self.RunAIManualTradeEvaluation,self,build,request,report,manualBatch)
+	elseif request.kind == "progression" then
 		success, calcError = pcall(self.RunAIProgressionRequest,self,build,request,report)
 	elseif request.kind == "analysis" and (request.id == "jug-trade-equipment-native-20261203-01"
 		or request.id == "jug-trade-compatibility-20261203-01"
@@ -9647,6 +9733,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		report.baseline, report.skills, report.skillCount, report.combinations, report.candidates = nil, nil, nil, nil, nil
 		report.maxChaos, report.best, report.allocations, report.marginal, report.rawFrontier, report.validatedFrontier = nil,nil,nil,nil,nil,nil
 		report.expectedLevel,report.expectedPointsUsed,report.targetLevel,report.states,report.roadmaps,report.preservation=nil,nil,nil,nil,nil,nil
+		report.evaluation = nil
 		report.status, report.reason = "error", "offline calculation unavailable"
 		if request.kind == "analysis" and (request.id == "jug-progression-passive-20261203-04"
 			or request.id == "jug-progression-gem-20261203-01"
@@ -9692,7 +9779,7 @@ function TradeQueryClass:RunAITradeRequest()
 	input:close()
 	if not raw or #raw > 16384 then return notice("AI search: invalid request size.") end
 	local request = dkjson.decode(raw)
-	if type(request) ~= "table" or request.version ~= 1
+	if type(request) ~= "table" or request.kind ~= nil or request.version ~= 1
 		or type(request.id) ~= "string" or #request.id > 64 or not request.id:match("^[%w_-]+$")
 		or not bridgeSlots[request.slot] or request.league ~= self.pbLeague
 		or type(request.maxChaos) ~= "number" or request.maxChaos < 1 or request.maxChaos > 10000
