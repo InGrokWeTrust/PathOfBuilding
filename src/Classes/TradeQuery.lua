@@ -4099,6 +4099,158 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			stats.AIReservationSustainabilityChecks,stats.AIReservationSustainabilityPassed = checks,passed
 			stats.AIReservationSustainabilityFailedCount = failed
 		end
+		-- Weighted reservation ranking: native scenarios plus isolated policy tests.
+		if request.id == "jug-reservation-ranking-20261203-01" then
+			local stats = report.baseline
+			stats.AIReservationRankingTest = -1
+			local checks,passed,failed = 0,0,0
+			local function check(value)
+				checks = checks + 1
+				if value then passed = passed + 1 else
+					failed = failed + 1
+					if failed <= 16 then stats["AIReservationRankingFailedCheck"..failed] = checks end
+				end
+			end
+			local function equal(a,b)
+				return type(a) == "number" and type(b) == "number"
+					and math.abs(a-b) <= 1e-9 * math.max(1,math.abs(a),math.abs(b))
+			end
+			local calcs = build.calcsTab.calcs
+			local ok,err = pcall(function()
+				local reference,why,audit = bridgeEvaluateReservation(build,nil,function()
+					return calcs.getAIReservationBaseline(build)
+				end)
+				check(audit.categories == 7 and audit.unchanged == 1)
+				if not reference then stats.AIReservationRankingReason = why or 0; error("reference unavailable") end
+				reference.id = "Reference"
+				check(reference.stats.AIReservationValidationStatus == 1)
+				for _,key in ipairs({"Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","TotalEHP","CombinedDPS"}) do
+					check(equal(reference.nativeOutput[key],output[key]))
+				end
+				local function evaluate(id,fn)
+					local row,reason,a = bridgeEvaluateReservation(build,reference,fn)
+					check(a.categories == 7 and a.unchanged == 1)
+					check(row ~= nil)
+					if not row then stats["AIReservationRanking"..id.."Reason"] = reason or 0; error("candidate unavailable") end
+					row.id = id
+					return row
+				end
+				local root = "Metadata/Items/Gems/SkillGem"
+				local function change(oldId,newId,level)
+					local found
+					for i,group in ipairs(build.skillsTab.socketGroupList) do
+						for j,g in ipairs(group.gemList) do
+							if g.gemId == root..oldId and g.enabled and group.enabled then
+								assert(not found,"ambiguous fixture target")
+								found = {groupIndex=i,gemIndex=j,expectedGemId=g.gemId,gemId=root..newId,
+									level=level or g.level,quality=g.quality}
+							end
+						end
+					end
+					assert(found,"fixture target absent")
+					return found
+				end
+				local clarity = change("Clarity","Clarity",20)
+				local flesh = change("FleshAndStone","Determination")
+				local function single(c)
+					return calcs.getAIAuraChangeOutput(build,c.groupIndex,c.gemIndex,c.expectedGemId,c.gemId,c.level,c.quality)
+				end
+				local global = evaluate("Global",function() return calcs.getAIReservationEfficiencyOutput(build,"All",20) end)
+				local mana = evaluate("Mana",function() return calcs.getAIReservationEfficiencyOutput(build,"Mana",20) end)
+				local high = evaluate("Clarity",function() return single(clarity) end)
+				local expensive = evaluate("Expensive",function() return single(flesh) end)
+				local candidates = {expensive,high,mana,global}
+				local ranked,reason,a = bridgeRankPreservedReservations(build,reference,candidates)
+				check(a.categories == 7 and a.unchanged == 1)
+				if not ranked then stats.AIReservationRankingRankReason = reason or 0; error("ranking unavailable") end
+				check(#ranked == 5)
+				check(ranked[1] == global and ranked[2] == reference and ranked[3] == mana and ranked[4] == high and ranked[5] == expensive)
+				local function record(row)
+					local prefix = "AIReservationRanking"..row.id
+					for _,key in ipairs({"AIReservationRank","AIReservationValidationStatus","AIReservationScoreKnown",
+						"AIReservationWeightedGain","AIReservationChanges","AIReservationGainPerChange",
+						"AIReservationHypotheticalModifier","AIReservationScenarioEligible","AIReservationRecommendationEligible",
+						"AIReservationDeltaCombinedDPS","AIReservationDeltaTotalEHP","AIReservationDeltaLife",
+						"AIReservationDeltaLifeUnreserved","AIReservationDeltaManaUnreserved",
+						"CombinedDPS","TotalEHP","LifeUnreserved","ManaUnreserved"}) do
+						local v = row.stats[key]
+						if bridgeRecoveryNumber(v) ~= nil then stats[prefix..key] = v end
+					end
+				end
+				for i,row in ipairs(ranked) do
+					check(row.stats.AIReservationRank == i)
+					check(row.stats.AIReservationScoreKnown == 1)
+					check(equal(row.score,bridgePassiveScore(reference.nativeOutput,row.nativeOutput)))
+					record(row)
+				end
+				check(global.score > 0 and global.stats.AIReservationScenarioEligible == 1)
+				check(global.stats.AIReservationRecommendationEligible == 0 and global.reservationChanges == 1)
+				check(equal(mana.score,0) and mana.stats.AIReservationScenarioEligible == 0)
+				check(equal(reference.score,0) and reference.reservationChanges == 0)
+				check(high.score < 0 and high.stats.AIReservationRecommendationEligible == 0)
+				check(expensive.score > 0 and expensive.stats.AIReservationValidationStatus == 0
+					and expensive.stats.AIReservationScenarioEligible == 0)
+				local reversed,_,ra = bridgeRankPreservedReservations(build,reference,{global,mana,high,expensive})
+				check(ra.categories == 7 and ra.unchanged == 1)
+				check(reversed ~= nil)
+				if reversed then for i,row in ipairs(ranked) do check(reversed[i] == row) end end
+				-- Policy regression on copies only. These are not actual gem upgrades.
+				local function clone(t)
+					local c = {}; for k,v in pairs(t) do c[k] = v end; return c
+				end
+				local function synthetic(id,changes,modifier)
+					return {id=id,changes=changes,hypothetical=modifier,expected=reference.expected,
+						stats=clone(global.stats),nativeOutput=clone(global.nativeOutput)}
+				end
+				local first = synthetic("A",1,0)
+				local second = synthetic("B",1,0)
+				local more = synthetic("More",2,0)
+				local missing = synthetic("Missing",1,0)
+				missing.nativeOutput.TotalEHP = nil
+				local unknown = synthetic("Unknown",1,0)
+				unknown.stats.AIReservationCoverageMet = -1
+				local failedRow = synthetic("Failed",1,0)
+				failedRow.stats.AIReservationSustainabilityMet = 0
+				local policy = assert(bridgeRankPreservedReservations(build,reference,{more,second,missing,unknown,failedRow,first}))
+				check(policy[1] == first and policy[2] == second and policy[3] == more)
+				check(policy[4] == reference and policy[5] == missing and policy[6] == unknown and policy[7] == failedRow)
+				check(first.stats.AIReservationRecommendationEligible == 1 and second.stats.AIReservationRecommendationEligible == 1)
+				check(first.stats.AIReservationGainPerChange > more.stats.AIReservationGainPerChange)
+				check(missing.stats.AIReservationScoreKnown == 0 and missing.stats.AIReservationWeightedGain == nil
+					and missing.stats.AIReservationRecommendationEligible == 0)
+				check(unknown.stats.AIReservationValidationStatus == -1 and unknown.stats.AIReservationRecommendationEligible == 0)
+				check(failedRow.stats.AIReservationValidationStatus == 0 and failedRow.stats.AIReservationRecommendationEligible == 0)
+				local badRef = clone(reference); badRef.stats = clone(reference.stats)
+				badRef.stats.AIReservationCoverageMet = -1
+				assert(bridgeRankPreservedReservations(build,badRef,{first}))
+				check(first.stats.AIReservationRecommendationEligible == 0)
+				local rejected,code,pa = bridgeRankPreservedReservations(build,reference,{first,first})
+				check(rejected == nil and code == 11 and pa.unchanged == 1)
+				local bad = synthetic("BadPreservation",1,0)
+				bad.stats.AIReservationPreservationMet = 0
+				rejected,code,pa = bridgeRankPreservedReservations(build,reference,{bad})
+				check(rejected == nil and code == 22 and pa.unchanged == 1)
+				bad = synthetic("BadSnapshot",1,0); bad.expected = {}
+				rejected,code,pa = bridgeRankPreservedReservations(build,reference,{bad})
+				check(rejected == nil and code == 22 and pa.unchanged == 1)
+				local after,_,finalAudit = bridgeEvaluateReservation(build,reference,function()
+					return calcs.getAIReservationBaseline(build)
+				end)
+				check(finalAudit.categories == 7 and finalAudit.unchanged == 1)
+				check(after ~= nil)
+				if after then
+					for _,key in ipairs({"Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","TotalEHP","CombinedDPS"}) do
+						check(equal(after.nativeOutput[key],reference.nativeOutput[key]))
+					end
+				end
+				stats.AIReservationRankingPreservationCategories = finalAudit.categories
+				stats.AIReservationRankingPreservationMet = finalAudit.unchanged
+			end)
+			if not ok then stats.AIReservationRankingErrorLine = tonumber(tostring(err):match(":(%d+):")) or 0
+			else stats.AIReservationRankingTest = checks == passed and 1 or 0 end
+			stats.AIReservationRankingChecks,stats.AIReservationRankingPassed = checks,passed
+			stats.AIReservationRankingFailedCount = failed
+		end
 		-- Fixed offline baseline fixture; no actual gem or configuration changes.
 		if request.id == "jug-gem-baseline-20261201-01" then
 			local stats = report.baseline
