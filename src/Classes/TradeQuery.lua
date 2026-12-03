@@ -2800,7 +2800,7 @@ local function bridgeEvaluateCombination(build, baseline, replacements, socketEv
 	stats.AIBudgetWeightedGain, stats.AIBudgetGainPerChaos = value.gain, value.perChaos
 	phase(7)
 	return { stats = stats, score = score, amount = amount, nativeOutput = output,
-		repItems = details.repItems }
+		repItems = details.repItems, budgetNative = detached and details or nil }
 end
 
 local function bridgeRankCombinations(build, candidates)
@@ -3027,14 +3027,82 @@ local function bridgeProcessCombinationRequest(build, output, request, report)
 	for _, row in ipairs(rejected) do t_insert(report.combinations, row) end
 end
 
+-- Budget-specific native evidence. Use the exact detached view and equipment
+-- override for the all-skill resource probe, never the saved skill objects.
+local function bridgeBudgetCompatibility(build,row,replacements,reference)
+	local budget = require("Modules.AIBudget")
+	local stats,native = row.stats,row.budgetNative
+	if not native or not native.skillGroups or not reference or not reference.native then return end
+	local output = row.nativeOutput
+	local compatibility = bridgeGemCompatibility(build,output,native,reference.native)
+	stats.AIBudgetSupportsMet = compatibility.supportsMet
+	stats.AIBudgetActiveSkillsMet = compatibility.activeSkillsMet
+	stats.AIBudgetTriggersMet = compatibility.triggersMet
+	stats.AIBudgetSkillsMet = compatibility.requirementsMet
+	-- The ordinary gem check can infer sockets from the parsed item. Preserve
+	-- the explicit socket evidence from the equipment check as well.
+	stats.AISocketRequirementsMet = budget.allEvidence({a=stats.AISocketRequirementsMet,b=compatibility.socketsMet},{"a","b"})
+	local previous = reference.native.effectiveItems
+	local effective = native.effectiveItems
+	stats.AIBudgetItemsMet = -1
+	if type(previous) == "table" and type(effective) == "table" then
+		local same = true
+		for slot,item in pairs(previous) do
+			if effective[slot] ~= (replacements[slot] or item) then same = false end
+		end
+		for slot,item in pairs(effective) do
+			if item ~= (replacements[slot] or previous[slot]) then same = false end
+		end
+		for slot,item in pairs(replacements) do
+			if effective[slot] ~= item then same = false end
+		end
+		stats.AIBudgetItemsMet = same and 1 or 0
+	end
+	-- Item-granted group source changes are not certified from gem positions.
+	for _,group in ipairs(reference.native.skillGroups) do
+		local slot = type(group.slot) == "string" and group.slot:gsub(" Swap","")
+		if group.source and slot and replacements[slot] and stats.AIBudgetSkillsMet ~= 0 then
+			stats.AIBudgetSkillsMet = -1
+		end
+	end
+	local resource = bridgeGemResourceSnapshot(build,output,native,
+		{repItems=row.repItems,aiSkillGroups=native.skillGroups})
+	for key,value in pairs(resource) do
+		if key:match("^AIResource") or key:match("^AIGemResource") or key:match("^AIMana")
+			or key:match("^AILife") or key:match("^AIRecovery") then stats[key] = value end
+	end
+end
+
 -- Internal bounded allocation evaluator. Explicit offline offers only.
 -- Do not call legacy trade search or rank/resource probes from this path.
-local function bridgeBudgetAllocation(build, baseline, maxChaos, offers, diagnostic)
+local function bridgeBudgetAllocation(build, baseline, maxChaos, offers, diagnostic, validate)
 	local budget = require("Modules.AIBudget")
 	local plan = budget.plan(maxChaos,offers)
 	if not plan then return nil,1 end
 	local expected = bridgeGemPreservationSnapshot(build)
-	local byId, gains, rows = {},{},{}
+	local reference,referenceMet
+	if validate then
+		local why,audit
+		reference,why,audit = bridgeGemReference(build)
+		if diagnostic then
+			diagnostic.AIBudgetValidationReferenceReason = why or 0
+			diagnostic.AIBudgetValidationReferenceCategories = audit.categories
+		end
+		if audit.categories ~= 7 or audit.unchanged ~= 1 then return nil,20 end
+		referenceMet = -1
+		if reference then
+			local score = bridgePassiveScore(baseline,reference.nativeOutput)
+			local match = score ~= nil and (math.abs(score) <= 1e-6 and 1 or 0) or -1
+			referenceMet = budget.allEvidence({compatibility=reference.stats.AIGemCompatibility,
+				resource=reference.stats.AIGemResourceStatus,match=match},{"compatibility","resource","match"})
+			if diagnostic then
+				diagnostic.AIBudgetValidationReferenceMatch = match
+				diagnostic.AIBudgetValidationReferenceResource = reference.stats.AIGemResourceStatus
+				diagnostic.AIBudgetValidationReferenceCompatibility = reference.stats.AIGemCompatibility
+			end
+		end
+	end
+	local byId, gains, rows, statuses = {},{},{},{}
 	for _,offer in ipairs(offers) do byId[offer.id] = offer end
 	for index,scenario in ipairs(plan.plans) do
 		if diagnostic then diagnostic.AIBudgetAllocationPhase = index end
@@ -3049,7 +3117,9 @@ local function bridgeBudgetAllocation(build, baseline, maxChaos, offers, diagnos
 				replacements[entry.slot] = item
 				evidence[entry.slot] = (offer.itemText:match("^Sockets:") or offer.itemText:match("\nSockets:")) ~= nil
 			end
-			return bridgeEvaluateCombination(build,baseline,replacements,evidence,scenario.totalChaos,diagnostic,true)
+			local candidate = bridgeEvaluateCombination(build,baseline,replacements,evidence,scenario.totalChaos,diagnostic,true)
+			if candidate and validate then bridgeBudgetCompatibility(build,candidate,replacements,reference) end
+			return candidate
 		end)
 		if diagnostic then
 			diagnostic.AIBudgetAllocationInnerReason = reason or 0
@@ -3061,9 +3131,16 @@ local function bridgeBudgetAllocation(build, baseline, maxChaos, offers, diagnos
 		if row then
 			rows[scenario.id] = row
 			if row.stats.AIBudgetScoreKnown == 1 then gains[scenario.id] = row.stats.AIBudgetWeightedGain end
-		end
+			if validate then
+				row.stats.AIBudgetPreservationMet = audit.unchanged
+				row.stats.AIBudgetAffordable = 1 -- plan includes only exactly accounted affordable rows
+				row.stats.AIBudgetReferenceMet = referenceMet
+				for key,value in pairs(budget.validation(row.stats)) do row.stats[key] = value end
+				statuses[scenario.id] = row.stats.AIBudgetValidationStatus
+			end
+		elseif validate then statuses[scenario.id] = -1 end
 	end
-	return {plan=plan,gains=gains,rows=rows,leader=budget.leader(plan,gains)}
+	return {plan=plan,gains=gains,rows=rows,statuses=statuses,referenceMet=referenceMet,leader=budget.leader(plan,gains)}
 end
 
 -- Explicit bounded offline candidate batch. No tree edits or trade calls.
@@ -6345,6 +6422,102 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIGemResourceTest = -1
 				stats.AIGemResourceErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
+		end
+		if request.id == "jug-budget-validation-20261203-01" then
+			local stats = report.baseline
+			stats.AIBudgetValidationTest = -1
+			local result,reason,audit = bridgeGuardGemEvaluation(build,nil,function()
+				local budget = require("Modules.AIBudget")
+				local checked,passed = 0,0
+				local function check(v)
+					checked = checked + 1
+					if v then passed = passed + 1 end
+				end
+				local keys = {"AttributeRequirementsMet","ElementalResistanceCapsMet","MainSkillManaAffordable",
+					"AISocketRequirementsMet","AICombinationMainSkillMet","AIBudgetItemsMet","AIBudgetSkillsMet",
+					"AIGemResourceStatus","AIBudgetPreservationMet","AIBudgetAffordable","AIBudgetReferenceMet"}
+				local function base()
+					local row = {AIBudgetScoreKnown=1,AIBudgetWeightedGain=5}
+					for _,key in ipairs(keys) do row[key]=1 end
+					return row
+				end
+				check(budget.validation(base()).AIBudgetValidationStatus == 1)
+				for _,key in ipairs(keys) do
+					local row = base(); row[key] = 0
+					check(budget.validation(row).AIBudgetValidationStatus == 0)
+					row[key] = -1
+					check(budget.validation(row).AIBudgetValidationStatus == -1)
+					row[key] = nil
+					check(budget.validation(row).AIBudgetValidationStatus == -1)
+				end
+				for _,gain in ipairs({0/0,math.huge,-math.huge,true,"5"}) do
+					local row=base(); row.AIBudgetWeightedGain=gain
+					check(budget.validation(row).AIBudgetValidationStatus == -1)
+				end
+				local row=base(); row.AIBudgetScoreKnown=0
+				check(budget.validation(row).AIBudgetValidationStatus == -1)
+				row=base(); row.AIBudgetWeightedGain=-5
+				check(budget.validation(row).AIBudgetValidationStatus == 1) -- compatibility is not gain ranking
+				row=base(); row.AIBudgetReferenceMet=-1; row.AISocketRequirementsMet=0
+				check(budget.validation(row).AIBudgetValidationStatus == 0)
+				row=base(); row.AIGemResourceStatus=true
+				check(budget.validation(row).AIBudgetValidationStatus == -1)
+				local tab = build.itemsTab
+				local suffix = tab.activeItemSet.useSecondWeaponSet and " Swap" or ""
+				local control = tab.slots["Weapon 2"..suffix]
+				local shield = control and tab.items[control.selItemId]
+				assert(shield and shield.type == "Shield","budget validation shield unavailable")
+				local a={id="amulet",slot="Amulet",currency="chaos",amount=2.5,
+					itemText=table.concat({"Rarity: RARE","AI Budget Amulet","Amber Amulet","--------","Item Level: 75","--------","+100 to maximum Life","+100 to Strength"},"\n")}
+				local b={id="shield",slot="Weapon 2",currency="chaos",amount=1,
+					itemText=table.concat({"Rarity: RARE","AI Budget Socket Fixture",shield.baseName,"--------","Sockets: R","--------","Item Level: 75"},"\n")}
+				local native,why=bridgeBudgetAllocation(build,output,4,{a,b},stats,true)
+				if not native then return nil,why end
+				check(#native.plan.plans == 3 and native.leader.evaluated == 3)
+				check(stats.AIBudgetValidationReferenceMatch == 1 and stats.AIBudgetValidationReferenceCategories == 7)
+				local nPass,nFail,nUnknown=0,0,0
+				for _,scenario in ipairs(native.plan.plans) do
+					local candidate=native.rows[scenario.id]
+					if not candidate then return nil,30 end
+					local v=candidate.stats
+					check(v.AIBudgetPreservationMet == 1 and v.AIBudgetAffordable == 1 and v.AIBudgetPerformanceKnown == 1)
+					check(v.AIBudgetItemsMet == 1 and v.AICombinationMainSkillMet == 1)
+					check(v.AIResourceSkillCount and v.AIResourceSkillCount > 0 and v.AIResourceCalculatedCount == v.AIResourceSkillCount)
+					check(v.AIBudgetResourceMet == bridgeGemResourceStatus(v))
+					check(v.AIBudgetReferenceMet == native.referenceMet)
+					check(v.AIBudgetValidationStatus == budget.validation(v).AIBudgetValidationStatus)
+					if v.AIBudgetValidationStatus == 1 then nPass=nPass+1
+					elseif v.AIBudgetValidationStatus == 0 then nFail=nFail+1 else nUnknown=nUnknown+1 end
+					local prefix=({amulet="Amulet",shield="Shield",["amulet+shield"]="Pair"})[scenario.id]
+					for _,key in ipairs({"AIBudgetValidationStatus","AIBudgetCompatibilityMet","AIBudgetResourceMet",
+						"AISocketRequirementsMet","AIBudgetSkillsMet","AttributeRequirementsMet","ElementalResistanceCapsMet",
+						"AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin",
+						"AIGemResourceActivationMet","AIGemResourceReservationMet","AIBudgetWeightedGain"}) do
+						stats["AIBudgetValidation"..prefix..key]=v[key]
+					end
+				end
+				check(native.rows.shield.stats.AISocketRequirementsMet == 0 and native.statuses.shield == 0)
+				check(native.rows["amulet+shield"].stats.AISocketRequirementsMet == 0 and native.statuses["amulet+shield"] == 0)
+				check(nFail >= 2 and nPass+nFail+nUnknown == 3)
+				return {checked=checked,passed=passed,valid=nPass,failed=nFail,unknown=nUnknown}
+			end)
+			stats.AIBudgetValidationPreservationCategories=audit.categories
+			stats.AIBudgetValidationPreservationMet=audit.unchanged
+			if audit.categories ~= 7 or audit.unchanged ~= 1 then
+				local log=io.open(dir.."budget-validation-diagnostic.txt","w")
+				if log then
+					log:write(string.format("reason=%d category=%d categories=%d phase=%d innerReason=%d innerCategory=%d\n",
+						reason or 0,audit.category,audit.categories,stats.AIBudgetAllocationPhase or 0,
+						stats.AIBudgetAllocationInnerReason or 0,stats.AIBudgetAllocationInnerCategory or 0))
+					log:close()
+				end
+				error("budget validation preservation unverified")
+			end
+			if result then
+				stats.AIBudgetValidationChecks,stats.AIBudgetValidationPassed=result.checked,result.passed
+				stats.AIBudgetValidationValid,stats.AIBudgetValidationFailed,stats.AIBudgetValidationUnknown=result.valid,result.failed,result.unknown
+				stats.AIBudgetValidationTest=result.checked == result.passed and 1 or 0
+			else stats.AIBudgetValidationReason=reason or 0 end
 		end
 		if request.id == "jug-budget-allocation-20261203-01" then
 			local stats = report.baseline
