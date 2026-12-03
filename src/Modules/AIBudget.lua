@@ -33,4 +33,22 @@ function budget.account(maxChaos, items)
 		remainingChaos = remaining / scale, affordable = remaining >= 0 }
 end
 
+-- The caller supplies a normalized native weighted improvement, in percent.
+-- Cost is explicit scenario evidence, not proof of a market offer.
+-- Zero-cost references and unknown inputs have no finite per-chaos value.
+function budget.value(gain, amount)
+	local function finite(v)
+		return type(v) == "number" and v == v and math.abs(v) < math.huge
+	end
+	local units = budget.units(amount)
+	local row = {scoreKnown=finite(gain) and 1 or 0, costKnown=units ~= nil and 1 or 0, valueKnown=0}
+	if row.scoreKnown == 1 then row.gain = gain end
+	if units ~= nil then row.costChaos = units / scale end
+	if row.scoreKnown == 1 and units and units > 0 then
+		local ratio = gain / row.costChaos
+		if finite(ratio) then row.perChaos, row.valueKnown = ratio, 1 end
+	end
+	return row
+end
+
 return budget
