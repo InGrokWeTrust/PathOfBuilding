@@ -221,7 +221,60 @@ def validate_gem_request(job, league):
     return job
 
 
+def validate_reservation_request(job, league):
+    def integer(v, lo, hi):
+        return type(v) is int and lo <= v <= hi
+
+    def identifier(v):
+        return isinstance(v, str) and ID.fullmatch(v) is not None
+
+    def gem_id(v):
+        return isinstance(v, str) and len(v) <= 160 and GEM_ID.fullmatch(v) is not None
+
+    if (not isinstance(job, dict) or set(job) != {"version", "kind", "id", "league", "expectedLevel", "candidates"}
+            or type(job["version"]) is not int or job["version"] != 1 or job["kind"] != "reservation"
+            or not identifier(job["id"]) or not isinstance(job["league"], str)
+            or not 1 <= len(job["league"].encode("utf-8")) <= 100 or job["league"] != league
+            or not integer(job["expectedLevel"], 1, 100)):
+        raise BridgeError("Invalid reservation request.")
+    rows = job["candidates"]
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 4:
+        raise BridgeError("Invalid reservation candidate count.")
+    seen = {"reference"}
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) not in ({"id", "changes"}, {"id", "changes", "efficiency"})
+                or not identifier(row["id"]) or row["id"] in seen or not isinstance(row["changes"], list)
+                or not (0 if "efficiency" in row else 1) <= len(row["changes"]) <= 4):
+            raise BridgeError("Invalid reservation candidate.")
+        seen.add(row["id"])
+        if "efficiency" in row:
+            e = row["efficiency"]
+            if (not isinstance(e, dict) or set(e) != {"scope", "delta"}
+                    or e["scope"] not in ("All", "Life", "Mana") or not integer(e["delta"], -50, 100)
+                    or e["delta"] == 0):
+                raise BridgeError("Invalid reservation efficiency.")
+        targets = set()
+        for c in row["changes"]:
+            if (not isinstance(c, dict) or set(c) != {"groupIndex", "gemIndex", "expectedGemId", "expectedLevel",
+                    "expectedQuality", "gemId", "level", "quality"}
+                    or not integer(c["groupIndex"], 1, 100) or not integer(c["gemIndex"], 1, 100)
+                    or not gem_id(c["expectedGemId"]) or not gem_id(c["gemId"])
+                    or not integer(c["expectedLevel"], 1, 100) or not integer(c["expectedQuality"], 0, 100)
+                    or not integer(c["level"], 1, 41) or not integer(c["quality"], 0, 23)):
+                raise BridgeError("Invalid reservation change.")
+            target = (c["groupIndex"], c["gemIndex"])
+            if target in targets or (c["expectedGemId"], c["expectedLevel"], c["expectedQuality"]) == (
+                    c["gemId"], c["level"], c["quality"]):
+                raise BridgeError("Duplicate or no-op reservation change.")
+            targets.add(target)
+    if len(json.dumps(job, indent=2, allow_nan=False).encode("utf-8")) > MAX_REQUEST:
+        raise BridgeError("Reservation request exceeds size limit.")
+    return job
+
+
 def validate_request(job, league, level, budget):
+    if isinstance(job, dict) and job.get("kind") == "reservation":
+        return validate_reservation_request(job, league)
     if isinstance(job, dict) and job.get("kind") == "gem":
         return validate_gem_request(job, league)
     if isinstance(job, dict) and job.get("kind") == "passive":
@@ -637,7 +690,162 @@ def validate_gem_report(report, job):
     return report
 
 
+def validate_reservation_report(report, job):
+    common = {"version", "kind", "id", "league", "generatedAt", "status"}
+    if (not isinstance(report, dict) or type(report.get("version")) is not int
+            or any(report.get(k) != job[k] for k in ("version", "kind", "id", "league"))
+            or type(report.get("generatedAt")) is not int or report["generatedAt"] <= 0):
+        raise BridgeError("Reservation result identity mismatch.")
+    if report.get("status") == "error":
+        if set(report) != common | {"reason"} or report["reason"] != "offline calculation unavailable":
+            raise BridgeError("Invalid reservation error.")
+        return report
+    if report.get("status") != "ok" or set(report) != common | {"baseline", "candidates"}:
+        raise BridgeError("Invalid reservation report fields.")
+
+    def numeric_map(v):
+        return isinstance(v, dict) and bool(v) and all(finite_number(n) for n in v.values())
+
+    def flag(s, k, allowed=(-1, 0, 1), default=-1):
+        v = s.get(k, default)
+        if type(v) is not int or v not in allowed:
+            raise BridgeError("Invalid reservation evidence flag: " + k)
+        return v
+
+    def aggregate(values):
+        return 0 if 0 in values else 1 if all(v == 1 for v in values) else -1
+
+    def near(a, b):
+        return finite_number(a) and finite_number(b) and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-8)
+
+    baseline = report["baseline"]
+    if (not numeric_map(baseline) or type(baseline.get("CharacterLevel")) is not int
+            or baseline["CharacterLevel"] != job["expectedLevel"]
+            or baseline.get("AIReservationPreservationCategories") != 7):
+        raise BridgeError("Invalid reservation baseline.")
+    expected = {r["id"]: (len(r["changes"]), int("efficiency" in r)) for r in job["candidates"]}
+    expected["reference"] = (0, 0)
+    rows = report["candidates"]
+    if not isinstance(rows, list) or len(rows) != len(expected):
+        raise BridgeError("Reservation result count mismatch.")
+    seen, evaluated, reference, rejected, previous = set(), [], None, False, None
+    tier = {1: 2, -1: 1, 0: 0}
+    weighted = ("CombinedDPS", "TotalEHP", "Life")
+    deltas = weighted + ("LifeUnreserved", "ManaUnreserved")
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                or row["id"] not in expected or row["id"] in seen):
+            raise BridgeError("Invalid reservation candidate identity.")
+        key = row["id"]
+        seen.add(key)
+        if row.get("status") == "rejected":
+            if (key == "reference" or set(row) != {"id", "status", "reason", "code", "preservationCategories"}
+                    or row["reason"] != "reservation unavailable" or type(row["code"]) is not int
+                    or row["code"] not in {5, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 31, 32, 33, 34, 35, 99}
+                    or row["preservationCategories"] != 7):
+                raise BridgeError("Invalid rejected reservation candidate.")
+            rejected = True
+            continue
+        fields = {"id", "status", "stats", "changes"}
+        edits, hypothetical = expected[key]
+        if (rejected or row.get("status") != "evaluated" or set(row) not in (fields, fields | {"score"})
+                or type(row["changes"]) is not int or row["changes"] != edits + hypothetical
+                or not numeric_map(row["stats"])):
+            raise BridgeError("Invalid evaluated reservation candidate.")
+        s = row["stats"]
+        if (s.get("AIGemChanges") != edits or s.get("AIReservationChanges") != row["changes"]
+                or flag(s, "AIReservationHypotheticalModifier", (0, 1)) != hypothetical
+                or flag(s, "AIReservationPreservationMet") != 1 or s.get("AIReservationPreservationCategories") != 7):
+            raise BridgeError("Reservation change or preservation mismatch.")
+        accounts, fits = [], []
+        for pool in ("Life", "Mana"):
+            prefix = "AIReservation" + pool
+            known = flag(s, prefix + "PoolKnown", (0, 1), 0)
+            account = aggregate([flag(s, prefix + "ContributionsMet"), flag(s, prefix + "AccountingMet"), 1 if known else -1])
+            accounts.append(account)
+            raw, free, maximum = (s.get(prefix + n) for n in ("NativeRawReserved", "NativeUnreserved", "Max"))
+            over = flag(s, prefix + "Overreserved")
+            fit = -1
+            if known and all(finite_number(v) for v in (raw, free, maximum)):
+                if over == 1 or raw > maximum or free < 0 or (pool == "Life" and free <= 0):
+                    fit = 0
+                elif over == 0 and maximum > 0 and raw >= 0:
+                    fit = 1
+                if account == 1 and (not near(maximum, s.get(pool)) or not near(free, maximum - raw)
+                        or not near(free, s.get(pool + "Unreserved"))
+                        or not near(min(raw, maximum), s.get(prefix + "NativeReserved"))
+                        or not near(min(raw, maximum), s.get(pool + "Reserved"))):
+                    raise BridgeError("Reservation pool accounting mismatch.")
+            fits.append(fit)
+        if flag(s, "AIReservationAccountingMet") != aggregate(accounts) or flag(s, "AIReservationPoolFit") != aggregate(fits):
+            raise BridgeError("Reservation accounting gate mismatch.")
+        hard = aggregate([flag(s, k) for k in ("AIGemRequirementsMet", "AttributeRequirementsMet",
+                          "ElementalResistanceCapsMet", "AIGemItemsMet", "AIGemMainSkillMet")])
+        if flag(s, "AIReservationCompatibilityMet") != hard:
+            raise BridgeError("Reservation compatibility mismatch.")
+        margins = [s.get(k) for k in ("AIManaFullPoolBurstMargin", "AIManaAllRatesCombatMargin", "AIRecoveryLifeAllRatesCombatMargin")]
+        life = s.get("AIGemResourceLifeBurstMargin")
+        activation, reservation = flag(s, "AIGemResourceActivationMet"), flag(s, "AIGemResourceReservationMet")
+        count, calculated = s.get("AIResourceSkillCount"), s.get("AIResourceCalculatedCount")
+        complete = [flag(s, k, (0, 1), 0) for k in ("AIResourceManaComplete", "AIResourceLifeComplete")]
+        resource = (0 if activation == 0 or reservation == 0 or any(v is not None and v < 0 for v in margins)
+                    or (life is not None and life <= 0) else
+                    1 if activation == reservation == 1 and all(v is not None for v in margins)
+                    and life is not None and complete == [1, 1] and type(count) is int
+                    and 1 <= count <= 24 and calculated == count else -1)
+        if flag(s, "AIReservationSustainabilityMet") != resource:
+            raise BridgeError("Reservation sustainability mismatch.")
+        coverage = flag(s, "AIReservationCoverageMet")
+        if coverage == 1 and (type(count) is not int or not 1 <= count <= 24 or calculated != count):
+            raise BridgeError("Reservation coverage mismatch.")
+        status = aggregate([aggregate(accounts), aggregate(fits), coverage, hard, resource, 1])
+        if flag(s, "AIReservationValidationStatus") != status:
+            raise BridgeError("Reservation validation status mismatch.")
+        known = flag(s, "AIReservationScoreKnown", (0, 1))
+        score = row.get("score")
+        if (known and (not near(score, s.get("AIReservationWeightedGain"))
+                       or any(not finite_number(s.get(k)) or s[k] < 0 for k in weighted))
+                or not known and ("score" in row or "AIReservationWeightedGain" in s)):
+            raise BridgeError("Reservation score evidence mismatch.")
+        if known and row["changes"]:
+            if not near(s.get("AIReservationGainPerChange"), score / row["changes"]):
+                raise BridgeError("Reservation gain per change mismatch.")
+        elif "AIReservationGainPerChange" in s:
+            raise BridgeError("Unexpected reservation gain per change.")
+        for stat in deltas:
+            if stat in baseline and stat in s:
+                if not near(s.get("AIReservationDelta" + stat), s[stat] - baseline[stat]):
+                    raise BridgeError("Reservation delta mismatch.")
+            elif "AIReservationDelta" + stat in s:
+                raise BridgeError("Unexpected reservation delta.")
+        if key == "reference":
+            if known and not near(score, 0):
+                raise BridgeError("Invalid reference score.")
+            for stat in weighted + ("Mana", "ManaUnreserved", "LifeUnreserved", "LifeReserved", "ManaReserved",
+                                     "Str", "Dex", "Int", "FireResist", "ColdResist", "LightningResist", "ChaosResist", "ManaCost"):
+                if not near(s.get(stat), baseline.get(stat)):
+                    raise BridgeError("Reservation reference mismatch.")
+            reference = (status, known)
+        evaluated.append((key, status, known, score, hypothetical, s))
+        if s.get("AIReservationRank") != len(evaluated):
+            raise BridgeError("Reservation rank mismatch.")
+        order = (-tier[status], -known, -(score or 0), row["changes"], key != "reference", key)
+        if previous is not None and order < previous:
+            raise BridgeError("Reservation ranking order mismatch.")
+        previous = order
+    if reference is None:
+        raise BridgeError("Missing reservation reference.")
+    for key, status, known, score, hypothetical, s in evaluated:
+        eligible = int(key != "reference" and reference == (1, 1) and status == 1 and known == 1 and score > 1e-6)
+        if (flag(s, "AIReservationScenarioEligible", (0, 1)) != eligible
+                or flag(s, "AIReservationRecommendationEligible", (0, 1)) != int(eligible and not hypothetical)):
+            raise BridgeError("Reservation recommendation mismatch.")
+    return report
+
+
 def validate_report(report, job):
+    if job.get("kind") == "reservation":
+        return validate_reservation_report(report, job)
     if job.get("kind") == "gem":
         return validate_gem_report(report, job)
     if job.get("kind") == "passive":
@@ -706,7 +914,7 @@ def cycle(root, args):
     if job is None:
         return "No request in private mailbox."
     job = validate_request(job, args.league, args.level, args.max_chaos)
-    analysis = job.get("kind") in {"analysis", "combination", "passive", "gem"}
+    analysis = job.get("kind") in {"analysis", "combination", "passive", "gem", "reservation"}
     filename = "result-" + job["id"] + ".json"
     remote_path = "results/" + filename
     if read_remote(remote_path, branch, MAX_REPORT) is not None:
