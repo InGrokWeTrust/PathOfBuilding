@@ -122,6 +122,41 @@ class BuildWorkflowTests(unittest.TestCase):
                 protect_active(self.root, {"id": "other"}, "main")
             protect_active(self.root, self.parent, "main")
 
+    def test_bounded_child_failure_diagnostic(self):
+        (self.root / "auto-analysis.enabled").touch()
+        with patch("ai_build_workflow.time.time", return_value=10), \
+             patch("ai_build_workflow.read_remote", side_effect=lambda path, *_: self.parent if path == "request.json" else None), \
+             patch("ai_build_workflow.verify_private", return_value="main"), \
+             patch("ai_build_workflow.api") as publish:
+            self.assertIn("staged", workflow_cycle(self.root, self.args, "main", self.parent))
+            child = self.current()
+            d = dict(phase=1, code=3, categories=0, category=0, errorLine=0)
+            error = dict(version=1, league="Covens", status="error",
+                         reason="offline calculation unavailable", workflowDiagnostic=d)
+            self.result(child, error)
+            self.assertIn("Returned result", workflow_cycle(self.root, self.args, "main", self.parent))
+            parent = read_local(self.root / "result-workflow-test.json", 1024 * 1024)
+            self.assertEqual(parent["reason"], "child_failed")
+            self.assertEqual(parent["diagnostic"], dict(d, childId=child["id"], childKind="assessment"))
+            publish.assert_called_once()
+            self.assertEqual(self.current(), child)
+
+    def test_diagnostic_rejects_unbounded_or_success_fields(self):
+        child = assessment_job(self.parent, "initial")
+        base = dict(version=1, league="Covens", status="error",
+                    reason="offline calculation unavailable")
+        for d in (dict(phase=1, code=99, categories=0, category=0, errorLine=0),
+                  dict(phase=2, code=21, categories=7, category=0, errorLine=1000001),
+                  dict(phase=2, code=21, categories=7, category=0, errorLine=0, text="private"),
+                  dict(phase=True, code=1, categories=0, category=0, errorLine=0)):
+            self.result(child, dict(base, workflowDiagnostic=d))
+            with self.subTest(d=d), self.assertRaises(BridgeError):
+                run_child(self.root, self.parent, child, 10, 11)
+        self.result(child, dict(self.base, workflowDiagnostic=dict(
+            phase=2, code=21, categories=7, category=0, errorLine=0)))
+        with self.assertRaises(BridgeError):
+            run_child(self.root, self.parent, child, 10, 11)
+
     def test_empty_workflow_publishes_only_parent(self):
         self.parent["inputs"], self.parent["prices"] = {}, {}
         (self.root / "auto-analysis.enabled").touch()
