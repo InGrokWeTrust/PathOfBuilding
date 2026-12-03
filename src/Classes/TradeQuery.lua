@@ -2447,10 +2447,85 @@ local function bridgeEvaluateReservation(build, reference, evaluate)
 		local result = bridgeGemRankSnapshot(build,output,native,override,reference and reference.native or native)
 		result.native,result.accounting,result.expected = native,accounting,expected
 		result.coverage = bridgeReservationCoverage(native,result.stats)
+		result.hypothetical = override.aiReservationEfficiency ~= nil and 1 or 0
 		return result
 	end)
-	if row then bridgeReservationGate(row.stats,row.accounting,row.coverage,audit) end
+	if row then
+		row.stats.AIReservationPreservationCategories = audit.categories
+		bridgeReservationGate(row.stats,row.accounting,row.coverage,audit)
+	end
 	return row,reason,audit
+end
+
+-- Existing performance weights only. Reservation deltas and hypothetical
+-- modifier sourcing are separate evidence; never invent an acquisition cost.
+local function bridgeRankReservations(reference,candidates)
+	local rows,ids = {reference},{}
+	for _,row in ipairs(candidates) do rows[#rows+1] = row end
+	for _,row in ipairs(rows) do
+		if type(row.id) ~= "string" or row.id == "" or ids[row.id] then return nil,11 end
+		ids[row.id] = true
+	end
+	for _,row in ipairs(rows) do
+		local stats = row.stats
+		local validated = bridgeReservationAll({
+			stats.AIReservationAccountingMet or -1,stats.AIReservationPoolFit or -1,
+			stats.AIReservationCoverageMet or -1,stats.AIReservationCompatibilityMet or -1,
+			stats.AIReservationSustainabilityMet or -1,stats.AIReservationPreservationMet or -1})
+		stats.AIReservationValidationStatus = validated
+		row.score = bridgePassiveScore(reference.nativeOutput,row.nativeOutput)
+		stats.AIReservationScoreKnown = row.score ~= nil and 1 or 0
+		stats.AIReservationWeightedGain = row.score
+		stats.AIReservationHypotheticalModifier = row.hypothetical
+		local count = row.changes
+		if type(count) ~= "number" or count < 0 or count % 1 ~= 0 or
+			(row.hypothetical ~= 0 and row.hypothetical ~= 1) then count = nil
+		else count = count + row.hypothetical end
+		row.reservationChanges = count
+		stats.AIReservationChanges = count
+		stats.AIReservationGainPerChange = row.score and count and count > 0 and row.score/count or nil
+		for _,key in ipairs({"CombinedDPS","TotalEHP","Life","LifeUnreserved","ManaUnreserved"}) do
+			local a,b = bridgeRecoveryNumber(reference.nativeOutput[key]),bridgeRecoveryNumber(row.nativeOutput[key])
+			stats["AIReservationDelta"..key] = a ~= nil and b ~= nil and b-a or nil
+		end
+	end
+	local baselineOK = reference.stats.AIReservationValidationStatus == 1
+		and reference.score ~= nil and math.abs(reference.score) <= 1e-6 and reference.reservationChanges == 0
+	for _,row in ipairs(rows) do
+		local stats = row.stats
+		local eligible = row ~= reference and baselineOK and stats.AIReservationValidationStatus == 1
+			and row.reservationChanges and row.reservationChanges > 0 and row.score and row.score > 1e-6
+		stats.AIReservationScenarioEligible = eligible and 1 or 0
+		-- A hypothetical modifier is useful for sensitivity ranking but is not
+		-- an actionable gem-only recommendation without a verified source.
+		stats.AIReservationRecommendationEligible = eligible and row.hypothetical == 0 and 1 or 0
+	end
+	table.sort(rows,function(a,b)
+		local at,bt = bridgePassiveRankTier(a.stats.AIReservationValidationStatus),bridgePassiveRankTier(b.stats.AIReservationValidationStatus)
+		if at ~= bt then return at > bt end
+		if (a.score ~= nil) ~= (b.score ~= nil) then return a.score ~= nil end
+		if a.score ~= b.score then return a.score > b.score end
+		local ac,bc = a.reservationChanges or math.huge,b.reservationChanges or math.huge
+		if ac ~= bc then return ac < bc end
+		if a == reference or b == reference then return a == reference and b ~= reference end
+		return a.id < b.id
+	end)
+	for i,row in ipairs(rows) do row.stats.AIReservationRank = i end
+	return rows
+end
+
+local function bridgeRankPreservedReservations(build,reference,candidates)
+	if not reference or not reference.expected or reference.stats.AIReservationPreservationMet ~= 1
+		or reference.stats.AIReservationPreservationCategories ~= 7 then
+		return nil,22,{categories=0,category=0,unchanged=0}
+	end
+	return bridgeGuardGemEvaluation(build,reference.expected,function()
+		for _,row in ipairs(candidates) do
+			if row.expected ~= reference.expected or row.stats.AIReservationPreservationMet ~= 1
+				or row.stats.AIReservationPreservationCategories ~= 7 then return nil,22 end
+		end
+		return bridgeRankReservations(reference,candidates)
+	end)
 end
 
 local function bridgeRankPreservedGems(build, reference, candidates)
