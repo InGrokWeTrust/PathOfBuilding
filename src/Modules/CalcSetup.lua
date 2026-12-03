@@ -500,6 +500,17 @@ function calcs.initEnv(build, mode, override, specEnv)
 	if override.aiSkillGroups and mode ~= "CALCULATOR" then
 		error("AI skill groups require CALCULATOR mode")
 	end
+	-- A progression scenario changes only the native player level. Keep
+	-- the configured enemy level and all saved build/configuration state.
+	local playerLevel = build.characterLevel
+	if override.aiCharacterLevel ~= nil then
+		local level = override.aiCharacterLevel
+		assert(mode == "CALCULATOR" and override.aiSkillGroups
+			and type(level) == "number" and level >= build.characterLevel
+			and level <= 100 and level % 1 == 0, "invalid AI character level")
+		playerLevel = level
+		assert(not env or env.player.level == level, "AI level environment mismatch")
+	end
 	local socketGroupList = override.aiSkillGroups or build.skillsTab.socketGroupList
 	local modDB = nil
 	local enemyDB = nil
@@ -531,7 +542,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 		-- Create player/enemy actors
 		env.player = {
 			modDB = env.modDB,
-			level = build.characterLevel,
+			level = playerLevel,
 		}
 		env.modDB.actor = env.player
 		env.enemy = {
@@ -610,7 +621,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 		for _, stat in pairs({"Str","Dex","Int"}) do
 			modDB:NewMod(stat, "BASE", classStats["base_"..stat:lower()], "Base")
 		end
-		modDB.multipliers["Level"] = m_max(1, m_min(100, build.characterLevel))
+		modDB.multipliers["Level"] = m_max(1, m_min(100, playerLevel))
 		calcs.initModDB(env, modDB)
 		modDB:NewMod("Life", "BASE", data.characterConstants["life_per_level"], "Base", { type = "Multiplier", var = "Level", base = 38 })
 		modDB:NewMod("Mana", "BASE", data.characterConstants["mana_per_level"], "Base", { type = "Multiplier", var = "Level", base = 34 })
