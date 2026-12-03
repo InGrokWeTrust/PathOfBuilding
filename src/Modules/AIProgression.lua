@@ -352,4 +352,102 @@ function progression.rankRoadmaps(maxChaos,startLevel,endLevel,actions,states,ro
 	return result
 end
 
+-- Explicit offline request schema and deterministic state enumeration.
+-- Every prefix and retained checkpoint is evaluated at its own level.
+function progression.requestPlan(job)
+	local budget=require("Modules.AIBudget")
+	local function fields(t,keys)
+		if type(t)~="table" then return false end
+		local n=0
+		for k in pairs(t) do if not keys[k] then return false end; n=n+1 end
+		for k in pairs(keys) do if t[k]==nil then return false end; n=n-1 end
+		return n==0
+	end
+	local function array(t,lo,hi)
+		if type(t)~="table" or #t<lo or #t>hi or (getmetatable(t) and getmetatable(t).__jsontype=="object") then return false end
+		local n=0
+		for k in pairs(t) do if not integer(k,1,#t) then return false end; n=n+1 end
+		return n==#t
+	end
+	local function id(v,max)
+		return type(v)=="string" and #v>=1 and #v<=max and v:match("^[A-Za-z0-9_-]+$")
+	end
+	if not fields(job,{version=true,kind=true,id=true,league=true,expectedLevel=true,expectedPointsUsed=true,
+		targetLevel=true,maxChaos=true,actions=true,routes=true}) or job.version~=1 or job.kind~="progression"
+		or not id(job.id,64) or type(job.league)~="string" or #job.league<1 or #job.league>100
+		or not integer(job.expectedLevel,1,99) or not integer(job.targetLevel,job.expectedLevel+1,math.min(100,job.expectedLevel+6))
+		or not integer(job.expectedPointsUsed,0,300) or budget.individual(job.maxChaos,1,"chaos").AIBudgetLimitKnown~=1
+		or not array(job.actions,1,6) or not array(job.routes,1,8) then return nil end
+	local catalog,slots,nodes={}, {}, {}
+	local gemCount,itemCount=0,0
+	for _,a in ipairs(job.actions) do
+		if type(a)~="table" or not id(a.id,32) or a.id=="reference" or catalog[a.id]
+			or not integer(a.earliest,job.expectedLevel+1,job.targetLevel) then return nil end
+		local keys={id=true,kind=true,earliest=true}
+		if a.kind=="item" then
+			keys.slot,keys.currency,keys.itemText,keys.requiredLevel=true,true,true,true
+			if a.currency=="chaos" then keys.amount=true
+			elseif a.currency~="unknown" then return nil end
+			local allowed={Amulet=true,Belt=true,["Ring 1"]=true,["Ring 2"]=true,Helmet=true,Gloves=true,
+				Boots=true,["Body Armour"]=true,["Weapon 1"]=true,["Weapon 2"]=true}
+			if not allowed[a.slot] or slots[a.slot] or itemCount>=3
+				or type(a.itemText)~="string" or #a.itemText<1 or #a.itemText>4096 or a.itemText:find("%z")
+				or not integer(a.requiredLevel,0,100) then return nil end
+			if a.currency=="chaos" and (not budget.units(a.amount) or a.amount<=0) then return nil end
+			slots[a.slot]=true; itemCount=itemCount+1
+		elseif a.kind=="passive" then
+			keys.nodeId=true
+			if not integer(a.nodeId,1,2147483647) or nodes[a.nodeId] then return nil end
+			nodes[a.nodeId]=true
+		elseif a.kind=="natural_gem" then
+			keys.groupIndex,keys.gemIndex,keys.expectedGemId,keys.level,keys.quality=true,true,true,true,true
+			if gemCount~=0 or not integer(a.groupIndex,1,100) or not integer(a.gemIndex,1,20)
+				or type(a.expectedGemId)~="string" or #a.expectedGemId<1 or #a.expectedGemId>128
+				or not a.expectedGemId:match("^[A-Za-z0-9_ /%-]+$")
+				or not integer(a.level,1,100) or not integer(a.quality,0,20) then return nil end
+			gemCount=1
+		else return nil end
+		if not fields(a,keys) then return nil end
+		catalog[a.id]=a
+	end
+	local plan,seen,routeIds,used={},{},{reference=true},{}
+	local function add(level,selected)
+		local ids={}
+		for name in pairs(selected) do ids[#ids+1]=name end
+		table.sort(ids)
+		local key=#ids==0 and "reference" or table.concat(ids,"+")
+		local index=level..":"..key
+		if not seen[index] then
+			seen[index]=true
+			plan[#plan+1]={level=level,key=key,ids=ids}
+		end
+	end
+	for level=job.expectedLevel+1,job.targetLevel do add(level,{}) end
+	for _,route in ipairs(job.routes) do
+		if not fields(route,{id=true,checkpoints=true}) or not id(route.id,32) or routeIds[route.id]
+			or not array(route.checkpoints,job.targetLevel-job.expectedLevel,job.targetLevel-job.expectedLevel) then return nil end
+		routeIds[route.id]=true
+		local selected={}
+		for i,c in ipairs(route.checkpoints) do
+			local level=job.expectedLevel+i
+			if not fields(c,{level=true,actions=true}) or c.level~=level or not array(c.actions,0,6) then return nil end
+			add(level,selected)
+			for _,name in ipairs(c.actions) do
+				if type(name)~="string" or not catalog[name] or selected[name] then return nil end
+				selected[name],used[name]=true,true
+				add(level,selected)
+			end
+		end
+	end
+	for name in pairs(catalog) do if not used[name] then return nil end end
+	if #plan>24 then return nil end
+	table.sort(plan,function(a,b)
+		if a.level~=b.level then return a.level<b.level end
+		if a.key=="reference" then return b.key~="reference" end
+		if b.key=="reference" then return false end
+		return a.key<b.key
+	end)
+	return plan,catalog
+end
+
 return progression
