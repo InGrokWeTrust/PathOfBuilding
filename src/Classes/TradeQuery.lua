@@ -6303,6 +6303,8 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				end
 				local exact = account(1,0.1,0.2,0.7)
 				check(exact and exact.totalUnits == 1000000 and exact.remainingUnits == 0 and exact.affordable)
+				local binaryBoundary = account(1,0.33,0.56,0.11)
+				check(binaryBoundary and binaryBoundary.totalUnits == 1000000 and binaryBoundary.affordable)
 				local reverse = account(1,0.7,0.2,0.1)
 				check(reverse and reverse.totalUnits == 1000000 and reverse.affordable)
 				local over = account(1,0.1,0.2,0.700001)
@@ -6335,12 +6337,17 @@ function TradeQueryClass:PollAIBuildAnalysis()
 							{slot="Ring 1",amount=0.2,itemText="fixture"},{slot="Belt",amount=last,itemText="fixture"}}}}}
 				end
 				check(bridgeCombinationRequestValid(requestFor(0.7)))
+				local boundaryRequest = requestFor(0.11)
+				boundaryRequest.combinations[1].items[1].amount = 0.33
+				boundaryRequest.combinations[1].items[2].amount = 0.56
+				check(bridgeCombinationRequestValid(boundaryRequest))
 				check(not bridgeCombinationRequestValid(requestFor(0.700001)))
 				check(not bridgeCombinationRequestValid(requestFor(0.6999999)))
 				return {checked=checked,passed=passed}
 			end)
 			stats.AICurrencyBudgetPreservationCategories = audit.categories
 			stats.AICurrencyBudgetPreservationMet = audit.unchanged
+			assert(audit.categories == 7 and audit.unchanged == 1, "currency fixture preservation unverified")
 			if result then
 				stats.AICurrencyBudgetChecks,stats.AICurrencyBudgetPassed = result.checked,result.passed
 				stats.AICurrencyBudgetTest = result.checked == result.passed and audit.categories == 7 and audit.unchanged == 1 and 1 or 0
