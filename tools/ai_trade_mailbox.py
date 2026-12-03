@@ -817,6 +817,9 @@ def validate_progression_report(report, job):
 
 
 def validate_request(job, league, level, budget):
+    if isinstance(job, dict) and job.get("kind") == "assessment":
+        from ai_build_assessment import validate_request as validate_assessment
+        return validate_assessment(job, league, level)
     if isinstance(job, dict) and job.get("kind") == "progression":
         return validate_progression_request(job, league, level, budget)
     if isinstance(job, dict) and job.get("kind") == "budget":
@@ -1404,6 +1407,9 @@ def validate_reservation_report(report, job):
 
 
 def validate_report(report, job):
+    if job.get("kind") == "assessment":
+        from ai_build_assessment import validate_report as validate_assessment
+        return validate_assessment(report, job)
     if job.get("kind") == "progression":
         return validate_progression_report(report, job)
     if job.get("kind") == "budget":
@@ -1500,7 +1506,7 @@ def cycle(root, args):
         from ai_trade_transport import trade_cycle
         return trade_cycle(root, args, branch, job)
     job = validate_request(job, args.league, args.level, args.max_chaos)
-    analysis = job.get("kind") in {"analysis", "combination", "passive", "gem", "reservation", "budget", "progression"}
+    analysis = job.get("kind") in {"analysis", "combination", "passive", "gem", "reservation", "budget", "progression", "assessment"}
     filename = "result-" + job["id"] + ".json"
     remote_path = "results/" + filename
     if read_remote(remote_path, branch, MAX_REPORT) is not None:
