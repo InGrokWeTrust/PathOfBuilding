@@ -63,7 +63,7 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	main:DrawBackground(viewPort)
 	-- On very narrow viewports show a safe compact notice rather than
 	-- overlapping buttons or clipping the native sidebar.
-	local wide = self.width >= 380 and self.height >= 330
+	local wide = self.width >= 520 and self.height >= 360
 	for _, panel in ipairs(panels) do
 		self.controls["panel_"..panel.id].shown = wide
 	end
