@@ -1864,6 +1864,23 @@ local function bridgePassiveSnapshot(build, output, native, override)
 			end
 		end
 	end
+	-- Detached group objects deliberately have different identities. Match
+	-- each clone to its original configured position, never by skill name.
+	local groupOrigins={}
+	if native and native.skillGroups then
+		local original=build.skillsTab.socketGroupList
+		for i,group in ipairs(native.skillGroups) do
+			local source=original[i]
+			if source and #group.gemList==#source.gemList then
+				groupOrigins[group]=source
+			end
+		end
+	end
+	local function sameGroup(old,new)
+		if not native or not native.skillGroups then return old==new end
+		if old==nil or new==nil then return old==nil and new==nil end
+		return groupOrigins[new]==old
+	end
 	local function skillId(skill)
 		return skill and skill.activeEffect and skill.activeEffect.grantedEffect
 			and skill.activeEffect.grantedEffect.id
@@ -1872,7 +1889,7 @@ local function bridgePassiveSnapshot(build, output, native, override)
 		return skill and skill.skillFlags and not skill.skillFlags.disable
 	end
 	if previous and native and skillId(previous.mainSkill) and skillId(native.mainSkill) then
-		stats.AIPassiveMainSkillMet = (previous.mainSkill.socketGroup == native.mainSkill.socketGroup
+		stats.AIPassiveMainSkillMet = (sameGroup(previous.mainSkill.socketGroup,native.mainSkill.socketGroup)
 			and skillId(previous.mainSkill) == skillId(native.mainSkill) and enabled(native.mainSkill)) and 1 or 0
 	end
 	if previous and native and type(previous.activeSkillList) == "table" and type(native.activeSkills) == "table" then
@@ -1886,7 +1903,7 @@ local function bridgePassiveSnapshot(build, output, native, override)
 				else
 					local found
 					for i, candidate in ipairs(native.activeSkills) do
-						if not matched[i] and enabled(candidate) and old.socketGroup == candidate.socketGroup
+						if not matched[i] and enabled(candidate) and sameGroup(old.socketGroup,candidate.socketGroup)
 							and skillId(old) == skillId(candidate) then found = i; break end
 					end
 					if found then matched[found] = true else missing = missing + 1 end
@@ -1901,6 +1918,12 @@ local function bridgePassiveSnapshot(build, output, native, override)
 	stats.AIPassiveMainLifeAffordable = -1
 	if lifeCost == 0 then stats.AIPassiveMainLifeAffordable = 1
 	elseif lifeCost and lifeCost > 0 and lifePool then stats.AIPassiveMainLifeAffordable = lifePool > lifeCost and 1 or 0 end
+	-- Reference evidence formerly used the live groups during resource probes.
+	-- That can update displayGemList and other derived skill fields in
+	-- CALCULATOR mode. Candidates already carry their own detached override.
+	if not override or not override.aiSkillGroups then
+		override=build.calcsTab.calcs.getAIPassiveReferenceOverride(build)
+	end
 	bridgeResourceProbe(build, override, output, stats)
 	bridgeRecoverySnapshot(output, stats)
 	stats.AIPassiveCompatibility = bridgePassiveCompatibility(stats)
@@ -5899,7 +5922,17 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			bridgeProcessCombinationRequest(build, output, request, report)
 			return
 		elseif request.kind == "passive" then
-			bridgeProcessPassiveRequest(build, output, request, report)
+			-- Apply the complete seven-category audit even to a rejected
+			-- candidate or reference-only batch, not merely tree allocation.
+			local processed,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+				bridgeProcessPassiveRequest(build,output,request,report)
+				return true
+			end,self.AIProgressionPreservationSnapshot)
+			if request.id:match("^wf%-") and (not processed or audit.categories~=7 or audit.unchanged~=1) then
+				report.workflowDiagnostic={phase=2,code=reason or 99,categories=audit.categories or 0,
+					category=audit.category or 0,errorLine=audit.errorLine or 0}
+			end
+			assert(processed and audit.categories==7 and audit.unchanged==1,"passive batch preservation unavailable")
 			return
 		elseif request.kind == "gem" then
 			bridgeProcessGemRequest(build, output, request, report)
