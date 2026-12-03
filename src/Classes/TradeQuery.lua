@@ -3640,6 +3640,161 @@ function TradeQueryClass.AIProgressionPreservationSnapshot(target)
 	return snapshot
 end
 
+-- Current-level, independent equipment alternatives. Accept only the narrow
+-- calculation projection of listing evidence; never claim market provenance.
+-- Production transport and approval consumption are separate boundaries.
+function TradeQueryClass:AIEvaluateTradeEquipment(build,slot,expectedLevel,maxLevel,maxChaos,candidates)
+	local budget = require("Modules.AIBudget")
+	local progression = require("Modules.AIProgression")
+	local snapshot = self.AIProgressionPreservationSnapshot
+	local function integer(v,lo,hi)
+		return type(v) == "number" and v >= lo and v <= hi and v % 1 == 0
+	end
+	local function array() return setmetatable({},{__jsontype="array"}) end
+	local payload,reason,audit = bridgeGuardGemEvaluation(build,nil,function()
+		if type(slot) ~= "string" or not bridgeSlots[slot]
+			or not integer(expectedLevel,1,100) or build.characterLevel ~= expectedLevel
+			or not integer(maxLevel,1,expectedLevel) or not integer(maxChaos,1,10)
+			or not bridgeArraySize(candidates,0,10) then return nil,12 end
+		local tab = build.itemsTab
+		-- Initial scope excludes swap weapons and all equipped unique/relic slots.
+		if slot == "Weapon 2" and tab.activeItemSet.useSecondWeaponSet then return nil,31 end
+		local control = tab.slots[slot]
+		local original = control and tab.items[control.selItemId]
+		if not original or not original.base or original.isUnique
+			or original.rarity == "UNIQUE" or original.rarity == "RELIC" then return nil,31 end
+		local seen = {}
+		for _,entry in ipairs(candidates) do
+			if not bridgeExactFields(entry,{id=true,itemText=true,amount=true})
+				or type(entry.id) ~= "string" or #entry.id < 1 or #entry.id > 64
+				or not entry.id:match("^[%w_-]+$") or entry.id == "reference" or seen[entry.id]
+				or type(entry.itemText) ~= "string" or #entry.itemText < 1 or #entry.itemText > 4096
+				or entry.itemText:find("%z")
+				or budget.individual(maxChaos,entry.amount,"chaos").AIBudgetAffordable ~= 1 then return nil,13 end
+			seen[entry.id] = true
+		end
+		local expected = snapshot(build)
+		local reference,why,refAudit = bridgeGuardGemEvaluation(build,expected,function()
+			local _,base = build.calcsTab:GetMiscCalculator()
+			local out,native,override = build.calcsTab.calcs.getAIProgressionLevelOutput(build,expectedLevel)
+			if not out or type(base) ~= "table" then return nil,32 end
+			local score = bridgePassiveScore(base,out)
+			local match = progression.reference(base,out,score)
+			if match.AIProgressionReferenceMet ~= 1 or native.effectiveItems[slot] ~= original then return nil,32 end
+			local row = bridgeGemRankSnapshot(build,out,native,override,native)
+			row.native,row.score = native,score
+			return row
+		end,snapshot)
+		if not reference or refAudit.categories ~= 7 or refAudit.unchanged ~= 1 then return nil,why or 20 end
+		local function metrics(output)
+			local stats = {}
+			for _,key in ipairs({"CombinedDPS","TotalEHP","Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved"}) do
+				stats[key] = bridgeRecoveryNumber(output[key])
+				if stats[key] == nil then return nil end
+			end
+			return stats
+		end
+		local baseStats = metrics(reference.nativeOutput)
+		if not baseStats then return nil,34 end
+		local result = {reference=baseStats,rows=array(),preservation=7}
+		local rawOriginal = original:BuildRaw()
+		for _,entry in ipairs(candidates) do
+			local row,code,rowAudit = bridgeGuardGemEvaluation(build,expected,function()
+				local item = new("Item"):Item(entry.itemText)
+				if not item or not item.base or item.corrupted or item.mirrored then return nil,33 end
+				local replacement = {[slot]=item}
+				local sockets = {[slot]=(entry.itemText:match("^Sockets:") or entry.itemText:match("\nSockets:")) ~= nil}
+				local candidate = bridgeEvaluateCombination(build,reference.nativeOutput,replacement,sockets,entry.amount,nil,true,expectedLevel)
+				if not candidate then return nil,34 end
+				local native = candidate.budgetNative
+				if not native or native.playerLevel ~= expectedLevel
+					or native.enemyLevel ~= reference.native.enemyLevel or native.extraPoints ~= reference.native.extraPoints
+					or native.effectiveItems[slot] ~= item or native.skillGroups == build.skillsTab.socketGroupList
+					or not native.override or native.override.aiSkillGroups ~= native.skillGroups then return nil,35 end
+				for other,old in pairs(reference.native.effectiveItems) do
+					if other ~= slot and native.effectiveItems[other] ~= old then return nil,35 end
+				end
+				for other,effective in pairs(native.effectiveItems) do
+					if other ~= slot and reference.native.effectiveItems[other] ~= effective then return nil,35 end
+				end
+				local stats = metrics(candidate.nativeOutput)
+				local score = bridgePassiveScore(reference.nativeOutput,candidate.nativeOutput)
+				if not stats or score == nil then return nil,34 end
+				local required = item.requirements and item.requirements.level
+				local declared = tonumber(entry.itemText:match("\nLevelReq: (%d+)")
+					or entry.itemText:match("\nRequires Level: (%d+)") or entry.itemText:match("\nLevel: (%d+)"))
+				local levelGate = progression.equipmentLevel(item,maxLevel,declared ~= nil and declared == required)
+				-- Native no-op comparison, not a claim of upgrade eligibility.
+				return {id=entry.id,available=1,score=score,stats=stats,levelGate=levelGate,
+					requiredLevel=bridgeRecoveryNumber(required),sameItem=item:BuildRaw()==rawOriginal and 1 or 0,
+					marketConfirmed=0,recommendationEligible=0}
+			end,snapshot)
+			if rowAudit.categories ~= 7 or rowAudit.unchanged ~= 1 or not row and code == 21 then return nil,code or 20 end
+			row = row or {id=entry.id,available=0,reason=code or 99,marketConfirmed=0,recommendationEligible=0}
+			row.preservation = rowAudit.categories
+			result.rows[#result.rows+1] = row
+		end
+		return result
+	end,snapshot)
+	if not payload or audit.categories ~= 7 or audit.unchanged ~= 1 then return nil,reason or 20 end
+	return payload
+end
+
+-- A small native fixture exercises the actual adapter at the saved level.
+-- Copies of equipped items are synthetic, not observed listings or offers.
+function TradeQueryClass:RunAITradeEquipmentFixture(build,request,report)
+	local snapshot = self.AIProgressionPreservationSnapshot
+	local payload,reason,audit = bridgeGuardGemEvaluation(build,nil,function()
+		local tab = build.itemsTab
+		local control = tab.slots.Amulet
+		local original = control and tab.items[control.selItemId]
+		if not original or original.rarity ~= "RARE" then return nil,31 end
+		local raw = original:BuildRaw()
+		local level = build.characterLevel
+		local high,count = raw:gsub("\nLevelReq: [^\n\r]+","\nLevelReq: "..(level+1))
+		if count ~= 1 or level >= 100 then return nil,32 end
+		local rows = {{id="same",itemText=raw,amount=1},
+			{id="enhanced",itemText=raw.."\n+100 to maximum Life",amount=1},
+			{id="locked",itemText=high,amount=1}}
+		local result,why = self:AIEvaluateTradeEquipment(build,"Amulet",level,level,10,rows)
+		if not result then return nil,why end
+		local stats = {}
+		-- The detached baseline is authoritative for these fixture metrics.
+		for key,value in pairs(result.reference) do stats[key] = value end
+		stats.CharacterLevel = level
+		local checks,passed = 0,0
+		local function check(value)
+			checks = checks+1
+			if value then passed=passed+1 end
+		end
+		check(#result.rows == 3 and result.preservation == 7)
+		for i,row in ipairs(result.rows) do
+			check(row.id == rows[i].id and row.available == 1)
+			check(row.preservation == 7 and row.marketConfirmed == 0 and row.recommendationEligible == 0)
+			local prefix = "AITradeEquipmentRow"..i
+			stats[prefix.."Available"],stats[prefix.."Preservation"] = row.available,row.preservation
+			stats[prefix.."Reason"] = row.reason
+			if row.available == 1 then
+				stats[prefix.."Score"],stats[prefix.."LevelGate"] = row.score,row.levelGate
+				stats[prefix.."RequiredLevel"] = row.requiredLevel
+				for key,value in pairs(row.stats) do stats[prefix..key] = value end
+				if i == 1 then
+					check(math.abs(row.score) <= 1e-6 and row.sameItem == 1)
+					check(require("Modules.AIProgression").reference(result.reference,row.stats,row.score).AIProgressionReferenceMet == 1)
+				elseif i == 2 then check(row.score > 1e-6 and row.stats.Life > result.reference.Life and row.levelGate == 1)
+				elseif i == 3 then check(row.levelGate == 0) end
+			end
+		end
+		stats.AITradeEquipmentChecks,stats.AITradeEquipmentPassed,stats.AITradeEquipmentFailed = checks,passed,checks-passed
+		stats.AITradeEquipmentTest = checks == passed and 1 or 0
+		return stats
+	end,snapshot)
+	assert(payload and audit.categories==7 and audit.unchanged==1,"trade equipment fixture unavailable: "..tostring(reason))
+	payload.AITradeEquipmentPreservationCategories = audit.categories
+	payload.AITradeEquipmentPreservationMet = audit.unchanged
+	report.baseline = payload
+end
+
 -- Future equipment progression: isolated native item scenarios, no prices
 -- or trade lookup. Use the strengthened equipment/tree/skill audit.
 function TradeQueryClass:RunAIEquipmentProgressionFixture(build, request, report)
@@ -5380,6 +5535,8 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	local success, calcError
 	if request.kind == "progression" then
 		success, calcError = pcall(self.RunAIProgressionRequest,self,build,request,report)
+	elseif request.kind == "analysis" and request.id == "jug-trade-equipment-native-20261203-01" then
+		success, calcError = pcall(self.RunAITradeEquipmentFixture,self,build,request,report)
 	elseif request.kind == "analysis" and request.id == "jug-progression-roadmap-20261203-01" then
 		success, calcError = pcall(self.RunAIRoadmapProgressionFixture,self,build,request,report)
 	elseif request.kind == "analysis" and request.id == "jug-progression-combined-20261203-01" then
