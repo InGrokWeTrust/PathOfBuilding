@@ -5763,7 +5763,8 @@ end
 -- of slot-control copies. Do not remove the slot, selected item, activation,
 -- item/set data, socket contents or other categories from the comparison.
 -- Within a native transaction the original unprojected audit still applies.
-function TradeQueryClass.AIWorkflowFrameSnapshot(snapshot,slots)
+function TradeQueryClass.AIWorkflowFrameSnapshot(snapshot,slots,skillSets,activeGroups,revision)
+	assert(type(revision)=="number","workflow output revision unavailable")
 	local projected={}
 	for key,value in pairs(snapshot) do projected[key]=value end
 	projected.objects={}
@@ -5784,46 +5785,134 @@ function TradeQueryClass.AIWorkflowFrameSnapshot(snapshot,slots)
 		end
 		projected.objects.equipment[control]=copy
 	end
+	-- Native calculator/tooltip work may replace derived skill display
+	-- instances between frames. Keep every configured group, gem, set and
+	-- list identity and all their other fields, including gem IDs and levels.
+	local groups,gems,protected,derived={},{},{},{}
+	local function protectGroups(list)
+		if not list then return end
+		protected[list]=true
+		for _,group in ipairs(list) do
+			groups[group],protected[group],protected[group.gemList]=true,true,true
+			for _,gem in ipairs(group.gemList) do gems[gem],protected[gem]=true,true end
+			local fields=assert(snapshot.objects.skills[group],"workflow group snapshot unavailable")
+			for _,key in ipairs({"displayGemList","displaySkillList","displaySkillListCalcs"}) do
+				local display=fields[key]
+				if type(display)=="table" then
+					derived[display]=true
+					local displayFields=snapshot.objects.skills[display] or {}
+					for _,value in pairs(displayFields) do
+						if type(value)=="table" then derived[value]=true end
+					end
+				end
+			end
+		end
+	end
+	protected[skillSets]=true
+	for _,set in pairs(skillSets) do
+		protected[set]=true
+		protectGroups(set.socketGroupList)
+	end
+	protectGroups(activeGroups)
+	local groupDisplay={displayGemList=true,displaySkillList=true,displaySkillListCalcs=true,displayLabel=true}
+	local gemDisplay={displayEffect=true,supportEffect=true,matchesSocket=true}
+	projected.objects.skills={}
+	for object,fields in pairs(snapshot.objects.skills or {}) do
+		if not derived[object] or protected[object] then
+			local omit=groups[object] and groupDisplay or gems[object] and gemDisplay
+			if omit then
+				local copy={}
+				for key,value in pairs(fields) do if not omit[key] then copy[key]=value end end
+				projected.objects.skills[object]=copy
+			else
+				projected.objects.skills[object]=fields
+			end
+		end
+	end
+	-- Frame-local caches/derived native active skill objects are not saved
+	-- build inputs. Keep calculator identity, all existing scalar main output,
+	-- the complete input tree, character level and rebuild revision. Exact
+	-- native reassessments still compare the original baseline after each task.
+	projected.calculation={}
+	for key,value in pairs(snapshot.calculation) do
+		if not key:match("^cache:") and not key:match("^gemAudit:cache:") then
+			projected.calculation[key]=value
+		end
+	end
+	projected.calculation["workflow:outputRevision"]=revision
+	projected.objects.calculation={}
+	local input=snapshot.calculation["budgetAudit:input"]
+	local source=snapshot.objects.calculation or {}
+	if input then
+		local fields=assert(source[input],"workflow calculator input unavailable")
+		projected.objects.calculation[input]=fields
+		for _,value in pairs(fields) do
+			if type(value)=="table" then
+				projected.objects.calculation[value]=assert(source[value],"workflow nested input unavailable")
+			end
+		end
+	end
 	return projected
 end
 
--- Disposable regression: rendering/search changes are accepted across
--- frames but still fail the full audit. Real equipment changes fail both.
+-- Disposable regression checks both audits without touching the live build.
 function TradeQueryClass.AIWorkflowFrameFixture()
-	local slot={}
-	local item={}
+	local slot,item,group,gem,list,sets,input={},{},{},{},{},{},{}
+	group.gemList={gem}
+	list[1]=group
+	local display,displayEntry,cache,computed={},{},{},{}
 	local function sample()
-		return {tree={},paths={},selections={},equipment={selected=1},skills={},config={},calculation={},
+		return {tree={},paths={},selections={},equipment={selected=1},skills={},config={},
+			calculation={["budgetAudit:input"]=input,["cache:CALCULATOR"]=cache,["output:Life"]=100},
 			objects={equipment={[slot]={selItemId=1,active=true,nodeId=12,weaponSet=1,dropHeight=20,
-				dropUp=false,searchTerm="",searchInfos={}},[item]={raw="fixture",variant=1}}}}
+				dropUp=false,searchTerm=""},[item]={raw="fixture",variant=1}},
+				skills={[group]={gemList=group.gemList,displayGemList=display,mainActiveSkill=1},
+					[gem]={gemId="fixture",level=18,quality=0,enabled=true,displayEffect=displayEntry},
+					[display]={[1]=displayEntry},[displayEntry]={text="derived"}},
+				calculation={[input]={skill=1},[computed]={derived=1}}}}
 	end
 	local a,b=sample(),sample()
-	-- Use identical UI references before simulating a frame update.
-	b.objects.equipment[slot].searchInfos=a.objects.equipment[slot].searchInfos
 	if not bridgeGemPreservationCompare(a,b) then return false end
 	b.objects.equipment[slot].dropHeight=40
-	b.objects.equipment[slot].dropUp=true
 	b.objects.equipment[slot].searchTerm="fixture"
-	b.objects.equipment[slot].searchInfos={}
+	b.objects.skills[displayEntry].text="redrawn"
+	b.objects.skills[gem].displayEffect={}
+	b.calculation["cache:CALCULATOR"]={}
+	b.objects.calculation[computed].derived=2
 	if bridgeGemPreservationCompare(a,b) then return false end
-	local pa=TradeQueryClass.AIWorkflowFrameSnapshot(a,{slot})
-	local function matches()
-		return bridgeGemPreservationCompare(pa,TradeQueryClass.AIWorkflowFrameSnapshot(b,{slot}))
+	local pa=TradeQueryClass.AIWorkflowFrameSnapshot(a,{slot},sets,list,1)
+	local function matches(revision)
+		return bridgeGemPreservationCompare(pa,TradeQueryClass.AIWorkflowFrameSnapshot(b,{slot},sets,list,revision or 1))
 	end
-	if not matches() or a.objects.equipment[slot].dropHeight~=20 then return false end
+	if not matches() or matches(2) or a.objects.equipment[slot].dropHeight~=20 then return false end
 	for _,key in ipairs({"selItemId","active","nodeId","weaponSet"}) do
 		local saved=b.objects.equipment[slot][key]
 		b.objects.equipment[slot][key]=nil
 		if matches() then return false end
 		b.objects.equipment[slot][key]=saved
 	end
+	for _,key in ipairs({"gemId","level","quality","enabled"}) do
+		local saved=b.objects.skills[gem][key]
+		b.objects.skills[gem][key]=nil
+		if matches() then return false end
+		b.objects.skills[gem][key]=saved
+	end
+	b.objects.skills[group].mainActiveSkill=2
+	if matches() then return false end
+	b.objects.skills[group].mainActiveSkill=1
 	b.objects.equipment[item].raw="changed fixture"
 	if matches() then return false end
 	b.objects.equipment[item].raw="fixture"
-	b.equipment.selected=2
+	b.objects.calculation[input].skill=2
 	if matches() then return false end
-	b.equipment.selected=1
-	b.skills.changed=true
+	b.objects.calculation[input].skill=1
+	b.calculation["output:Life"]=101
+	if matches() then return false end
+	b.calculation["output:Life"]=100
+	b.config.changed=true
+	if matches() then return false end
+	b.config.changed=nil
+	b.tree.changed=true
 	return not matches()
 end
 
@@ -5857,7 +5946,8 @@ function TradeQueryClass:AIWorkflowContextValid(dir,request,build,now,before)
 		if not fixtureOK or not passed then return false,5 end
 		local captured,snapshot=pcall(self.AIProgressionPreservationSnapshot,build)
 		if not captured then return false,5 end
-		local projected,frame=pcall(self.AIWorkflowFrameSnapshot,snapshot,build.itemsTab.slots)
+		local projected,frame=pcall(self.AIWorkflowFrameSnapshot,snapshot,build.itemsTab.slots,
+			build.skillsTab.skillSets,build.skillsTab.socketGroupList,build.outputRevision)
 		if not projected then return false,5 end
 		self.aiWorkflowContext={parentId=marker.parentId,build=build,snapshot=frame}
 		return true
@@ -5868,7 +5958,8 @@ function TradeQueryClass:AIWorkflowContextValid(dir,request,build,now,before)
 	if not captured then return false,5 end
 	local compared,same,count,category
 	if before then
-		local projected,frame=pcall(self.AIWorkflowFrameSnapshot,snapshot,build.itemsTab.slots)
+		local projected,frame=pcall(self.AIWorkflowFrameSnapshot,snapshot,build.itemsTab.slots,
+			build.skillsTab.skillSets,build.skillsTab.socketGroupList,build.outputRevision)
 		if not projected then return false,5 end
 		compared,same,count,category=pcall(bridgeGemPreservationCompare,context.snapshot,frame)
 		if not compared then return false,7 end
