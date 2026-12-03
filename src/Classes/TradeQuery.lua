@@ -5762,6 +5762,56 @@ function TradeQueryClass:AIGetEquipmentView(build)
 	return view
 end
 
+-- Passive UI evidence comes only from the fully guarded native mailbox batch.
+-- Retain proposed node identities separately from actual evaluated outcomes.
+function TradeQueryClass:AIStorePassiveResult(build,request,report)
+	local view={build=build,revision=build.outputRevision,output=build.calcsTab.mainOutput,
+		spec=build.spec,level=build.characterLevel,id=request.id,status=report.status,
+		confirmedFree=request.confirmedFree,refundBudget=request.refundBudget,rows={},changes={}}
+	local function names(ids)
+		local result={}
+		for _,id in ipairs(ids) do
+			local node=build.spec.nodes[id]
+			local name=node and (node.dn or node.name)
+			result[#result+1]={id=id,name=type(name)=="string" and name or nil}
+		end
+		return result
+	end
+	for _,row in ipairs(request.candidates) do
+		view.changes[row.id]={add=names(row.add),remove=names(row.remove)}
+	end
+	if report.status=="ok" then
+		local s=report.baseline
+		if type(s)=="table" and s.AIPassivePreservationCategories==7
+			and s.CharacterLevel==build.characterLevel and type(report.candidates)=="table"
+			and #report.candidates==#request.candidates+1 then
+			view.reference=s
+			view.rows=report.candidates
+			view.preservation=7
+		else view.status="error" end
+	end
+	self.aiPassiveResult=view
+end
+
+function TradeQueryClass:AIGetPassiveView(build)
+	local view={state="not_evaluated"}
+	if self.itemsTab.build~=build or not build.spec or not build.calcsTab or build.buildFlag then
+		view.state="unavailable"; return view
+	end
+	view.used=build.spec:CountAllocNodes()
+	view.ceiling=build:GetAIPassivePointCeiling()
+	local result=self.aiPassiveResult
+	if result then
+		if result.build~=build or result.spec~=build.spec or result.revision~=build.outputRevision
+			or result.level~=build.characterLevel or result.output~=build.calcsTab.mainOutput
+			or (result.reference and result.reference.AIPassivePointsUsed~=view.used) then
+			view.state="stale"
+		elseif result.status~="ok" then view.state="failed"
+		else view.state="current"; view.result=result end
+	end
+	return view
+end
+
 function TradeQueryClass:AIGetDashboardSnapshot(build)
 	if self.itemsTab.build~=build or build.buildFlag or not build.calcsTab
 		or type(build.calcsTab.mainOutput)~="table" then return nil end
@@ -10181,6 +10231,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	end
 	if request.kind == "assessment" then self:AIStoreDashboardAssessment(build,report) end
 	if request.kind=="trade_search" or request.kind=="budget" then self:AIStoreEquipmentResult(build,request,report,manualBatch) end
+	if request.kind=="passive" then self:AIStorePassiveResult(build,request,report) end
 	local encodedOk, encoded = pcall(dkjson.encode, report, { indent = true })
 	if not encodedOk or type(encoded) ~= "string" then state("Encoding error: " .. tostring(encoded)); return end
 	local result = io.open(path .. ".tmp", "w")
