@@ -456,8 +456,10 @@ def validate_budget_report(report, job):
                     "AIGemResourceActivationMet", "AIGemResourceReservationMet",
                     "AIResourceManaComplete", "AIResourceLifeComplete"}
                 require(all(type(stats[k]) is int and stats[k] in (-1, 0, 1) for k in flags & set(stats))
-                        and all(type(stats[k]) is int and 0 <= stats[k] <= 24 for k in
-                                {"AIResourceSkillCount", "AIResourceCalculatedCount"} & set(stats))
+                        and ("AIResourceSkillCount" not in stats or type(stats["AIResourceSkillCount"]) is int
+                             and 0 <= stats["AIResourceSkillCount"] <= 10000)
+                        and ("AIResourceCalculatedCount" not in stats or type(stats["AIResourceCalculatedCount"]) is int
+                             and 0 <= stats["AIResourceCalculatedCount"] <= 24)
                         and stats.get("AIBudgetPreservationMet") == 1 and stats.get("AIBudgetAffordable") == 1
                         and stats.get("AIBudgetReferenceMet") == reference
                         and stats.get("AIBudgetScoreKnown") in (0, 1))
@@ -482,7 +484,7 @@ def validate_budget_report(report, job):
             resource = budget_evidence([stats.get("AIGemResourceActivationMet"),
                 stats.get("AIGemResourceReservationMet"), stress,
                 -1 if life_burst is None else 0 if life_burst <= 0 else 1,
-                1 if count is not None and count > 0 and count == stats.get("AIResourceCalculatedCount") else -1])
+                1 if count is not None and 0 < count <= 24 and count == stats.get("AIResourceCalculatedCount") else -1])
             if "stats" in row:
                 require(stats.get("AIGemResourceStatus", -1) == resource)
             validation = budget_evidence([compat, resource, 1 if gain is not None else -1,
