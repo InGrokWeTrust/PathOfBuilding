@@ -1,6 +1,10 @@
 """Offline, request-scoped progression error diagnostics."""
 import copy
 import unittest
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import ai_trade_mailbox as mailbox
 
@@ -264,6 +268,31 @@ class ProgressionIntegrationTests(unittest.TestCase):
         bad["states"].pop()
         with self.assertRaises(mailbox.BridgeError):
             mailbox.validate_report(bad, job)
+
+    def test_state_limit(self):
+        job = roadmap_job()
+        job["targetLevel"] = 84
+        job["actions"] = [{"id": "p" + str(i), "kind": "passive", "nodeId": i, "earliest": 79}
+                          for i in range(1, 7)]
+        job["routes"] = [{"id": "r" + str(i), "checkpoints": [
+            {"level": n, "actions": ["p" + str(i)] if n == 79 else []}
+            for n in range(79, 85)]} for i in range(1, 7)]
+        with self.assertRaises(mailbox.BridgeError):
+            mailbox.validate_request(job, "Covens", 100, 100)
+
+    def test_offline_opt_in_and_staging(self):
+        job = roadmap_job()
+        args = SimpleNamespace(league="Covens", level=100, max_chaos=1)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.object(mailbox, "verify_private", return_value="main"), \
+                    patch.object(mailbox, "read_remote", side_effect=lambda path, branch, limit: job if path == "request.json" else None):
+                self.assertIn("Offline analysis paused", mailbox.cycle(root, args))
+                self.assertFalse((root / "request.json").exists())
+                (root / "auto-analysis.enabled").touch()
+                self.assertIn("New offline analysis staged", mailbox.cycle(root, args))
+                self.assertEqual(mailbox.read_local(root / "request.json", mailbox.MAX_REQUEST), job)
+                self.assertIn("Offline analysis ready", mailbox.cycle(root, args))
 
     def test_error_has_no_character_data(self):
         job = roadmap_job()
