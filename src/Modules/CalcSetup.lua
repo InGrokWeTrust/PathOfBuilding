@@ -248,13 +248,24 @@ function calcs.buildModListForNode(env, node, reuse)
 		end
 	end
 
-	node.grantedSkills = wipeTable(node.grantedSkills)
+	-- Future-level scenarios can include previously unallocated canonical
+	-- nodes. Never write their generated skill metadata into the saved tree.
+	-- Key by node identity, so granted/overridden nodes with matching IDs
+	-- retain the same semantics as the original node-local lists.
+	local grantedSkills
+	if env.aiNodeGrantedSkills then
+		grantedSkills = {}
+		env.aiNodeGrantedSkills[node] = grantedSkills
+	else
+		node.grantedSkills = wipeTable(node.grantedSkills)
+		grantedSkills = node.grantedSkills
+	end
 	if hasExtraSkill then
 		local list = modList:List(nil, "ExtraSkill")
 		for i = 1, #list do
 			local skill = list[i]
 			if skill.name ~= "Unknown" then
-				t_insert(node.grantedSkills, {
+				t_insert(grantedSkills, {
 					skillId = skill.skillId,
 					level = skill.level,
 					source = "Tree:" .. node.id
@@ -529,6 +540,11 @@ function calcs.initEnv(build, mode, override, specEnv)
 		env.buildBreakdown = mode == "MAIN" or mode == "CALCS"
 		env.spec = override.spec or build.spec
 		env.override = override
+		-- Fresh per-environment storage, including Full DPS, triggered
+		-- skills and resource probes. Non-progression modes are unchanged.
+		if override.aiCharacterLevel ~= nil then
+			env.aiNodeGrantedSkills = {}
+		end
 		env.classId = env.spec.curClassId
 
 		modDB = new("ModDB"):ModDB()
@@ -1514,7 +1530,11 @@ function calcs.initEnv(build, mode, override, specEnv)
 	-- Find skills granted by tree nodes
 	if not accelerate.nodeAlloc then
 		for _, node in pairs(env.allocNodes) do
-			for _, skill in ipairs(node.grantedSkills) do
+			local grantedSkills = node.grantedSkills
+			if env.aiNodeGrantedSkills then
+				grantedSkills = assert(env.aiNodeGrantedSkills[node], "missing isolated passive skill metadata")
+			end
+			for _, skill in ipairs(grantedSkills) do
 				local grantedSkill = copyTable(skill)
 				grantedSkill.sourceNode = node
 				t_insert(env.grantedSkillsNodes, grantedSkill)
