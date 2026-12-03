@@ -99,4 +99,52 @@ function progression.rankPassives(reference, candidates)
 	return rows
 end
 
+-- Parsed native equipment requirement, never the item's itemLevel.
+-- Explicit evidence must come from the bounded scenario/source; a base
+-- requirement alone is not proof of the final requirement on a crafted item.
+function progression.equipmentLevel(item, level, confirmed)
+	if not integer(level,1,100) or type(item) ~= "table" or not item.base then return -1 end
+	local required = item.requirements and item.requirements.level
+	local baseRequired = item.base.req and item.base.req.level
+	if integer(baseRequired,0,100) and baseRequired > level then return 0 end
+	if integer(required,0,100) and required > level then return 0 end
+	if confirmed ~= true or not integer(required,0,100)
+		or (integer(baseRequired,0,100) and required < baseRequired) then return -1 end
+	return 1
+end
+
+-- Future equipment alternatives are independent, same-level scenarios.
+-- Gate tri-state evidence before gain; never infer market availability.
+function progression.rankEquipment(reference, candidates)
+	if type(reference) ~= "table" or reference.id ~= "reference"
+		or not integer(reference.level,1,100) or reference.changes ~= 0
+		or reference.score ~= 0 or type(candidates) ~= "table" or #candidates > 8 then return nil end
+	local rows, seen = {reference}, {reference=true}
+	for _, row in ipairs(candidates) do
+		if type(row.id) ~= "string" or row.id == "" or seen[row.id]
+			or row.level ~= reference.level or not integer(row.changes,1,3) then return nil end
+		seen[row.id] = true
+		rows[#rows+1] = row
+	end
+	local function tier(row)
+		return row.gate == 1 and 2 or row.gate == 0 and 0 or 1
+	end
+	for _,row in ipairs(rows) do
+		row.eligible = row ~= reference and reference.gate == 1 and row.gate == 1
+			and finite(row.score) and row.score > 1e-6 and 1 or 0
+		-- This phase evaluates hypothetical equipment, not sourced offers.
+		row.marketConfirmed, row.recommendationEligible = 0,0
+	end
+	table.sort(rows,function(a,b)
+		if tier(a) ~= tier(b) then return tier(a) > tier(b) end
+		local ak,bk = finite(a.score),finite(b.score)
+		if ak ~= bk then return ak end
+		if ak and a.score ~= b.score then return a.score > b.score end
+		if a.changes ~= b.changes then return a.changes < b.changes end
+		return a.id < b.id
+	end)
+	for i,row in ipairs(rows) do row.rank = i end
+	return rows
+end
+
 return progression
