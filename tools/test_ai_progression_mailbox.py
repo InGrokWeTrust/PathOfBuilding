@@ -33,6 +33,19 @@ class ProgressionMailboxTests(unittest.TestCase):
             with self.assertRaises(mailbox.BridgeError):
                 mailbox.validate_report(dict(report, diagnostic=invalid), job)
 
+    def test_budget_progression_diagnostic_is_exactly_scoped(self):
+        job, report = fixture("jug-progression-budget-20261203-01")
+        self.assertEqual(mailbox.validate_report(report, job), report)
+        for invalid_id in ("jug-progression-budget-20261203-02", "ordinary-analysis"):
+            bad_job = dict(job, id=invalid_id)
+            bad_report = dict(report, id=invalid_id)
+            with self.subTest(request_id=invalid_id), self.assertRaises(mailbox.BridgeError):
+                mailbox.validate_report(bad_report, bad_job)
+        for invalid in (dict(report["diagnostic"], categories=8),
+                        dict(report["diagnostic"], errorLine="private text")):
+            with self.assertRaises(mailbox.BridgeError):
+                mailbox.validate_report(dict(report, diagnostic=invalid), job)
+
     def test_previous_diagnostic_request_unchanged(self):
         for request_id in ("jug-progression-passive-20261203-03",
                            "jug-progression-passive-20261203-04"):
