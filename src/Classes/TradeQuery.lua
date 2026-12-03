@@ -2307,7 +2307,12 @@ local function bridgeGuardGemEvaluation(build, expected, evaluate, snapshotFunct
 	local same,count,category = bridgeGemPreservationCompare(before,after)
 	audit.categories,audit.category,audit.unchanged = count,category,same and 1 or 0
 	if not same then return nil,20,audit end
-	if not ok then return nil,21,audit end
+	if not ok then
+		-- Numeric source line only: never send arbitrary exception text or
+		-- local paths through the mailbox.
+		audit.errorLine = tonumber(tostring(result):match(":(%d+):")) or 0
+		return nil,21,audit
+	end
 	if not result then return nil,reason or 99,audit end
 	return result,nil,audit
 end
@@ -3678,15 +3683,24 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		end
 		-- Compare a bounded sample of native shortest paths at future levels.
 		-- The unchanged build at each target level is the marginal reference.
-		if request.kind == "analysis" and request.id == "jug-progression-passive-20261203-01" then
+		if request.kind == "analysis" and request.id == "jug-progression-passive-20261203-02" then
 			local progression = require("Modules.AIProgression")
+			local diagnostic = {AIProgressionPassiveStage=1}
+			local function stage(n) diagnostic.AIProgressionPassiveStage = n end
+			local function record(key,value)
+				if type(value) == "number" and value == value and math.abs(value) < math.huge then
+					diagnostic["AIProgressionPassive"..key] = value
+				end
+			end
 			local stats, reason, audit = bridgeGuardGemEvaluation(build,nil,function()
+				stage(2)
 				local _, output = build.calcsTab:GetMiscCalculator()
 				if type(output) ~= "table" or type(output.Life) ~= "number" then return nil,2 end
 				local calcs, spec, level = build.calcsTab.calcs, build.spec, build.characterLevel
 				if level > 98 then return nil,12 end
 				local used,ceiling = spec:CountAllocNodes(),build:GetAIPassivePointCeiling()
 				if not ceiling or used > ceiling then return nil,12 end
+				stage(3)
 				local result = bridgeSnapshot(output)
 				result.CharacterLevel = level
 				result.AIProgressionPassiveUsed = used
@@ -3699,6 +3713,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 						if failed <= 16 then result["AIProgressionPassiveFailedCheck"..failed] = checks end
 					end
 				end
+				stage(4)
 				local expected = bridgeBudgetPreservationSnapshot(build)
 				-- Deterministic test sample, not a claim of exhaustive optimisation.
 				local ids = {}
@@ -3706,20 +3721,35 @@ function TradeQueryClass:PollAIBuildAnalysis()
 					if not node.alloc and (node.pathDist == 1 or node.pathDist == 2) then ids[#ids+1] = id end
 				end
 				table.sort(ids)
+				stage(5)
+				record("PathNodesScanned",#ids)
 				local paths = {{},{}}
 				for _,id in ipairs(ids) do
 					local distance = spec.nodes[id].pathDist
 					if #paths[distance] < 2 then
 						local add,details = calcs.getAIProgressionPassivePath(build,level+distance,id)
+						record("PathLastNode",id)
+						record("PathLastDistance",distance)
+						if not add then
+							local code = type(details) == "number" and details or 99
+							local key = "AIProgressionPassivePathReject"..distance.."Code"..code
+							diagnostic[key] = (diagnostic[key] or 0)+1
+						end
 						if add and #add == distance then
 							paths[distance][#paths[distance]+1] = {target=id,add=add}
 						end
 					end
 					if #paths[1] == 2 and #paths[2] == 2 then break end
 				end
+				record("PathCount1",#paths[1]); record("PathCount2",#paths[2])
 				if #paths[1] ~= 2 or #paths[2] ~= 2 then return nil,14 end
+				stage(6)
 				local function reject(target,add,code)
 					local out,why = calcs.getAIProgressionPassiveOverride(build,target,add)
+					if out or why ~= code then
+						record("RejectExpected"..(checks+1),code)
+						record("RejectActual"..(checks+1),out and 0 or why or 99)
+					end
 					check(not out and why == code)
 				end
 				local one,two = paths[1][1],paths[2][1]
@@ -3735,6 +3765,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				reject(level+2,{spec.curClass.startNodeId},11)
 				local evaluated = 0
 				for distance=1,2 do
+					stage(10+distance)
 					local targetLevel = level+distance
 					local group = "AIProgressionPassiveGroup"..distance
 					result[group.."Level"] = targetLevel
@@ -3748,6 +3779,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 						return {id="reference",level=targetLevel,points=0,score=score,
 							gate=gate,output=out,native=native,stats=evidence.stats}
 					end,bridgeBudgetPreservationSnapshot)
+					record("ReferenceReason"..distance,why or 0)
+					record("ReferenceErrorLine"..distance,refAudit.errorLine or 0)
+					record("ReferenceAudit"..distance,refAudit.unchanged)
 					if not reference or refAudit.categories ~= 7 or refAudit.unchanged ~= 1 then return nil,why or 20 end
 					check(reference.gate == 1)
 					result[group.."ReferenceGate"] = reference.gate
@@ -3756,6 +3790,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 					result[group.."ReferenceLife"] = reference.output.Life
 					local candidates = {}
 					for i,proposal in ipairs(paths[distance]) do
+						stage(20+distance*2+i)
 						local prefix = group.."Candidate"..i
 						result[prefix.."TargetNode"] = proposal.target
 						for j,id in ipairs(proposal.add) do result[prefix.."Node"..j] = id end
@@ -3775,6 +3810,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 								score=score,gate=gate,output=out,details=details,stats=evidence.stats,
 								structure=structure,prefix=prefix}
 						end,bridgeBudgetPreservationSnapshot)
+						record("CandidateReason"..distance..i,why or 0)
+						record("CandidateErrorLine"..distance..i,rowAudit.errorLine or 0)
+						record("CandidateAudit"..distance..i,rowAudit.unchanged)
 						if rowAudit.categories ~= 7 or rowAudit.unchanged ~= 1 then return nil,20 end
 						result[prefix.."Preservation"] = rowAudit.categories
 						check(row ~= nil)
@@ -3807,6 +3845,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 							candidates[#candidates+1] = row
 						end
 					end
+					stage(30+distance)
 					local ranked = progression.rankPassives(reference,candidates)
 					check(ranked and #ranked == #candidates+1)
 					if ranked then
@@ -3822,6 +3861,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 						end
 					end
 				end
+				stage(40)
 				check(evaluated == 4)
 				-- Verify ranking rejects mixed target levels and duplicate identities;
 				-- missing/failed native evidence cannot beat a valid reference.
@@ -3838,10 +3878,23 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				result.AIProgressionPassiveFailed = failed
 				result.AIProgressionPassivePassed = checks-failed
 				result.AIProgressionPassiveTest = failed == 0 and 1 or 0
+				stage(50)
 				return result
 			end,bridgeBudgetPreservationSnapshot)
-			assert(stats and audit.categories == 7 and audit.unchanged == 1,
-				"progression passive fixture unavailable: "..tostring(reason))
+			-- If preservation fails, keep the existing hard error and never
+			-- publish a candidate or baseline. If preserved, a diagnostic-only
+			-- analysis can report the reason without certifying a calculation.
+			assert(audit.categories == 7 and audit.unchanged == 1,
+				"progression passive preservation unavailable: "..tostring(reason)
+				.." stage "..diagnostic.AIProgressionPassiveStage.." category "..tostring(audit.category))
+			if not stats then
+				stats = {CharacterLevel=build.characterLevel, AIProgressionPassiveTest=-1,
+					AIProgressionPassiveDiagnosticOnly=1, AIProgressionPassiveChecks=0,
+					AIProgressionPassivePassed=0, AIProgressionPassiveFailed=0}
+			end
+			record("Reason",reason or 0)
+			record("ErrorLine",audit.errorLine or 0)
+			for key,value in pairs(diagnostic) do stats[key] = value end
 			stats.AIProgressionPassivePreservationCategories = audit.categories
 			stats.AIProgressionPassivePreservationMet = audit.unchanged
 			report.baseline = stats
