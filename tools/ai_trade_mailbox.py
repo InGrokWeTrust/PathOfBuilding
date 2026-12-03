@@ -1496,6 +1496,9 @@ def cycle(root, args):
     job = read_remote("request.json", branch, MAX_REQUEST)
     if job is None:
         return "No request in private mailbox."
+    if isinstance(job, dict) and job.get("kind") == "trade_search":
+        from ai_trade_transport import trade_cycle
+        return trade_cycle(root, args, branch, job)
     job = validate_request(job, args.league, args.level, args.max_chaos)
     analysis = job.get("kind") in {"analysis", "combination", "passive", "gem", "reservation", "budget", "progression"}
     filename = "result-" + job["id"] + ".json"
