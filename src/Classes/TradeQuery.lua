@@ -3179,6 +3179,123 @@ local function bridgeProcessGemRequest(build, output, request, report)
 	for _,row in ipairs(rejected) do t_insert(report.candidates,row) end
 end
 
+-- Offline reservation requests accept only explicit socketed aura edits
+-- and one optional scoped integer efficiency sensitivity per candidate.
+local function bridgeReservationRequestValid(request)
+	local function integer(v,lo,hi)
+		return type(v) == "number" and v >= lo and v <= hi and v % 1 == 0
+	end
+	local function id(v)
+		return type(v) == "string" and #v >= 1 and #v <= 64 and v:match("^[A-Za-z0-9_-]+$")
+	end
+	local function gemId(v)
+		return type(v) == "string" and #v <= 160 and v:match("^Metadata/Items/Gems/[A-Za-z0-9_]+$")
+	end
+	local function array(v,lo,hi)
+		return bridgeArraySize(v,lo,hi) and (not getmetatable(v) or getmetatable(v).__jsontype ~= "object")
+	end
+	if not bridgeExactFields(request,{version=true,kind=true,id=true,league=true,expectedLevel=true,candidates=true})
+		or request.version ~= 1 or request.kind ~= "reservation" or not id(request.id)
+		or type(request.league) ~= "string" or #request.league < 1 or #request.league > 100
+		or not integer(request.expectedLevel,1,100) or not array(request.candidates,1,4) then return false end
+	local seen = {reference=true}
+	for _,row in ipairs(request.candidates) do
+		if type(row) ~= "table" then return false end
+		local has = row.efficiency ~= nil
+		local fields = {id=true,changes=true}
+		if has then fields.efficiency = true end
+		if not bridgeExactFields(row,fields) or not id(row.id) or seen[row.id]
+			or not array(row.changes,has and 0 or 1,4) then return false end
+		seen[row.id] = true
+		if has then
+			local e = row.efficiency
+			if not bridgeExactFields(e,{scope=true,delta=true})
+				or (e.scope ~= "All" and e.scope ~= "Life" and e.scope ~= "Mana")
+				or not integer(e.delta,-50,100) or e.delta == 0 then return false end
+		end
+		local targets = {}
+		for _,c in ipairs(row.changes) do
+			if not bridgeExactFields(c,{groupIndex=true,gemIndex=true,expectedGemId=true,expectedLevel=true,
+				expectedQuality=true,gemId=true,level=true,quality=true})
+				or not integer(c.groupIndex,1,100) or not integer(c.gemIndex,1,100)
+				or not gemId(c.expectedGemId) or not gemId(c.gemId)
+				or not integer(c.expectedLevel,1,100) or not integer(c.expectedQuality,0,100)
+				or not integer(c.level,1,41) or not integer(c.quality,0,23) then return false end
+			local key = c.groupIndex..":"..c.gemIndex
+			if targets[key] then return false end
+			targets[key] = true
+			if c.expectedGemId == c.gemId and c.expectedLevel == c.level and c.expectedQuality == c.quality then return false end
+		end
+	end
+	return true
+end
+
+local function bridgeProcessReservationRequest(build,output,request,report)
+	assert(build.characterLevel == request.expectedLevel,"reservation request character level mismatch")
+	local calcs = build.calcsTab.calcs
+	local reference,reason,audit = bridgeEvaluateReservation(build,nil,function() return calcs.getAIReservationBaseline(build) end)
+	assert(reference and audit.unchanged == 1 and audit.categories == 7,"reservation reference unavailable")
+	reference.id = "reference"
+	for _,key in ipairs({"CombinedDPS","TotalEHP","Life","LifeUnreserved","LifeReserved","Mana","ManaUnreserved","ManaReserved",
+		"Str","Dex","Int","FireResist","ColdResist","LightningResist","ChaosResist","ManaCost"}) do
+		local a,b = bridgeRecoveryNumber(output[key]),bridgeRecoveryNumber(reference.nativeOutput[key])
+		assert(a ~= nil and b ~= nil and math.abs(a-b) <= 1e-6*math.max(1,math.abs(a),math.abs(b)),"reservation reference mismatch")
+	end
+	local evaluated,rejected = {},{}
+	for _,row in ipairs(request.candidates) do
+		local changes,stale = {},false
+		for _,c in ipairs(row.changes) do
+			local group = build.skillsTab.socketGroupList[c.groupIndex]
+			local gem = group and group.gemList[c.gemIndex]
+			if not gem or gem.gemId ~= c.expectedGemId or gem.level ~= c.expectedLevel or gem.quality ~= c.expectedQuality then stale = true end
+			changes[#changes+1] = {groupIndex=c.groupIndex,gemIndex=c.gemIndex,expectedGemId=c.expectedGemId,
+				gemId=c.gemId,level=c.level,quality=c.quality}
+		end
+		local candidate,code,ca
+		if stale then
+			candidate,code,ca = bridgeGuardGemEvaluation(build,reference.expected,function() return nil,12 end)
+		else
+			candidate,code,ca = bridgeEvaluateReservation(build,reference,function()
+				local e = row.efficiency
+				if #changes == 0 then return calcs.getAIReservationEfficiencyOutput(build,e.scope,e.delta) end
+				if #changes == 1 and not e then
+					local c = changes[1]
+					return calcs.getAIAuraChangeOutput(build,c.groupIndex,c.gemIndex,c.expectedGemId,c.gemId,c.level,c.quality)
+				end
+				return calcs.getAIAuraCombinationOutput(build,changes,e and e.scope,e and e.delta)
+			end)
+		end
+		assert(ca and ca.unchanged == 1 and ca.categories == 7 and code ~= 20 and code ~= 22,"reservation candidate preservation unverified")
+		if candidate then
+			assert(candidate.changes == #changes and candidate.hypothetical == (row.efficiency and 1 or 0),"reservation change accounting mismatch")
+			candidate.id = row.id
+			t_insert(evaluated,candidate)
+		else
+			t_insert(rejected,{id=row.id,status="rejected",reason="reservation unavailable",code=code or 99,preservationCategories=ca.categories})
+		end
+	end
+	local ranked,rr,ra = bridgeRankPreservedReservations(build,reference,evaluated)
+	assert(ranked and ra.unchanged == 1 and ra.categories == 7,"reservation batch preservation unverified")
+	report.baseline = bridgeSnapshot(reference.nativeOutput)
+	report.baseline.CharacterLevel = build.characterLevel
+	report.baseline.AIReservationPreservationCategories = ra.categories
+	report.candidates = setmetatable({}, {__jsontype="array"})
+	for _,row in ipairs(ranked) do
+		local stats = row.stats
+		for _,pool in ipairs({"Life","Mana"}) do
+			local a = row.accounting and row.accounting[pool]
+			if a then
+				for _,key in ipairs({"max","nativeRawReserved","nativeUnreserved","nativeReserved","poolKnown","accountingMet","contributionsMet","overreserved"}) do
+					local v = bridgeRecoveryNumber(a[key])
+					if v ~= nil then stats["AIReservation"..pool..key:sub(1,1):upper()..key:sub(2)] = v end
+				end
+			end
+		end
+		t_insert(report.candidates,{id=row.id,status="evaluated",score=row.score,stats=stats,changes=row.reservationChanges})
+	end
+	for _,row in ipairs(rejected) do t_insert(report.candidates,row) end
+end
+
 function TradeQueryClass:PollAIBuildAnalysis()
 	local now = os.time()
 	if self.aiAnalysisPollAt and now >= self.aiAnalysisPollAt and now - self.aiAnalysisPollAt < 5 then return end
@@ -3211,7 +3328,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	file:close()
 	if not raw or #raw > 16384 then state("Rejected: request size"); return end
 	local ok, request = pcall(dkjson.decode, raw)
-	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination" and request.kind ~= "passive" and request.kind ~= "gem")
+	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination" and request.kind ~= "passive" and request.kind ~= "gem" and request.kind ~= "reservation")
 		or type(request.id) ~= "string" or #request.id < 1 or #request.id > 64
 		or not request.id:match("^[%w_-]+$") or type(request.league) ~= "string"
 		or #request.league < 1 or #request.league > 100 then state("Waiting: request is not a valid offline analysis"); return end
@@ -3221,6 +3338,8 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		if not bridgePassiveRequestValid(request) then state("Rejected: invalid passive request"); return end
 	elseif request.kind == "gem" then
 		if not bridgeGemRequestValid(request) then state("Rejected: invalid gem request"); return end
+	elseif request.kind == "reservation" then
+		if not bridgeReservationRequestValid(request) then state("Rejected: invalid reservation request"); return end
 	else
 		for key in pairs(request) do
 			if key ~= "version" and key ~= "kind" and key ~= "id" and key ~= "league" then state("Rejected: unexpected request field"); return end
@@ -3246,6 +3365,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			return
 		elseif request.kind == "gem" then
 			bridgeProcessGemRequest(build, output, request, report)
+			return
+		elseif request.kind == "reservation" then
+			bridgeProcessReservationRequest(build, output, request, report)
 			return
 		end
 		report.baseline = bridgeSnapshot(output)
