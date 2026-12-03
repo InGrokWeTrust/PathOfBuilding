@@ -4558,6 +4558,93 @@ function TradeQueryClass:RunAIRoadmapProgressionFixture(build,request,report)
 	report.baseline=result
 end
 
+-- Public offline progression request. All native state prefixes are
+-- generated locally from the catalog; raw items never leave in reports.
+function TradeQueryClass:RunAIProgressionRequest(build,request,report)
+	local progression=require("Modules.AIProgression")
+	local budget=require("Modules.AIBudget")
+	local snapshot=self.AIProgressionPreservationSnapshot
+	local payload,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+		local plan,catalog=progression.requestPlan(request)
+		if not plan or build.characterLevel~=request.expectedLevel
+			or build.spec:CountAllocNodes()~=request.expectedPointsUsed then return nil,12 end
+		local calcs=build.calcsTab.calcs
+		local expected=snapshot(build)
+		local states,refs,rows={},{},{}
+		local function guarded(fn)
+			local row,why,a=bridgeGuardGemEvaluation(build,expected,fn,snapshot)
+			if a.categories~=7 or a.unchanged~=1 or not row and why==21 then return nil,why or 20 end
+			if not row then return {gate=-1,preservation=7} end
+			row.preservation=a.categories
+			return row
+		end
+		for _,p in ipairs(plan) do
+			local row,why=guarded(function()
+				if p.key=="reference" then
+					local out,native,override=calcs.getAIProgressionLevelOutput(build,p.level)
+					if not out then return nil,native end
+					local ref=bridgeGemRankSnapshot(build,out,native,override,native)
+					ref.native,ref.level,ref.score=native,p.level,bridgePassiveScore(out,out)
+					ref.compat=bridgeGemRankCompatibility(ref.stats)
+					ref.resources=bridgeGemResourceStatus(ref.stats)
+					ref.structure=native.playerLevel==p.level and ref.changes==0 and ref.score==0 and 1 or 0
+					ref.coverage=ref.stats.AIResourceSkillCount>0
+						and ref.stats.AIResourceCalculatedCount==ref.stats.AIResourceSkillCount and 1 or 0
+					ref.levelGate,ref.pointsMet,ref.gemMet=1,1,1
+					ref.gate=budget.allEvidence({c=ref.compat,r=ref.resources,s=ref.structure,v=ref.coverage},{"c","r","s","v"})
+					return ref
+				end
+				local ref=refs[p.level]
+				if not ref or not ref.native then return nil,12 end
+				local nodes,gem,replacements,evidence={},nil,{},{}
+				for _,id in ipairs(p.ids) do
+					local a=catalog[id]
+					if a.kind=="passive" then nodes[#nodes+1]=a.nodeId
+					elseif a.kind=="natural_gem" then gem=a
+					else
+						local item=new("Item"):Item(a.itemText)
+						if not item or not item.base then return nil,33 end
+						replacements[a.slot]=item
+						evidence[a.slot]=item.requirements and item.requirements.level==a.requiredLevel or false
+					end
+				end
+				table.sort(nodes)
+				return self.AIEvaluateProgressionCombined(build,ref,nodes,gem,replacements,evidence)
+			end)
+			if not row then return nil,why end
+			row.key,row.level=p.key,p.level
+			if p.key=="reference" then refs[p.level]=row; states[p.level]={} end
+			local public={key=p.key,level=p.level,gate=row.gate,preservation=row.preservation,available=0}
+			if row.nativeOutput and row.score~=nil then
+				public.available=1
+				public.score=row.score
+				public.compat,public.resources,public.structure,public.coverage=row.compat,row.resources,row.structure,row.coverage
+				public.levelGate,public.pointsMet,public.gemMet=row.levelGate,row.pointsMet,row.gemMet
+				public.referenceGate=p.key=="reference" and 1 or refs[p.level].gate
+				public.skillCount,public.calculatedCount=row.stats.AIResourceSkillCount,row.stats.AIResourceCalculatedCount
+				for _,key in ipairs({"CombinedDPS","TotalEHP","Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved"}) do
+					public[key]=bridgeRecoveryNumber(row.nativeOutput[key])
+					if public[key]==nil then return nil,34 end
+				end
+				if public.skillCount==nil or public.calculatedCount==nil then return nil,34 end
+			else
+				-- Missing native evidence cannot authorize a route.
+				public.gate=-1
+			end
+			states[p.level][p.key]=public
+			rows[#rows+1]=public
+		end
+		local ranked=progression.rankRoadmaps(request.maxChaos,request.expectedLevel,request.targetLevel,
+			request.actions,states,request.routes)
+		if not ranked then return nil,35 end
+		return {expectedLevel=request.expectedLevel,expectedPointsUsed=request.expectedPointsUsed,
+			targetLevel=request.targetLevel,maxChaos=request.maxChaos,states=rows,roadmaps=ranked}
+	end,snapshot)
+	assert(payload and audit.categories==7 and audit.unchanged==1,"progression transaction unavailable: "..tostring(reason))
+	payload.preservation=audit.categories
+	for k,v in pairs(payload) do report[k]=v end
+end
+
 -- Future-level same-gem progression, using the existing native gem ranking.
 -- All candidates are independent alternatives at the same target level.
 function TradeQueryClass:RunAIGemProgressionFixture(build, request, report)
@@ -5260,7 +5347,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	file:close()
 	if not raw or #raw > 16384 then state("Rejected: request size"); return end
 	local ok, request = pcall(dkjson.decode, raw)
-	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination" and request.kind ~= "passive" and request.kind ~= "gem" and request.kind ~= "reservation" and request.kind ~= "budget")
+	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination" and request.kind ~= "passive" and request.kind ~= "gem" and request.kind ~= "reservation" and request.kind ~= "budget" and request.kind ~= "progression")
 		or type(request.id) ~= "string" or #request.id < 1 or #request.id > 64
 		or not request.id:match("^[%w_-]+$") or type(request.league) ~= "string"
 		or #request.league < 1 or #request.league > 100 then state("Waiting: request is not a valid offline analysis"); return end
@@ -5274,6 +5361,8 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		if not bridgeReservationRequestValid(request) then state("Rejected: invalid reservation request"); return end
 	elseif request.kind == "budget" then
 		if not bridgeBudgetRequestValid(request) then state("Rejected: invalid budget request"); return end
+	elseif request.kind == "progression" then
+		if not require("Modules.AIProgression").requestPlan(request) then state("Rejected: invalid progression request"); return end
 	else
 		for key in pairs(request) do
 			if key ~= "version" and key ~= "kind" and key ~= "id" and key ~= "league" then state("Rejected: unexpected request field"); return end
@@ -5289,7 +5378,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	state("Calculating: " .. request.id)
 	local report = { version = 1, kind = request.kind, id = request.id, league = request.league, generatedAt = now }
 	local success, calcError
-	if request.kind == "analysis" and request.id == "jug-progression-roadmap-20261203-01" then
+	if request.kind == "progression" then
+		success, calcError = pcall(self.RunAIProgressionRequest,self,build,request,report)
+	elseif request.kind == "analysis" and request.id == "jug-progression-roadmap-20261203-01" then
 		success, calcError = pcall(self.RunAIRoadmapProgressionFixture,self,build,request,report)
 	elseif request.kind == "analysis" and request.id == "jug-progression-combined-20261203-01" then
 		success, calcError = pcall(self.RunAICombinedProgressionFixture,self,build,request,report)
@@ -9257,6 +9348,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		state("Calculation error: " .. tostring(calcError))
 		report.baseline, report.skills, report.skillCount, report.combinations, report.candidates = nil, nil, nil, nil, nil
 		report.maxChaos, report.best, report.allocations, report.marginal, report.rawFrontier, report.validatedFrontier = nil,nil,nil,nil,nil,nil
+		report.expectedLevel,report.expectedPointsUsed,report.targetLevel,report.states,report.roadmaps,report.preservation=nil,nil,nil,nil,nil,nil
 		report.status, report.reason = "error", "offline calculation unavailable"
 		if request.kind == "analysis" and (request.id == "jug-progression-passive-20261203-04"
 			or request.id == "jug-progression-gem-20261203-01"
