@@ -240,7 +240,7 @@ function progression.rankRoadmaps(maxChaos,startLevel,endLevel,actions,states,ro
 		local row = type(group) == "table" and group[name]
 		if type(row) ~= "table" or row.level ~= level or row.key ~= name then return nil,-1 end
 		local scoreKnown = finite(row.score) and 1 or -1
-		if name == "reference" and row.score ~= 0 then scoreKnown = 0 end
+		if name == "reference" and finite(row.score) and row.score ~= 0 then scoreKnown = 0 end
 		local gate = budget.allEvidence({native=row.gate,preservation=row.preservation == 7 and 1 or -1,
 			score=scoreKnown},{"native","preservation","score"})
 		return finite(row.score) and row.score or nil,gate
