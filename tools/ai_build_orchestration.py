@@ -42,7 +42,7 @@ def build_plan(report, league, approved_level, approved_budget, inputs=None):
         raise BridgeError("Invalid local orchestration scope.")
     if type(report) is not dict or report.get("status") != "ok":
         raise BridgeError("Successful native assessment required.")
-    raw = {k: v for k, v in report.items() if k != "assessment"}
+    raw = {k: v for k, v in report.items() if k not in {"assessment", "orchestration"}}
     stats = raw.get("baseline")
     if type(stats) is not dict:
         raise BridgeError("Missing assessment baseline.")
@@ -53,6 +53,8 @@ def build_plan(report, league, approved_level, approved_budget, inputs=None):
     assessment = validated["assessment"]
     if "assessment" in report and report["assessment"] != assessment:
         raise BridgeError("Assessment priorities do not match native evidence.")
+    if "orchestration" in report and report["orchestration"] != build_plan(raw, league, approved_level, approved_budget):
+        raise BridgeError("Published orchestration does not match evidence and local scope.")
     if inputs is None:
         inputs = {}
     if type(inputs) is not dict or set(inputs) - set(ENGINES):
