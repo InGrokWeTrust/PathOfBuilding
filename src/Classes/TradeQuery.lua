@@ -2362,6 +2362,97 @@ local function bridgeEvaluateGem(build, reference, id, groupIndex, changes)
 	return row,reason,audit
 end
 
+-- Reservation-specific gate. A proven failure takes precedence over missing
+-- evidence. Unknown is never a recommendation pass; ranking is separate.
+local function bridgeReservationAll(statuses)
+	local unknown = false
+	for _,status in ipairs(statuses) do
+		if status == 0 then return 0 end
+		if status ~= 1 then unknown = true end
+	end
+	return unknown and -1 or 1
+end
+
+local function bridgeReservationPoolStatus(pool, row)
+	if type(row) ~= "table" then return -1,-1 end
+	local reconciled = bridgeReservationAll({row.contributionsMet or -1,row.accountingMet or -1,
+		row.poolKnown == 1 and 1 or -1})
+	local raw,free,max = bridgeRecoveryNumber(row.nativeRawReserved),bridgeRecoveryNumber(row.nativeUnreserved),bridgeRecoveryNumber(row.max)
+	local feasible = -1
+	if row.poolKnown == 1 and raw ~= nil and free ~= nil and max ~= nil then
+		if row.overreserved == 1 or raw > max or free < 0 or (pool == "Life" and free <= 0) then feasible = 0
+		elseif row.overreserved == 0 and max > 0 and raw >= 0 then feasible = 1 end
+	end
+	return reconciled,feasible
+end
+
+local function bridgeReservationGate(stats, accounting, coverage, audit)
+	local lifeAccount,lifeFit = bridgeReservationPoolStatus("Life",accounting and accounting.Life)
+	local manaAccount,manaFit = bridgeReservationPoolStatus("Mana",accounting and accounting.Mana)
+	local preservation = -1
+	if audit then
+		if audit.unchanged == 0 then preservation = 0
+		elseif audit.unchanged == 1 and audit.categories == 7 then preservation = 1 end
+	end
+	stats.AIReservationAccountingMet = bridgeReservationAll({lifeAccount,manaAccount})
+	stats.AIReservationPoolFit = bridgeReservationAll({lifeFit,manaFit})
+	stats.AIReservationCoverageMet = coverage or -1
+	stats.AIReservationCompatibilityMet = bridgeGemRankCompatibility(stats)
+	stats.AIReservationSustainabilityMet = bridgeGemResourceStatus(stats)
+	stats.AIReservationPreservationMet = preservation
+	stats.AIReservationValidationStatus = bridgeReservationAll({
+		stats.AIReservationAccountingMet,stats.AIReservationPoolFit,stats.AIReservationCoverageMet,
+		stats.AIReservationCompatibilityMet,stats.AIReservationSustainabilityMet,preservation})
+	return stats.AIReservationValidationStatus
+end
+
+-- Require one captured row per native active skill identity, not merely a
+-- matching count. Also require a native resource probe of the same population.
+local function bridgeReservationCoverage(native, stats)
+	if type(native) ~= "table" or type(native.activeSkills) ~= "table"
+		or not native.reservation or type(native.reservation.skills) ~= "table" then return -1 end
+	local expected,seen,count = {},{},0
+	for _,skill in ipairs(native.activeSkills) do
+		if expected[skill] then return 0 end
+		expected[skill] = true
+		count = count + 1
+	end
+	if count == 0 then return -1 end
+	for _,row in ipairs(native.reservation.skills) do
+		if not expected[row.skill] or seen[row.skill] then return 0 end
+		seen[row.skill] = true
+	end
+	for skill in pairs(expected) do if not seen[skill] then return -1 end end
+	if stats.AIResourceSkillCount ~= count or stats.AIResourceCalculatedCount ~= count then return -1 end
+	return 1
+end
+
+-- Reuse the native gem compatibility/probe and seven-category preservation
+-- guards. The same path serves the reference and all reservation candidates.
+local function bridgeEvaluateReservation(build, reference, evaluate)
+	local expected = reference and reference.expected
+	if reference and (not expected or reference.stats.AIReservationPreservationMet ~= 1) then
+		return nil,22,{categories=0,category=0,unchanged=0}
+	end
+	if not expected then
+		local ok,snapshot = pcall(bridgeGemPreservationSnapshot,build)
+		if not ok then return nil,22,{categories=0,category=0,unchanged=0} end
+		expected = snapshot
+	end
+	local row,reason,audit = bridgeGuardGemEvaluation(build,expected,function()
+		local output,native,override = evaluate()
+		if not output then return nil,native end
+		override = override or {aiSkillGroups=native.skillGroups}
+		local accounting = build.calcsTab.calcs.getAIReservationAccounting(output,native.reservation)
+		local result = bridgeGemRankSnapshot(build,output,native,override,reference and reference.native or native)
+		result.native,result.accounting,result.expected = native,accounting,expected
+		result.coverage = bridgeReservationCoverage(native,result.stats)
+		return result
+	end)
+	if row then bridgeReservationGate(row.stats,row.accounting,row.coverage,audit) end
+	return row,reason,audit
+end
+
 local function bridgeRankPreservedGems(build, reference, candidates)
 	if not reference or not reference.expected or reference.stats.AIGemPreservationMet ~= 1 then
 		return nil,22,{categories=0,category=0,unchanged=0}
