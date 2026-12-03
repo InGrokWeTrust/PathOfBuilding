@@ -1171,7 +1171,8 @@ def validate_report(report, job):
                                             "jug-progression-gem-20261203-01",
                                             "jug-progression-equipment-20261203-01",
                                             "jug-progression-budget-20261203-01",
-                                            "jug-progression-combined-20261203-01"}
+                                            "jug-progression-combined-20261203-01",
+                                            "jug-progression-roadmap-20261203-01"}
         if diagnostic_job and isinstance(report, dict) and report.get("status") == "error":
             allowed.add("diagnostic")
         if not isinstance(report, dict) or set(report) - allowed:
