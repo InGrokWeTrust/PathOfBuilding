@@ -22,6 +22,8 @@ local minWorkspaceWidth,minWorkspaceHeight=660,580
 -- All workspace push buttons use the same 16px native font, independently
 -- of hit-box height. Do not modify the shared PoB ButtonControl class.
 local workspaceButtonFont=16
+-- Native edit and dropdown controls render text at height minus four.
+local workspaceFieldHeight=workspaceButtonFont+4
 local function workspaceButton(anchor,rect,label,onClick)
 	local button=new("ButtonControl"):ButtonControl(anchor,rect,label,onClick)
 	button.overSizeText=(workspaceButtonFont-rect[4]+4)/2
@@ -210,11 +212,11 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	end
 	self.integrationChecks[#self.integrationChecks+1]={name="Panel registration",passed=navigationPassed,total=#panels,ok=navigationPassed==#panels}
 	self.controls.settings_budget=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
-		{374,116,156,26},"10",nil,"%D",2)
+		{374,119,156,workspaceFieldHeight},"10",nil,"%D",2)
 	self.controls.settings_target=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
-		{374,158,156,26},"",nil,"%D",3)
+		{374,161,156,workspaceFieldHeight},"",nil,"%D",3)
 	self.controls.settings_focus=new("DropDownControl"):DropDownControl({"TOPLEFT",self,"TOPLEFT"},
-		{374,200,156,26},focusList,function() end)
+		{374,203,156,workspaceFieldHeight},focusList,function() end)
 	self.controls.settings_apply=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{196,252,156,28},"Apply preferences",function() self:ApplySettings() end)
 	self.controls.settings_apply.enabled=function()
