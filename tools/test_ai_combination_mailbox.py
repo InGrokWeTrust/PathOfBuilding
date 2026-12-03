@@ -56,6 +56,54 @@ class CombinationMailboxTests(unittest.TestCase):
         with self.assertRaises(mailbox.BridgeError):
             self.validate(job)
 
+    def test_exact_fractional_budget_boundaries(self):
+        job = request()
+        job["maxChaos"] = 1
+        items = job["combinations"][1]["items"]
+        items[0]["amount"], items[1]["amount"] = 0.1, 0.2
+        items.append({"slot": "Belt", "itemText": "fixture", "amount": 0.7})
+        self.assertEqual(mailbox.currency_account(1, items), (1000000, 0))
+        self.assertEqual(self.validate(job), job)
+        items.reverse()
+        self.assertEqual(self.validate(job), job)
+        items[0]["amount"] = 0.700001
+        self.assertEqual(mailbox.currency_account(1, items), (1000001, -1))
+        with self.assertRaises(mailbox.BridgeError):
+            self.validate(job)
+        items[0]["amount"] = 0.699999
+        self.assertEqual(mailbox.currency_account(1, items), (999999, 1))
+        self.assertEqual(self.validate(job), job)
+
+    def test_currency_amount_precision_and_invalid_evidence(self):
+        for value in (None, True, "1", -1, float("nan"), float("inf"),
+                      -float("inf"), 0.0000001, 1.0000001, 10001):
+            with self.subTest(value=value), self.assertRaises(mailbox.BridgeError):
+                mailbox.chaos_units(value)
+        self.assertEqual(mailbox.chaos_units(0.000001), 1)
+        self.assertEqual(mailbox.currency_account(3, [{"equipped": True, "amount": 0},
+                                                     {"amount": 1.234567}]), (1234567, 1765433))
+        self.assertEqual(mailbox.currency_account(10000, [{"amount": 10000}] * 3),
+                         (30000000000, -20000000000))
+        for items in ([], [{}], [{"amount": 0}], [{"equipped": True, "amount": 1}],
+                      [{"equipped": False, "amount": 1}]):
+            with self.subTest(items=items), self.assertRaises(mailbox.BridgeError):
+                mailbox.currency_account(1, items)
+        for budget in (0, 10001, 1.5, True):
+            with self.subTest(budget=budget), self.assertRaises(mailbox.BridgeError):
+                mailbox.currency_account(budget, [{"amount": 1}])
+
+    def test_exact_report_totals(self):
+        job = request()
+        items = job["combinations"][1]["items"]
+        items[0]["amount"], items[1]["amount"] = 0.1, 0.2
+        result = report()
+        result["combinations"][1]["amount"] = 0.3
+        self.assertEqual(mailbox.validate_report(result, job), result)
+        for amount in (0.300001, 0.299999, 0.3000000001, True, None):
+            result["combinations"][1]["amount"] = amount
+            with self.subTest(amount=amount), self.assertRaises(mailbox.BridgeError):
+                mailbox.validate_report(result, job)
+
     def test_duplicate_ids_and_slots(self):
         job = request()
         job["combinations"][1]["id"] = "current"
