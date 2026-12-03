@@ -2,7 +2,7 @@
 -- state, approvals, requests, equipment, or saved builds.
 local json=require("dkjson")
 local M={}
-local kinds={"equipment","passive","assessment","gem"}
+local kinds={"equipment","passive","assessment","gem","progression"}
 local baselineKeys={"CombinedDPS","TotalEHP","Life","Mana","LifeUnreserved","ManaUnreserved",
 	"Str","Dex","Int","FireResist","ColdResist","LightningResist","ChaosResist","HitChance","CritChance"}
 local metricKeys={"CombinedDPS","TotalEHP","Life","Mana","AIAssessmentPreservation","AIPassiveRank","AIPassiveGainPerChange"}
@@ -103,6 +103,82 @@ local function projectGem(view)
 	if not seen.reference then return nil end
 	return out
 end
+-- Future-level scenarios are historical display data, never executable plans.
+local progressionMetrics={"CombinedDPS","TotalEHP","Life","Mana","LifeReserved","ManaReserved",
+	"LifeUnreserved","ManaUnreserved","score","compat","resources","structure","coverage",
+	"levelGate","pointsMet","gemMet","referenceGate","skillCount","calculatedCount"}
+local function progressionId(v,max)
+	return type(v)=="string" and #v>0 and #v<=max and v:match("^[%w_-]+$")~=nil
+end
+local function progressionGate(v)
+	return v==-1 or v==0 or v==1
+end
+local function projectProgression(view)
+	if view.preservation~=7 or not int(view.expectedLevel,1,99)
+		or not int(view.targetLevel,view.expectedLevel+1,math.min(100,view.expectedLevel+6))
+		or not int(view.expectedPointsUsed,0,300) or not int(view.maxChaos,1,10000)
+		or type(view.states)~="table" or #view.states<1 or #view.states>24
+		or type(view.rows)~="table" or #view.rows<2 or #view.rows>9
+		or type(view.labels)~="table" then return nil end
+	local out={preservation=7,expectedLevel=view.expectedLevel,targetLevel=view.targetLevel,
+		expectedPointsUsed=view.expectedPointsUsed,maxChaos=view.maxChaos,states={},rows={},labels={}}
+	local catalog=0
+	for id,label in pairs(view.labels) do
+		if not progressionId(id,32) or type(label)~="string" then return nil end
+		catalog=catalog+1
+		if catalog>6 then return nil end
+		out.labels[id]=clean(label,160)
+	end
+	local lookup={}
+	for _,s in ipairs(view.states) do
+		if type(s)~="table" or not int(s.level,view.expectedLevel+1,view.targetLevel)
+			or type(s.key)~="string" or #s.key<1 or #s.key>197 or not s.key:match("^[%w_+%-]+$")
+			or not progressionGate(s.gate) or s.preservation~=7 or (s.available~=0 and s.available~=1)
+			or (s.available==0 and s.gate~=-1) then return nil end
+		local key=s.level..":"..s.key
+		if lookup[key] then return nil end
+		local r=s.available==1 and nums(s,progressionMetrics) or {}
+		if s.available==1 then
+			for _,k in ipairs(progressionMetrics) do if not finite(r[k]) then return nil end end
+		end
+		r.key,r.level,r.gate,r.preservation,r.available=s.key,s.level,s.gate,7,s.available
+		out.states[#out.states+1]=r
+		lookup[key]=r
+	end
+	for level=view.expectedLevel+1,view.targetLevel do
+		if not lookup[level..":reference"] then return nil end
+	end
+	local seen={}
+	for i,row in ipairs(view.rows) do
+		if type(row)~="table" or not progressionId(row.id,32) or seen[row.id] or row.rank~=i
+			or not progressionGate(row.gate) or not progressionGate(row.affordable)
+			or type(row.steps)~="table" or #row.steps>6 or row.actionCount~=#row.steps
+			or type(row.checkpoints)~="table" or #row.checkpoints~=view.targetLevel-view.expectedLevel then return nil end
+		seen[row.id]=true
+		local r=nums(row,{"rank","gate","affordable","actionCount","earlyScore","finalScore","totalCost","remaining","frontier"})
+		r.id,r.steps,r.checkpoints=row.id,{},{}
+		local used={}
+		for _,step in ipairs(row.steps) do
+			if type(step)~="table" or not progressionId(step.id,32) or not out.labels[step.id] or used[step.id]
+				or not int(step.level,view.expectedLevel+1,view.targetLevel) or not progressionGate(step.gate)
+				or not progressionGate(step.nativeGate) or not progressionGate(step.affordable) then return nil end
+			used[step.id]=true
+			local p=nums(step,{"level","gate","nativeGate","affordable","totalCost","remaining","score","delta"})
+			p.id=step.id
+			r.steps[#r.steps+1]=p
+		end
+		for n,c in ipairs(row.checkpoints) do
+			if type(c)~="table" or c.level~=view.expectedLevel+n or type(c.key)~="string"
+				or not lookup[c.level..":"..c.key] or not progressionGate(c.gate) then return nil end
+			local p=nums(c,{"level","gate","score"})
+			p.key=c.key
+			r.checkpoints[#r.checkpoints+1]=p
+		end
+		out.rows[#out.rows+1]=r
+	end
+	if not seen.reference then return nil end
+	return out
+end
 -- Project through the same bounded whitelist on write and read. Do not
 -- serialise live objects, raw item text, or executable candidate inputs.
 function M.project(kind,view)
@@ -112,6 +188,7 @@ function M.project(kind,view)
 		return {stats=nums(view.stats,metricKeys),preservation=7}
 	end
 	if kind=="gem" then return projectGem(view) end
+	if kind=="progression" then return projectProgression(view) end
 	if kind~="equipment" and kind~="passive" then return nil end
 	if view.preservation~=7 or type(view.rows)~="table" or #view.rows<1 or #view.rows>32
 		or type(view.reference)~="table" then return nil end

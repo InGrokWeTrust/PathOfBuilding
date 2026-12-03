@@ -5766,7 +5766,8 @@ function TradeQueryClass:AIRecordComparisonHistory(dir,build,request,report)
 	if request.kind=="assessment" then kind,view="assessment",self.aiDashboardAssessment
 	elseif request.kind=="budget" or request.kind=="trade_search" then kind,view="equipment",self.aiEquipmentResult
 	elseif request.kind=="passive" then kind,view="passive",self.aiPassiveResult
-	elseif request.kind=="gem" then kind,view="gem",self.aiGemResult end
+	elseif request.kind=="gem" then kind,view="gem",self.aiGemResult
+	elseif request.kind=="progression" then kind,view="progression",self.aiProgressionResult end
 	if not kind or not view or view.status=="error" then return end
 	self:AILoadComparisonHistory(dir,build)
 	local record=comparisonHistory.store(dir,build,kind,request.id,view,report.generatedAt)
@@ -5896,6 +5897,65 @@ function TradeQueryClass:AIGetGemView(build)
 		if result.build~=build or build.buildFlag or result.revision~=build.outputRevision
 			or result.level~=build.characterLevel or result.output~=build.calcsTab.mainOutput
 			or result.groups~=build.skillsTab.socketGroupList then view.state="stale"
+		elseif result.status~="ok" then view.state="failed"
+		else view.state="current"; view.result=result end
+	end
+	return view
+end
+
+-- Present guarded future-level results without restoring calculator state or
+-- treating an offline price scenario as a market-confirmed recommendation.
+function TradeQueryClass:AIStoreProgressionResult(build,request,report)
+	local view={build=build,revision=build.outputRevision,output=build.calcsTab.mainOutput,
+		spec=build.spec,groups=build.skillsTab.socketGroupList,level=build.characterLevel,
+		id=request.id,status="error"}
+	self.aiProgressionResult=view
+	if report.status~="ok" or report.kind~="progression" or report.id~=request.id
+		or report.preservation~=7 or report.expectedLevel~=build.characterLevel
+		or report.expectedPointsUsed~=build.spec:CountAllocNodes()
+		or type(report.roadmaps)~="table" or report.roadmaps.marketConfirmed~=0
+		or report.roadmaps.recommendationEligible~=0 or type(report.roadmaps.rows)~="table"
+		or #report.roadmaps.rows~=#request.routes+1 then return end
+	for _,key in ipairs({"expectedLevel","expectedPointsUsed","targetLevel","maxChaos"}) do
+		if report[key]~=request[key] then return end
+	end
+	local labels={}
+	for _,a in ipairs(request.actions) do
+		if a.kind=="item" then labels[a.id]=a.slot.." (offline item scenario)"
+		elseif a.kind=="passive" then
+			local node=build.spec.nodes[a.nodeId]
+			labels[a.id]="Node "..a.nodeId..": "..(node and (node.dn or node.name) or "Unknown node")
+		elseif a.kind=="natural_gem" then
+			local gem=build.data.gems[a.expectedGemId]
+			labels[a.id]=(gem and gem.name or a.expectedGemId).." L"..a.level.." Q"..a.quality.."%"
+		else return end
+	end
+	local eligible={}
+	for _,row in ipairs(report.roadmaps.rows) do
+		if row.marketConfirmed~=0 or row.recommendationEligible~=0 then return end
+		eligible[row.id]=row.scenarioEligible==1 and row.gate==1 and row.affordable==1
+	end
+	local display=comparisonHistory.project("progression",{preservation=7,expectedLevel=report.expectedLevel,
+		expectedPointsUsed=report.expectedPointsUsed,targetLevel=report.targetLevel,maxChaos=report.maxChaos,
+		states=report.states,rows=report.roadmaps.rows,labels=labels})
+	if not display then return end
+	for k,v in pairs(display) do view[k]=v end
+	view.eligible=eligible
+	view.status="ok"
+end
+
+function TradeQueryClass:AIGetProgressionView(build)
+	local view={state="not_evaluated"}
+	if self.itemsTab.build~=build or not build.spec or not build.skillsTab or not build.calcsTab then
+		view.state="unavailable"; return view
+	end
+	view.history,view.historyMatch=self:AIHistoricalComparison(build,"progression")
+	local result=self.aiProgressionResult
+	if result then
+		if result.build~=build or build.buildFlag or result.revision~=build.outputRevision
+			or result.level~=build.characterLevel or result.output~=build.calcsTab.mainOutput
+			or result.spec~=build.spec or result.groups~=build.skillsTab.socketGroupList
+			or (result.expectedPointsUsed and result.expectedPointsUsed~=build.spec:CountAllocNodes()) then view.state="stale"
 		elseif result.status~="ok" then view.state="failed"
 		else view.state="current"; view.result=result end
 	end
@@ -10340,6 +10400,10 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			if request.kind=="gem" then
 				local ok=pcall(self.AIStoreGemResult,self,build,request,report)
 				if not ok then self.aiGemResult=nil end
+			end
+			if request.kind=="progression" then
+				local ok=pcall(self.AIStoreProgressionResult,self,build,request,report)
+				if not ok then self.aiProgressionResult=nil end
 			end
 			-- Archive failure never invalidates or republishes the native result.
 			pcall(self.AIRecordComparisonHistory,self,dir,build,request,report)

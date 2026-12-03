@@ -59,6 +59,9 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.passivePage = "results"
 	self.gemIndex = 1
 	self.gemPage = "results"
+	self.progressionPage = "routes"
+	self.progressionIndex = 1
+	self.progressionStateIndex = 1
 	self.panels = {}
 	for index, panel in ipairs(panels) do
 		self.panels[panel.id] = panel
@@ -134,6 +137,27 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			return result~=nil and integer(self.gemIndex+delta,1,#result.rows)
 		end
 		self.controls[delta<0 and "gem_previous" or "gem_next"]=button
+	end
+	for index,page in ipairs({{"routes","Roadmaps"},{"steps","Route steps"},{"states","Level states"}}) do
+		local id=page[1]
+		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*100,110,96,22},page[2],function() self.progressionPage=id end)
+		button.locked=function() return self.progressionPage==id end
+		self.controls["progression_"..id]=button
+	end
+	for index,step in ipairs({-1,1}) do
+		local delta=step
+		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*88,140,82,22},delta<0 and "Previous" or "Next",
+			function() self:MoveProgressionRow(delta) end)
+		button.enabled=function()
+			local result=self:GetProgressionView()
+			if not result then return false end
+			local states=self.progressionPage=="states"
+			return integer((states and self.progressionStateIndex or self.progressionIndex)+delta,
+				1,#(states and result.states or result.rows))
+		end
+		self.controls[delta<0 and "progression_previous" or "progression_next"]=button
 	end
 	local ok,passed,total=pcall(self.SettingsFixture)
 	self.settingsFixturePassed=ok and passed==total and total==14
@@ -616,6 +640,112 @@ function AIOptimiserTabClass:DrawGems(x,y,width)
 	DrawString(x,offset+#rows*17+17,"LEFT",14,"VAR","^8"..(historical and "Previous preservation " or "Preservation ")..number(result.preservation).."/7 | No gems changed")
 end
 
+function AIOptimiserTabClass:GetProgressionView()
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	local view={state="unavailable"}
+	if trade then
+		local ok,value=pcall(trade.AIGetProgressionView,trade,self.build)
+		if ok and type(value)=="table" then view=value end
+	end
+	local result=view.result or (view.history and view.history.data)
+	if self.progressionResult~=result then
+		self.progressionResult=result
+		self.progressionIndex,self.progressionStateIndex=1,1
+	end
+	return result,view
+end
+
+function AIOptimiserTabClass:MoveProgressionRow(delta)
+	local result=self:GetProgressionView()
+	if not result then return end
+	if self.progressionPage=="states" then
+		local index=self.progressionStateIndex+delta
+		if integer(index,1,#result.states) then self.progressionStateIndex=index end
+	else
+		local index=self.progressionIndex+delta
+		if integer(index,1,#result.rows) then self.progressionIndex=index end
+	end
+end
+
+function AIOptimiserTabClass:DrawProgression(x,y,width)
+	local result,view=self:GetProgressionView()
+	if not result then
+		local messages={not_evaluated="No progression result in this session.",stale="Progression result outdated.",
+			failed="Latest progression evaluation failed.",unavailable="Progression evidence unavailable."}
+		drawWrapped(x,y+34,width,"^7"..(messages[view.state] or messages.unavailable))
+		drawWrapped(x,y+80,width,"^7A fresh guarded progression request is required. No character changes are applied here.")
+		return
+	end
+	local historical=view.state~="current"
+	DrawString(x,y+34,"LEFT",14,"VAR",historical and "^xFFD080Historical only - fresh evaluation required" or "^2Current native future-level scenarios")
+	DrawString(x,y+52,"LEFT",14,"VAR","^7"..fitText("Level "..result.expectedLevel.." to "..result.targetLevel.." | Budget "..result.maxChaos.."c | "..result.expectedPointsUsed.." starting points",width))
+	DrawString(x,y+70,"LEFT",14,"VAR","^8"..fitText(historical and ("Current: "..view.state.." | "..(view.historyMatch and "Selected metrics match only" or "Baseline changed or unavailable")) or ("Request: "..result.id),width))
+	local offset=y+92
+	if self.progressionPage=="states" then
+		local row=result.states[self.progressionStateIndex]
+		if not row then return end
+		DrawString(x,offset,"LEFT",14,"VAR","^7"..fitText("State "..self.progressionStateIndex.."/"..#result.states.." | L"..row.level.." | "..row.key,width))
+		if row.available~=1 then
+			DrawString(x,offset+20,"LEFT",14,"VAR","^8Native state unavailable - no validated performance")
+			return
+		end
+		local ref={}
+		for _,s in ipairs(result.states) do if s.level==row.level and s.key=="reference" then ref=s; break end end
+		local rows={
+			{"Weighted gain vs same-level reference",number(row.score,"%+.3f%%")},
+			{"DPS (reference / scenario)",number(ref.CombinedDPS).." / "..number(row.CombinedDPS)},
+			{"EHP (reference / scenario)",number(ref.TotalEHP).." / "..number(row.TotalEHP)},
+			{"Life (reference / scenario)",number(ref.Life).." / "..number(row.Life)},
+			{"Free mana (reference / scenario)",number(ref.ManaUnreserved).." / "..number(row.ManaUnreserved)},
+			{"Native gate / reference",gate(row.gate).." ^7/ "..gate(row.referenceGate)},
+			{"Compatibility / resources",gate(row.compat).." ^7/ "..gate(row.resources)},
+			{"Level / passive / gem",gate(row.levelGate).." ^7/ "..gate(row.pointsMet).." ^7/ "..gate(row.gemMet)},
+			{"Structure / coverage",gate(row.structure).." ^7/ "..gate(row.coverage)},
+			{"Skills calculated / total",number(row.calculatedCount).." / "..number(row.skillCount)},
+		}
+		for i,pair in ipairs(rows) do drawRow(x,offset+i*17,width,pair[1],pair[2]) end
+	elseif self.progressionPage=="steps" then
+		local row=result.rows[self.progressionIndex]
+		if not row then return end
+		DrawString(x,offset,"LEFT",14,"VAR","^7"..fitText("Route "..self.progressionIndex.."/"..#result.rows..": "..row.id,width))
+		offset=offset+20
+		if #row.steps==0 then DrawString(x,offset,"LEFT",14,"VAR","^8Reference route - no proposed actions") end
+		for i,step in ipairs(row.steps) do
+			DrawString(x,offset,"LEFT",14,"VAR","^7"..fitText(i..". L"..step.level.." "..(result.labels[step.id] or step.id),width))
+			drawRow(x,offset+16,width,"Route / native gate",gate(step.gate).." ^7/ "..gate(step.nativeGate))
+			drawRow(x,offset+32,width,"Cumulative cost (c) / score",number(step.totalCost,"%.6g").." / "..number(step.score,"%+.3f%%"))
+			offset=offset+50
+		end
+		DrawString(x,offset+4,"LEFT",14,"VAR","^8Preservation 7/7 | Proposed sequence only")
+		return
+	else
+		local row=result.rows[self.progressionIndex]
+		if not row then return end
+		DrawString(x,offset,"LEFT",14,"VAR","^7"..fitText("Route "..self.progressionIndex.."/"..#result.rows..": "..row.id,width))
+		local rows={
+			{"Rank / proposed actions",number(row.rank).." / "..number(row.actionCount)},
+			{"Final / early weighted gain",number(row.finalScore,"%+.3f%%").." / "..number(row.earlyScore,"%+.3f%%")},
+			{"Scenario cost / remaining (c)",number(row.totalCost,"%.6g").." / "..number(row.remaining,"%.6g")},
+			{"Route validation / affordability",gate(row.gate).." ^7/ "..gate(row.affordable)},
+		}
+		for i,pair in ipairs(rows) do drawRow(x,offset+i*17,width,pair[1],pair[2]) end
+		local status=historical and "^xFFD080No current recommendation"
+			or row.id=="reference" and "^7Reference route"
+			or (result.eligible and result.eligible[row.id]) and "^2Validated offline scenario"
+			or "^xFFD080Not a validated improvement"
+		offset=offset+85
+		DrawString(x,offset,"LEFT",14,"VAR",status)
+		offset=offset+19
+		for _,c in ipairs(row.checkpoints) do
+			drawRow(x,offset,width,"Level "..c.level.." checkpoint",number(c.score,"%+.3f%%").." ^7/ "..gate(c.gate))
+			offset=offset+17
+		end
+		DrawString(x,offset+4,"LEFT",14,"VAR","^8Same-level scores | Prices unverified | Preservation 7/7")
+		return
+	end
+	DrawString(x,y+286,"LEFT",14,"VAR","^8"..(historical and "Previous preservation " or "Preservation ")..number(result.preservation).."/7 | No changes applied")
+end
+
 function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	self.x,self.y = viewPort.x,viewPort.y
 	self.width,self.height = viewPort.width,viewPort.height
@@ -645,6 +775,9 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	for _,id in ipairs({"results","changes","checks","previous","next"}) do
 		self.controls["gem_"..id].shown=function() return wide and self.panelId=="skills" and self.height>=440 end
 	end
+	for _,id in ipairs({"routes","steps","states","previous","next"}) do
+		self.controls["progression_"..id].shown=function() return wide and self.panelId=="progression" and self.height>=580 and self.width>=600 end
+	end
 	self:ProcessControlsInput(inputEvents,viewPort)
 	SetDrawColor(1,1,1)
 	if not wide then
@@ -659,6 +792,12 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	SetDrawColor(1,1,1)
 	local panel = self.panels[self.panelId] or self.panels.dashboard
 	DrawString(self.x+196,self.y+84,"LEFT",18,"VAR",panel.label)
+	if panel.id=="progression" then
+		if self.height<580 or self.width<600 then drawWrapped(self.x+196,self.y+116,self.width-220,"Enlarge the window to view progression scenarios.")
+		else self:DrawProgression(self.x+196,self.y+140,self.width-220) end
+		self:DrawControls(viewPort)
+		return
+	end
 	if panel.id=="skills" then
 		if self.height<440 then drawWrapped(self.x+196,self.y+116,self.width-220,"Enlarge the window to view gem comparisons.")
 		else self:DrawGems(self.x+196,self.y+140,self.width-220) end
