@@ -148,4 +148,33 @@ function budget.leader(plan, gains)
 	return result
 end
 
+-- Tri-state evidence aggregation. Missing, malformed and unsupported evidence
+-- never passes. Explicit failure takes precedence over unknown evidence.
+function budget.allEvidence(stats, keys)
+	local unknown = false
+	for _,key in ipairs(keys) do
+		if stats[key] == 0 then return 0 end
+		if stats[key] ~= 1 then unknown = true end
+	end
+	return unknown and -1 or 1
+end
+
+-- Gate compatibility and sustainability separately from gain and ranking.
+-- A pass is scoped to the native stress scenario, not every game rotation.
+function budget.validation(stats)
+	local compatibility = budget.allEvidence(stats,{"AttributeRequirementsMet",
+		"ElementalResistanceCapsMet","MainSkillManaAffordable","AISocketRequirementsMet",
+		"AICombinationMainSkillMet","AIBudgetItemsMet","AIBudgetSkillsMet"})
+	local resources = budget.allEvidence(stats,{"AIGemResourceStatus"})
+	local score = stats.AIBudgetWeightedGain
+	local performance = stats.AIBudgetScoreKnown == 1 and type(score) == "number"
+		and score == score and math.abs(score) < math.huge and 1 or -1
+	local status = budget.allEvidence({compatibility=compatibility,resources=resources,
+		performance=performance,preservation=stats.AIBudgetPreservationMet,
+		affordability=stats.AIBudgetAffordable,reference=stats.AIBudgetReferenceMet},
+		{"compatibility","resources","performance","preservation","affordability","reference"})
+	return {AIBudgetCompatibilityMet=compatibility,AIBudgetResourceMet=resources,
+		AIBudgetPerformanceKnown=performance,AIBudgetValidationStatus=status}
+end
+
 return budget
