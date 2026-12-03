@@ -93,7 +93,7 @@ function budget.plan(maxChaos, offers)
 		count = count + 1
 	end
 	if count ~= #offers then return nil end
-	local result = {plans={},unknown=0,unaffordable=0,conflicts=0,overBudget=0,limit=maxChaos}
+	local result = {plans={},excluded={},unknown=0,unaffordable=0,conflicts=0,overBudget=0,limit=maxChaos}
 	local available = {}
 	for _,offer in ipairs(offers) do
 		if type(offer) ~= "table" or type(offer.id) ~= "string" or #offer.id < 1
@@ -101,8 +101,12 @@ function budget.plan(maxChaos, offers)
 			or type(offer.slot) ~= "string" or not allocationSlots[offer.slot] or offer.equipped ~= nil then return nil end
 		seen[offer.id] = true
 		local price = budget.individual(maxChaos,offer.amount,offer.currency)
-		if price.AIBudgetAffordable == -1 then result.unknown = result.unknown + 1
-		elseif price.AIBudgetAffordable == 0 then result.unaffordable = result.unaffordable + 1
+		if price.AIBudgetAffordable == -1 then
+			result.unknown = result.unknown + 1
+			result.excluded[#result.excluded+1] = {id=offer.id,reason="unknown_price"}
+		elseif price.AIBudgetAffordable == 0 then
+			result.unaffordable = result.unaffordable + 1
+			result.excluded[#result.excluded+1] = {id=offer.id,reason="over_budget",totalChaos=price.AIBudgetPriceChaos}
 		else available[#available+1] = {id=offer.id,slot=offer.slot,amount=price.AIBudgetPriceChaos} end
 	end
 	table.sort(available,function(a,b) return a.id < b.id end)
@@ -115,14 +119,19 @@ function budget.plan(maxChaos, offers)
 				items[#items+1],ids[#ids+1] = offer,offer.id
 			end
 		end
-		if conflict then result.conflicts = result.conflicts + 1
+		if conflict then
+			result.conflicts = result.conflicts + 1
+			result.excluded[#result.excluded+1] = {id=table.concat(ids,"+"),reason="slot_conflict"}
 		else
 			local account = budget.account(maxChaos,items)
 			if not account then return nil end
 			if account.affordable then
 				result.plans[#result.plans+1] = {id=table.concat(ids,"+"),items=items,
 					totalUnits=account.totalUnits,totalChaos=account.totalChaos,remainingChaos=account.remainingChaos}
-			else result.overBudget = result.overBudget + 1 end
+			else
+				result.overBudget = result.overBudget + 1
+				result.excluded[#result.excluded+1] = {id=table.concat(ids,"+"),reason="over_budget",totalChaos=account.totalChaos}
+			end
 		end
 	end
 	return result
@@ -175,6 +184,64 @@ function budget.validation(stats)
 		{"compatibility","resources","performance","preservation","affordability","reference"})
 	return {AIBudgetCompatibilityMet=compatibility,AIBudgetResourceMet=resources,
 		AIBudgetPerformanceKnown=performance,AIBudgetValidationStatus=status}
+end
+
+-- Rank explicit offline scenarios, not marketplace availability. No caller
+-- supplied flag can convert a scenario into a confirmed purchase opportunity.
+-- Keep current equipment as the safe fallback even if its reference is unknown.
+function budget.recommend(plan, rows, referenceMet)
+	local result = {rows={},best="current",eligible=0,unknown=0,rejected=0,noImprovement=0,excluded=0}
+	local function append(row) result.rows[#result.rows+1] = row end
+	append({id="current",tier=4,classification="retain_current",gain=0,cost=0,
+		remaining=plan.limit,validation=referenceMet==1 and 1 or referenceMet==0 and 0 or -1,
+		eligible=0,marketConfirmed=0})
+	for _,scenario in ipairs(plan.plans) do
+		local candidate = rows[scenario.id]
+		local stats = candidate and candidate.stats or {}
+		local price = budget.units(scenario.totalChaos)
+		local amount = candidate and budget.units(candidate.amount)
+		local value = budget.value(stats.AIBudgetWeightedGain,scenario.totalChaos)
+		local gain = stats.AIBudgetScoreKnown == 1 and value.gain or nil
+		local validation = budget.validation(stats).AIBudgetValidationStatus
+		-- Reconcile the exact cost and native score rather than trusting a
+		-- stored aggregate pass flag. Unknown evidence cannot be promoted.
+		if validation ~= 0 and (price == nil or price <= 0 or amount ~= price
+			or price > plan.limit * scale or value.valueKnown ~= 1
+			or stats.AIBudgetValidationStatus ~= 1 or referenceMet ~= 1) then validation = -1 end
+		local row = {id=scenario.id,cost=scenario.totalChaos,remaining=scenario.remainingChaos,
+			gain=gain,perChaos=gain ~= nil and value.perChaos or nil,validation=validation,
+			eligible=0,marketConfirmed=0}
+		if validation == 0 then
+			row.tier,row.classification = 1,"incompatible"
+			result.rejected = result.rejected + 1
+		elseif validation ~= 1 or gain == nil then
+			row.tier,row.classification = 3,"unverified"
+			result.unknown = result.unknown + 1
+		elseif gain <= 1e-6 then
+			row.tier,row.classification = 2,"no_improvement"
+			result.noImprovement = result.noImprovement + 1
+		else
+			row.tier,row.classification,row.eligible = 5,"validated_scenario",1
+			result.eligible = result.eligible + 1
+		end
+		append(row)
+	end
+	for _,entry in ipairs(plan.excluded or {}) do
+		append({id=entry.id,tier=0,classification=entry.reason,cost=entry.totalChaos,
+			validation=-1,eligible=0,marketConfirmed=0})
+		result.excluded = result.excluded + 1
+	end
+	table.sort(result.rows,function(a,b)
+		if a.tier ~= b.tier then return a.tier > b.tier end
+		if (a.gain ~= nil) ~= (b.gain ~= nil) then return a.gain ~= nil end
+		if a.gain ~= b.gain then return a.gain > b.gain end
+		if (a.cost ~= nil) ~= (b.cost ~= nil) then return a.cost ~= nil end
+		if a.cost ~= b.cost then return a.cost < b.cost end
+		return a.id < b.id
+	end)
+	for index,row in ipairs(result.rows) do row.rank=index end
+	result.best=result.rows[1].id
+	return result
 end
 
 return budget
