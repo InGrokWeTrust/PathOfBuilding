@@ -244,4 +244,107 @@ function budget.recommend(plan, rows, referenceMet)
 	return result
 end
 
+-- Marginal values compare independently calculated subsets of the same
+-- original build. Deltas are percentage points of the agreed weighted score,
+-- not percent growth relative to the intermediate allocation.
+-- Only single-item additions are edges; no resale, switching or price guesses.
+function budget.marginal(plan,gains,recommendations)
+	local epsilon = 1e-6
+	local function finite(v)
+		return type(v) == "number" and v == v and math.abs(v) < math.huge
+	end
+	local evidence = {}
+	for _,row in ipairs(recommendations and recommendations.rows or {}) do evidence[row.id]=row end
+	local nodes,byId = {},{}
+	local function add(id,items,units,gain)
+		local rec=evidence[id]
+		local known=finite(gain)
+		local cost=units/scale
+		local validated=known and rec and rec.validation==1 and rec.gain==gain
+			and budget.units(rec.cost)==units and 1 or 0
+		local row={id=id,items=items,units=units,cost=cost,remaining=(plan.limit*scale-units)/scale,
+			gain=known and gain or nil,validated=validated}
+		nodes[#nodes+1],byId[id]=row,row
+	end
+	add("current",{},0,0)
+	for _,scenario in ipairs(plan.plans) do
+		add(scenario.id,scenario.items,scenario.totalUnits,gains[scenario.id])
+	end
+	local result={edges={},known=0,unknown=0,validated=0,rawFrontier={},validatedFrontier={},
+		rawDominated={},validatedDominated={}}
+	for _,from in ipairs(nodes) do
+		for _,to in ipairs(nodes) do
+			if #to.items==#from.items+1 then
+				local present,added={},nil
+				for _,item in ipairs(from.items) do present[item.id]=true end
+				local common=0
+				for _,item in ipairs(to.items) do
+					if present[item.id] then common=common+1 else added=item end
+				end
+				if common==#from.items and added then
+					local units=to.units-from.units
+					local edge={from=from.id,to=to.id,added=added.id,cost=units/scale,
+						remaining=to.remaining,known=0,validated=0}
+					local single=byId[added.id]
+					if units>0 and budget.units(added.amount)==units and from.gain~=nil and to.gain~=nil then
+						local delta=to.gain-from.gain
+						local rate=delta/edge.cost
+						if finite(delta) and finite(rate) then
+							edge.known,edge.gain,edge.perChaos=1,delta,rate
+							edge.returnStatus=delta>epsilon and 1 or delta < -epsilon and -1 or 0
+							if single and single.gain~=nil and finite(delta-single.gain) then
+								edge.standaloneGain=single.gain
+								edge.interaction=delta-single.gain
+								edge.interactionStatus=edge.interaction>epsilon and 1
+									or edge.interaction < -epsilon and -1 or 0
+							end
+							if from.units>0 then
+								local prior=from.gain/from.cost
+								if finite(prior) and finite(rate-prior) then
+									edge.priorAverage=prior
+									edge.efficiencyChange=rate-prior
+									edge.efficiencyStatus=edge.efficiencyChange>epsilon and 1
+										or edge.efficiencyChange < -epsilon and -1 or 0
+								end
+							end
+							edge.validated=from.validated==1 and to.validated==1 and 1 or 0
+							result.known=result.known+1
+							result.validated=result.validated+edge.validated
+						end
+					end
+					if edge.known==0 then result.unknown=result.unknown+1 end
+					result.edges[#result.edges+1]=edge
+				end
+			end
+		end
+	end
+	-- Pareto frontier: a strictly cheaper or better known alternative
+	-- dominates when it costs no more and yields no less. Equal points tie.
+	local function frontier(validated,front,dominated)
+		for _,row in ipairs(nodes) do
+			if row.gain~=nil and (not validated or row.validated==1) then
+				local best
+				for _,other in ipairs(nodes) do
+					if other.gain~=nil and (not validated or other.validated==1)
+						and other.units<=row.units and other.gain>=row.gain
+						and (other.units<row.units or other.gain>row.gain) then
+						if not best or other.gain>best.gain or (other.gain==best.gain and
+							(other.units<best.units or (other.units==best.units and other.id<best.id))) then best=other end
+					end
+				end
+				if best then dominated[row.id]=best.id
+				else front[#front+1]={id=row.id,cost=row.cost,gain=row.gain,remaining=row.remaining} end
+			end
+		end
+		table.sort(front,function(a,b)
+			if a.cost~=b.cost then return a.cost<b.cost end
+			if a.gain~=b.gain then return a.gain>b.gain end
+			return a.id<b.id
+		end)
+	end
+	frontier(false,result.rawFrontier,result.rawDominated)
+	frontier(true,result.validatedFrontier,result.validatedDominated)
+	return result
+end
+
 return budget
