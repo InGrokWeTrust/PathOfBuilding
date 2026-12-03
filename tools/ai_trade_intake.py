@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import time
+from threading import Lock
 
 from ai_trade_approval import consume_manual_approval
 from ai_trade_mailbox import BridgeError, acquire_mailbox_lock
@@ -24,14 +25,16 @@ class _ManualIntake:
         self._receipt_expiry = receipt["expiresAt"]
         self._receipt_issued = receipt["issuedAt"]
         self._state = "active"
+        self._mutex = Lock()
 
     @property
     def state(self):
         return self._state
 
     def cancel(self):
-        if self._state == "active":
-            self._state = "cancelled"
+        with self._mutex:
+            if self._state == "active":
+                self._state = "cancelled"
 
     def _check(self):
         if self._state != "active":
@@ -47,6 +50,10 @@ class _ManualIntake:
         Returned rows are unvalidated evidence, not market-confirmed offers.
         Any failure is terminal; there is no retry with a consumed approval.
         """
+        with self._mutex:
+            return self._submit(rows)
+
+    def _submit(self, rows):
         self._check()
         try:
             if (type(rows) is not list or len(rows) > self._plan["maxCandidates"]
