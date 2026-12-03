@@ -73,6 +73,11 @@ class CombinationMailboxTests(unittest.TestCase):
         items[0]["amount"] = 0.699999
         self.assertEqual(mailbox.currency_account(1, items), (999999, 1))
         self.assertEqual(self.validate(job), job)
+        for item, amount in zip(items, (0.33, 0.56, 0.11)):
+            item["amount"] = amount
+        self.assertGreater(sum(i["amount"] for i in items), 1)
+        self.assertEqual(mailbox.currency_account(1, items), (1000000, 0))
+        self.assertEqual(self.validate(job), job)
 
     def test_currency_amount_precision_and_invalid_evidence(self):
         for value in (None, True, "1", -1, float("nan"), float("inf"),
