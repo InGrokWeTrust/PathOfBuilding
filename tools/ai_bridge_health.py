@@ -24,6 +24,9 @@ POB_STATES = (
     ("Rejected: invalid reservation request", "request_invalid"),
     ("Rejected: invalid budget request", "request_invalid"),
     ("Rejected: invalid progression request", "request_invalid"),
+    ("Rejected: invalid manual trade plan", "request_invalid"),
+    ("Rejected: invalid local manual evidence", "request_invalid"),
+    ("Waiting: local manual approval and evidence", "awaiting_manual_approval"),
     ("Waiting: build calculations not ready", "build_not_ready"),
     ("Calculating:", "calculating"),
     ("Calculation error:", "calculation_error"),
@@ -43,6 +46,7 @@ MAILBOX_STATES = (
     ("Offline analysis ready.", "awaiting_pob"),
     ("New offline analysis staged.", "staged"),
     ("New request staged.", "awaiting_manual_trade"),
+    ("Manual trade plan awaiting local approval and evidence.", "awaiting_manual_approval"),
     ("A different local request is still outstanding", "request_conflict"),
 )
 
@@ -100,7 +104,7 @@ def snapshot(root, commit, state, failures):
         request_mtime = request_path.stat().st_mtime
         result["requestAgeSeconds"] = min(max(0, int(time.time() - request_mtime)), 31536000)
         status_path = root / "analysis-status.txt"
-        if job.get("kind") not in {"analysis", "combination", "passive", "gem", "reservation", "budget", "progression"}:
+        if job.get("kind") not in {"analysis", "combination", "passive", "gem", "reservation", "budget", "progression", "trade_search"}:
             result["pobState"] = "manual_trade"
         else:
             status_mtime = status_path.stat().st_mtime
