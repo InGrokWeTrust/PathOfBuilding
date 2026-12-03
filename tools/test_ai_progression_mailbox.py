@@ -1,0 +1,68 @@
+"""Offline, request-scoped progression error diagnostics."""
+import copy
+import unittest
+
+import ai_trade_mailbox as mailbox
+
+
+def fixture():
+    job = {"version": 1, "kind": "analysis",
+           "id": "jug-progression-passive-20261203-03", "league": "Covens"}
+    report = dict(job, generatedAt=1, status="error",
+                  reason="offline calculation unavailable",
+                  diagnostic={"stage": 23, "reason": 20, "errorLine": 3800,
+                              "categories": 6, "category": 1})
+    return job, report
+
+
+class ProgressionMailboxTests(unittest.TestCase):
+    def test_guard_error_diagnostic(self):
+        job, report = fixture()
+        self.assertEqual(mailbox.validate_report(report, job), report)
+
+    def test_old_error_unchanged(self):
+        job, report = fixture()
+        report.pop("diagnostic")
+        job["id"] = report["id"] = "ordinary-analysis"
+        self.assertEqual(mailbox.validate_report(report, job), report)
+
+    def test_other_job_rejected(self):
+        job, report = fixture()
+        job["id"] = report["id"] = "ordinary-analysis"
+        with self.assertRaises(mailbox.BridgeError):
+            mailbox.validate_report(report, job)
+
+    def test_success_cannot_carry_diagnostic(self):
+        job, report = fixture()
+        report["status"] = "ok"
+        report.pop("reason")
+        report["baseline"] = {"CharacterLevel": 78}
+        with self.assertRaises(mailbox.BridgeError):
+            mailbox.validate_report(report, job)
+
+    def test_no_baseline_on_error(self):
+        job, report = fixture()
+        report["baseline"] = {"CharacterLevel": 78}
+        with self.assertRaises(mailbox.BridgeError):
+            mailbox.validate_report(report, job)
+
+    def test_exact_numeric_bounds(self):
+        job, report = fixture()
+        for key, limit in {"stage": 50, "reason": 99, "errorLine": 100000,
+                           "categories": 7, "category": 7}.items():
+            for value in (True, None, "1", 1.0, -1, limit + 1, float("nan")):
+                candidate = copy.deepcopy(report)
+                candidate["diagnostic"][key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(mailbox.BridgeError):
+                    mailbox.validate_report(candidate, job)
+
+    def test_no_unexpected_or_missing_fields(self):
+        job, report = fixture()
+        for diagnostic in ({}, [], None, dict(report["diagnostic"], token="secret")):
+            candidate = dict(report, diagnostic=diagnostic)
+            with self.subTest(diagnostic=diagnostic), self.assertRaises(mailbox.BridgeError):
+                mailbox.validate_report(candidate, job)
+
+
+if __name__ == "__main__":
+    unittest.main()
