@@ -3279,10 +3279,16 @@ local function bridgeProcessReservationRequest(build,output,request,report)
 	report.baseline = bridgeSnapshot(reference.nativeOutput)
 	report.baseline.CharacterLevel = build.characterLevel
 	report.baseline.AIReservationPreservationCategories = ra.categories
+	for _,pool in ipairs({"Life","Mana"}) do
+		local v = bridgeRecoveryNumber(reference.nativeOutput[pool.."Reserved"])
+		if v ~= nil then report.baseline[pool.."Reserved"] = v end
+	end
 	report.candidates = setmetatable({}, {__jsontype="array"})
 	for _,row in ipairs(ranked) do
 		local stats = row.stats
 		for _,pool in ipairs({"Life","Mana"}) do
+			local v = bridgeRecoveryNumber(row.nativeOutput[pool.."Reserved"])
+			if v ~= nil then stats[pool.."Reserved"] = v end
 			local a = row.accounting and row.accounting[pool]
 			if a then
 				for _,key in ipairs({"max","nativeRawReserved","nativeUnreserved","nativeReserved","poolKnown","accountingMet","contributionsMet","overreserved"}) do
