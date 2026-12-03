@@ -3667,7 +3667,7 @@ function TradeQueryClass:AIEvaluateTradeEquipment(build,slot,expectedLevel,maxLe
 		for _,entry in ipairs(candidates) do
 			if not bridgeExactFields(entry,{id=true,itemText=true,amount=true})
 				or type(entry.id) ~= "string" or #entry.id < 1 or #entry.id > 64
-				or not entry.id:match("^[%w_-]+$") or entry.id == "reference" or seen[entry.id]
+				or not entry.id:match("^[%w_-]+$") or (entry.id == "reference" or entry.id == "current") or seen[entry.id]
 				or type(entry.itemText) ~= "string" or #entry.itemText < 1 or #entry.itemText > 4096
 				or entry.itemText:find("%z")
 				or budget.individual(maxChaos,entry.amount,"chaos").AIBudgetAffordable ~= 1 then return nil,13 end
@@ -3768,6 +3768,50 @@ function TradeQueryClass:AIEvaluateTradeEquipment(build,slot,expectedLevel,maxLe
 			row.preservation = rowAudit.categories
 			result.rows[#result.rows+1] = row
 		end
+		-- Each listing is an alternative for the same slot, not a subset of
+		-- purchases. Build singleton scenarios and reuse the established
+		-- exact accounting and recommendation ordering without its 3-item
+		-- combination enumeration limit.
+		local plan = {limit=maxChaos,plans={},excluded={}}
+		local rankRows = {}
+		for i,row in ipairs(result.rows) do
+			local entry = candidates[i]
+			local account = budget.account(maxChaos,{{amount=entry.amount}})
+			if not account or not account.affordable then return nil,36 end
+			plan.plans[#plan.plans+1] = {id=row.id,totalChaos=account.totalChaos,
+				totalUnits=account.totalUnits,remainingChaos=account.remainingChaos}
+			local v = {}
+			for key,value in pairs(row.evidence or {}) do v[key] = value end
+			v.AIBudgetWeightedGain = row.score
+			v.AIBudgetScoreKnown = row.available == 1 and 1 or 0
+			v.AIGemResourceStatus = row.resources
+			v.AIBudgetPreservationMet = row.preservation == 7 and 1 or 0
+			v.AIBudgetAffordable = 1
+			-- Carry the stricter level, full skill coverage and reference
+			-- gates into the existing budget validation, never bypass them.
+			v.AIBudgetReferenceMet = budget.allEvidence({reference=referenceGate,gate=row.gate},
+				{"reference","gate"})
+			v.AIBudgetValidationStatus = budget.validation(v).AIBudgetValidationStatus
+			rankRows[row.id] = {stats=v,amount=account.totalChaos}
+		end
+		local ranking = budget.recommend(plan,rankRows,referenceGate)
+		local bestValue
+		for _,ranked in ipairs(ranking.rows) do
+			ranked.scenarioEligible = ranked.eligible
+			ranked.eligible = nil
+			ranked.recommendationEligible = 0
+			if ranked.scenarioEligible == 1 then
+				if not bestValue or ranked.perChaos > bestValue.perChaos
+					or (ranked.perChaos == bestValue.perChaos and (ranked.gain > bestValue.gain
+						or (ranked.gain == bestValue.gain and (ranked.cost < bestValue.cost
+							or (ranked.cost == bestValue.cost and ranked.id < bestValue.id))))) then
+					bestValue = ranked
+				end
+			end
+		end
+		result.ranking = ranking
+		result.bestPerformance = ranking.best
+		result.bestValue = bestValue and bestValue.id or "current"
 		return result
 	end,snapshot)
 	if not payload or audit.categories ~= 7 or audit.unchanged ~= 1 then return nil,reason or 20 end
@@ -3790,7 +3834,8 @@ function TradeQueryClass:RunAITradeEquipmentFixture(build,request,report)
 		local rows = {{id="same",itemText=raw,amount=1},
 			{id="enhanced",itemText=raw.."\n+100 to maximum Life",amount=1},
 			{id="locked",itemText=high,amount=1}}
-		local compatibilityFixture = request.id == "jug-trade-compatibility-20261203-01"
+		local rankingFixture = request.id == "jug-trade-ranking-20261203-01"
+		local compatibilityFixture = rankingFixture or request.id == "jug-trade-compatibility-20261203-01"
 		if compatibilityFixture then
 			rows[#rows+1] = {id="incompatible",amount=1,itemText=table.concat({
 				"Rarity: RARE","AI Compatibility Amulet","Amber Amulet","--------",
@@ -3798,6 +3843,11 @@ function TradeQueryClass:RunAITradeEquipmentFixture(build,request,report)
 				"+100 to maximum Life","+100 to Strength"},"\n")}
 			rows[#rows+1] = {id="resource_stress",amount=1,
 				itemText=raw.."\n1000% increased Mana Cost of Skills"}
+		end
+		if rankingFixture then
+			rows[2].amount = 0.4
+			rows[4].amount = 0.1
+			rows[#rows+1] = {id="larger",itemText=raw.."\n+200 to maximum Life",amount=8}
 		end
 		local result,why = self:AIEvaluateTradeEquipment(build,"Amulet",level,level,10,rows)
 		if not result then return nil,why end
@@ -3844,6 +3894,34 @@ function TradeQueryClass:RunAITradeEquipmentFixture(build,request,report)
 					elseif i == 4 then check(row.compatibility == 0 and row.gate == 0)
 					elseif i == 5 then check(row.resources == 0 and row.gate == 0) end
 				end
+			end
+		end
+		if rankingFixture then
+			local budget = require("Modules.AIBudget")
+			local ranks = {}
+			for _,row in ipairs(result.ranking.rows) do
+				ranks[row.id] = row
+				check(row.marketConfirmed == 0 and row.recommendationEligible == 0)
+			end
+			check(#result.ranking.rows == #rows+1 and result.ranking.eligible == 2)
+			check(result.bestPerformance == "larger" and result.bestValue == "enhanced")
+			check(ranks.larger.rank == 1 and ranks.enhanced.rank == 2 and ranks.current.rank == 3)
+			check(ranks.current.cost == 0 and ranks.current.remaining == 10)
+			check(ranks.same.scenarioEligible == 0 and ranks.same.classification == "no_improvement")
+			check(ranks.locked.validation == 0 and ranks.incompatible.validation == 0 and ranks.resource_stress.validation == 0)
+			check(ranks.incompatible.perChaos > ranks.enhanced.perChaos and ranks.incompatible.scenarioEligible == 0)
+			check(budget.units(ranks.enhanced.cost) == 400000 and budget.units(ranks.enhanced.remaining) == 9600000)
+			check(budget.units(ranks.larger.cost) == 8000000 and budget.units(ranks.larger.remaining) == 2000000)
+			check(math.abs(ranks.enhanced.perChaos-ranks.enhanced.gain/0.4) <= 1e-6)
+			stats.AITradeRankingEligible = result.ranking.eligible
+			for i,entry in ipairs(rows) do
+				local row = ranks[entry.id]
+				local prefix = "AITradeRankingRow"..i
+				stats[prefix.."Rank"],stats[prefix.."Cost"],stats[prefix.."Remaining"] = row.rank,row.cost,row.remaining
+				stats[prefix.."Gain"],stats[prefix.."PerChaos"] = row.gain,row.perChaos
+				stats[prefix.."Validation"],stats[prefix.."ScenarioEligible"] = row.validation,row.scenarioEligible
+				if result.bestPerformance == entry.id then stats.AITradeRankingBestPerformance = i end
+				if result.bestValue == entry.id then stats.AITradeRankingBestValue = i end
 			end
 		end
 		stats.AITradeEquipmentChecks,stats.AITradeEquipmentPassed,stats.AITradeEquipmentFailed = checks,passed,checks-passed
@@ -5597,7 +5675,8 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	if request.kind == "progression" then
 		success, calcError = pcall(self.RunAIProgressionRequest,self,build,request,report)
 	elseif request.kind == "analysis" and (request.id == "jug-trade-equipment-native-20261203-01"
-		or request.id == "jug-trade-compatibility-20261203-01") then
+		or request.id == "jug-trade-compatibility-20261203-01"
+		or request.id == "jug-trade-ranking-20261203-01") then
 		success, calcError = pcall(self.RunAITradeEquipmentFixture,self,build,request,report)
 	elseif request.kind == "analysis" and request.id == "jug-progression-roadmap-20261203-01" then
 		success, calcError = pcall(self.RunAIRoadmapProgressionFixture,self,build,request,report)
