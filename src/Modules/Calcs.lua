@@ -1086,7 +1086,7 @@ end
 -- unknown); refundBudget is an explicit allowance, not a currency balance.
 -- Refunds are performed conceptually first, so reroutes requiring temporary
 -- extra points are conservatively rejected.
-function calcs.getAIPassiveChangeOverride(build, addIds, removeIds, confirmedFree, refundBudget)
+local function aiPassiveChangeOverride(build, addIds, removeIds, confirmedFree, refundBudget, futureLevel)
 	local spec = build.spec
 	local function integer(v, max)
 		return type(v) == "number" and v >= 0 and v <= max and v % 1 == 0
@@ -1112,6 +1112,16 @@ function calcs.getAIPassiveChangeOverride(build, addIds, removeIds, confirmedFre
 	local ceiling = build:GetAIPassivePointCeiling()
 	local used = spec:CountAllocNodes()
 	if not integer(ceiling, 300) or not integer(used, 300) or used > ceiling then return nil, 12 end
+	if futureLevel ~= nil then
+		-- Future points are earned by levelling only. Do not credit possible
+		-- unclaimed quest rewards or refunds to this progression allowance.
+		if not integer(futureLevel,100) or not integer(build.characterLevel,100)
+			or build.characterLevel < 1 or futureLevel < build.characterLevel
+			or confirmedFree ~= math.min(6,futureLevel-build.characterLevel)
+			or refundBudget ~= 0 or removeCount ~= 0 then return nil,10 end
+		ceiling = ceiling + futureLevel - build.characterLevel
+		if not integer(ceiling,300) then return nil,12 end
+	end
 	if confirmedFree > ceiling - used or removeCount > refundBudget
 		or addCount > confirmedFree + removeCount or used - removeCount + addCount > ceiling then return nil, 13 end
 	for node in pairs(removals) do
@@ -1162,9 +1172,13 @@ function calcs.getAIPassiveChangeOverride(build, addIds, removeIds, confirmedFre
 	}
 end
 
-function calcs.getAIPassiveChangeOutput(build, addIds, removeIds, confirmedFree, refundBudget)
-	local override, details = calcs.getAIPassiveChangeOverride(build, addIds, removeIds, confirmedFree, refundBudget)
-	if not override then return nil, details end
+function calcs.getAIPassiveChangeOverride(build, addIds, removeIds, confirmedFree, refundBudget)
+	return aiPassiveChangeOverride(build,addIds,removeIds,confirmedFree,refundBudget)
+end
+
+-- Shared native calculation and extra-point invariant for ordinary and
+-- future-level passive overrides. Preserve the legacy public interface.
+local function aiPassiveChangeOutput(build, override, details)
 	local output, reason, extraOrPhase, nativeOrErrorLine = aiPassiveOutput(build, override)
 	if not output then return nil, reason, extraOrPhase, nativeOrErrorLine end
 	-- CALCULATOR output can omit ExtraPoints. Compare native modifiers
@@ -1188,6 +1202,52 @@ function calcs.getAIPassiveChangeOutput(build, addIds, removeIds, confirmedFree,
 	details.candidateNativeExtra = candidateNativeExtra
 	details.native = nativeOrErrorLine
 	return output, details, override
+end
+
+function calcs.getAIPassiveChangeOutput(build, addIds, removeIds, confirmedFree, refundBudget)
+	local override, details = calcs.getAIPassiveChangeOverride(build,addIds,removeIds,confirmedFree,refundBudget)
+	if not override then return nil,details end
+	return aiPassiveChangeOutput(build,override,details)
+end
+
+-- A bounded future-only allocation scenario; no current unspent points,
+-- refunds, quest assumptions or actual tree modifications.
+function calcs.getAIProgressionPassiveOverride(build, level, addIds)
+	local current = build.characterLevel
+	if type(current) ~= "number" or current < 1 or current > 100 or current % 1 ~= 0
+		or type(level) ~= "number" or level < current or level > 100 or level % 1 ~= 0 then return nil,10 end
+	local allowance = math.min(6,level-current)
+	local override,details = aiPassiveChangeOverride(build,addIds,{},allowance,0,level)
+	if not override then return nil,details end
+	override.aiCharacterLevel = level
+	override.aiSkillGroups = aiDetachedSkillGroups(build)
+	details.targetLevel,details.newLevelPoints = level,level-current
+	details.levelPointsRemaining = level-current-details.pointsAdded
+	return override,details
+end
+
+-- Native shortest-path proposal, with canonical IDs ordered for deterministic
+-- reporting. The shared connectivity/point validator is still authoritative.
+function calcs.getAIProgressionPassivePath(build,level,nodeId)
+	local path,count = calcs.getAIPassivePathOverride(build,nodeId)
+	if not path then return nil,count end
+	local ids = {}
+	for node in pairs(path.addNodes) do ids[#ids+1] = node.id end
+	table.sort(ids)
+	local override,details = calcs.getAIProgressionPassiveOverride(build,level,ids)
+	if not override then return nil,details end
+	return ids,details
+end
+
+function calcs.getAIProgressionPassiveOutput(build,level,addIds)
+	local override,details = calcs.getAIProgressionPassiveOverride(build,level,addIds)
+	if not override then return nil,details end
+	local output,result,usedOverride = aiPassiveChangeOutput(build,override,details)
+	if not output then return nil,result end
+	if result.native.playerLevel ~= level then return nil,12 end
+	result.native.skillGroups = override.aiSkillGroups
+	result.native.extraPoints = result.candidateNativeExtra
+	return output,result,usedOverride
 end
 
 function calcs.getAIResourceProbe(build, override, expectedMain, gemEvidence)
