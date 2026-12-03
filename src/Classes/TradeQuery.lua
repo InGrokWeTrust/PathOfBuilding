@@ -5707,6 +5707,48 @@ end
 
 -- Bounded current-build assessment: reuse native reference, resource and
 -- compatibility evidence. Numeric diagnostics only, no candidate changes.
+-- UI reads only the current MAIN output and the latest successful guarded
+-- assessment from this build session. Never invoke a calculator from Draw.
+function TradeQueryClass:AIGetDashboardSnapshot(build)
+	if self.itemsTab.build~=build or build.buildFlag or not build.calcsTab
+		or type(build.calcsTab.mainOutput)~="table" then return nil end
+	local output=build.calcsTab.mainOutput
+	local stats=bridgeSnapshot(output)
+	for _,key in ipairs({"LifeReserved","ManaReserved"}) do
+		stats[key]=bridgeRecoveryNumber(output[key])
+	end
+	local view={level=build.characterLevel,revision=build.outputRevision,stats=stats,assessmentState="not_assessed"}
+	local cached=self.aiDashboardAssessment
+	if cached then
+		if cached.build~=build or cached.revision~=build.outputRevision or cached.output~=output
+			or cached.level~=build.characterLevel then
+			view.assessmentState="stale"
+		elseif cached.stats then
+			view.assessmentState="current"
+			view.assessment={}
+			for key,value in pairs(cached.stats) do view.assessment[key]=value end
+		else
+			view.assessmentState="failed"
+		end
+	end
+	return view
+end
+
+function TradeQueryClass:AIStoreDashboardAssessment(build,report)
+	local cached={build=build,revision=build.outputRevision,output=build.calcsTab.mainOutput,
+		level=build.characterLevel}
+	local stats=report.baseline
+	if report.status=="ok" and type(stats)=="table" and stats.AIAssessmentPreservation==7
+		and stats.AIAssessmentReferenceMet==1 and stats.CharacterLevel==build.characterLevel then
+		cached.stats={}
+		for key,value in pairs(stats) do
+			local number=bridgeRecoveryNumber(value)
+			if number~=nil then cached.stats[key]=number end
+		end
+	end
+	self.aiDashboardAssessment=cached
+end
+
 function TradeQueryClass:RunAIBuildAssessment(build,request,report)
 	local progression=require("Modules.AIProgression")
 	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
@@ -10080,6 +10122,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			report.diagnostic = d
 		end
 	end
+	if request.kind == "assessment" then self:AIStoreDashboardAssessment(build,report) end
 	local encodedOk, encoded = pcall(dkjson.encode, report, { indent = true })
 	if not encodedOk or type(encoded) ~= "string" then state("Encoding error: " .. tostring(encoded)); return end
 	local result = io.open(path .. ".tmp", "w")
