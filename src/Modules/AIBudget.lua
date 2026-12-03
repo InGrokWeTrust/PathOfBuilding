@@ -51,4 +51,33 @@ function budget.value(gain, amount)
 	return row
 end
 
+-- Individual price classification. The budget is a caller-approved ceiling,
+-- not a balance check, purchase authorization or market-availability claim.
+-- Only explicit chaos prices or zero-cost equipped references are accepted.
+-- Unknown affordability is -1; unaffordable is 0; affordable is 1.
+function budget.individual(maxChaos, amount, currency, equipped)
+	local limitKnown = type(maxChaos) == "number" and maxChaos >= 1
+		and maxChaos <= 10000 and maxChaos % 1 == 0
+	local units
+	if currency == "chaos" and (equipped == nil or equipped == true) then
+		local price = budget.units(amount)
+		if price ~= nil and ((equipped == true and price == 0) or
+			(equipped == nil and price > 0)) then units = price end
+	end
+	local stats = {
+		AIBudgetLimitKnown = limitKnown and 1 or 0,
+		AIBudgetPriceKnown = units ~= nil and 1 or 0,
+		AIBudgetEquippedReference = equipped == true and units == 0 and 1 or 0,
+		AIBudgetAffordable = -1,
+	}
+	if limitKnown then stats.AIBudgetLimitChaos = maxChaos end
+	if units ~= nil then stats.AIBudgetPriceChaos = units / scale end
+	if limitKnown and units ~= nil then
+		local remaining = maxChaos * scale - units
+		stats.AIBudgetRemainingChaos = remaining / scale
+		stats.AIBudgetAffordable = remaining >= 0 and 1 or 0
+	end
+	return stats
+end
+
 return budget
