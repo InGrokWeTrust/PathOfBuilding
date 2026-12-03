@@ -3140,7 +3140,8 @@ local function bridgeBudgetAllocation(build, baseline, maxChaos, offers, diagnos
 			end
 		elseif validate then statuses[scenario.id] = -1 end
 	end
-	return {plan=plan,gains=gains,rows=rows,statuses=statuses,referenceMet=referenceMet,leader=budget.leader(plan,gains)}
+	return {plan=plan,gains=gains,rows=rows,statuses=statuses,referenceMet=referenceMet,leader=budget.leader(plan,gains),
+		recommendations=validate and budget.recommend(plan,rows,referenceMet) or nil}
 end
 
 -- Explicit bounded offline candidate batch. No tree edits or trade calls.
@@ -6422,6 +6423,129 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIGemResourceTest = -1
 				stats.AIGemResourceErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
+		end
+		if request.id == "jug-budget-recommendation-20261203-01" then
+			local stats=report.baseline
+			stats.AIBudgetRecommendationTest=-1
+			local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+				local budget=require("Modules.AIBudget")
+				local checked,passed=0,0
+				local function check(v)
+					checked=checked+1
+					if v then passed=passed+1 end
+				end
+				local function offer(id,slot,amount,currency)
+					return {id=id,slot=slot,amount=amount,currency=currency or "chaos"}
+				end
+				local function candidate(gain,cost)
+					local v={AIBudgetScoreKnown=1,AIBudgetWeightedGain=gain,AIBudgetValidationStatus=1}
+					for _,key in ipairs({"AttributeRequirementsMet","ElementalResistanceCapsMet","MainSkillManaAffordable",
+						"AISocketRequirementsMet","AICombinationMainSkillMet","AIBudgetItemsMet","AIBudgetSkillsMet",
+						"AIGemResourceStatus","AIBudgetPreservationMet","AIBudgetAffordable","AIBudgetReferenceMet"}) do v[key]=1 end
+					return {amount=cost,stats=v}
+				end
+				local function lookup(result,id)
+					for _,row in ipairs(result.rows) do if row.id==id then return row end end
+				end
+				local plan=budget.plan(5,{offer("a","Amulet",2),offer("b","Ring 1",1),offer("c","Belt",2)})
+				local rows={a=candidate(3,2),b=candidate(3,1),c=candidate(99,2),
+					["a+b"]=candidate(4,3),["a+c"]=candidate(5,4),["b+c"]=candidate(0,3),["a+b+c"]=candidate(-1,5)}
+				rows.c.stats.AISocketRequirementsMet=0
+				rows["a+c"].stats.AIGemResourceStatus=-1
+				local ranked=budget.recommend(plan,rows,1)
+				check(ranked.best=="a+b" and ranked.eligible==3 and ranked.unknown==1 and ranked.rejected==1 and ranked.noImprovement==2)
+				check(ranked.rows[1].id=="a+b" and ranked.rows[2].id=="b" and ranked.rows[3].id=="a")
+				check(ranked.rows[4].id=="current" and ranked.rows[5].id=="a+c")
+				check(lookup(ranked,"c").classification=="incompatible" and lookup(ranked,"c").eligible==0)
+				check(lookup(ranked,"b+c").classification=="no_improvement")
+				check(lookup(ranked,"a+b+c").classification=="no_improvement")
+				check(lookup(ranked,"a+c").classification=="unverified")
+				check(lookup(ranked,"a+b").perChaos==4/3 and lookup(ranked,"a+b").remaining==2)
+				for i,v in ipairs(ranked.rows) do check(v.rank==i and v.marketConfirmed==0) end
+				check(budget.recommend(plan,rows,-1).best=="current")
+				check(budget.recommend(plan,{},1).best=="current")
+				local single=budget.plan(3,{offer("a","Amulet",2)})
+				local bad=candidate(100,1)
+				check(budget.recommend(single,{a=bad},1).best=="current")
+				bad=candidate(100,2); bad.stats.AIBudgetPreservationMet=0
+				check(lookup(budget.recommend(single,{a=bad},1),"a").classification=="incompatible")
+				bad=candidate(100,2); bad.stats.AIBudgetValidationStatus=-1
+				check(lookup(budget.recommend(single,{a=bad},1),"a").classification=="unverified")
+				bad=candidate(0/0,2)
+				check(budget.recommend(single,{a=bad},1).best=="current")
+				bad=candidate(1e-6,2)
+				check(budget.recommend(single,{a=bad},1).best=="current")
+				local tie=budget.plan(2,{offer("z","Amulet",1),offer("y","Ring 1",1)})
+				check(budget.recommend(tie,{z=candidate(1,1),y=candidate(1,1)},1).best=="y")
+				local excluded=budget.plan(2,{offer("u","Belt",nil),offer("v","Ring 1",3),offer("a","Amulet",2)})
+				local ex=budget.recommend(excluded,{},1)
+				check(ex.excluded==2 and lookup(ex,"u").classification=="unknown_price" and lookup(ex,"v").classification=="over_budget")
+				local conflict=budget.plan(2,{offer("a","Amulet",1),offer("b","Amulet",1),offer("c","Belt",2)})
+				local cx=budget.recommend(conflict,{},1)
+				check(lookup(cx,"a+b").classification=="slot_conflict" and lookup(cx,"a+c").classification=="over_budget")
+				-- Native positive fixture: detached text clone of the current rare
+				-- amulet, plus synthetic life. Not a legal-affix or market claim.
+				local tab=build.itemsTab
+				local control=tab.slots["Amulet"]
+				local original=control and tab.items[control.selItemId]
+				if not original or original.rarity~="RARE" then return nil,31 end
+				local raw=original:BuildRaw()
+				local a=offer("enhanced","Amulet",2.5)
+				a.itemText=raw.."\n+100 to maximum Life"
+				local b=offer("incompatible","Amulet",1)
+				b.itemText=table.concat({"Rarity: RARE","AI Budget Amulet","Amber Amulet","--------","Item Level: 75","--------","+100 to maximum Life","+100 to Strength"},"\n")
+				local u=offer("unknown","Ring 1",nil)
+				local native,why=bridgeBudgetAllocation(build,output,4,{a,b,u},stats,true)
+				if not native then return nil,why end
+				local rec=native.recommendations
+				local good,badRow=lookup(rec,"enhanced"),lookup(rec,"incompatible")
+				local goodNative=native.rows.enhanced
+				stats.AIBudgetRecommendationNativeEvaluated=native.leader.evaluated
+				stats.AIBudgetRecommendationNativeReference=native.referenceMet
+				stats.AIBudgetRecommendationNativeEligible=rec.eligible
+				stats.AIBudgetRecommendationNativeRejected=rec.rejected
+				stats.AIBudgetRecommendationNativeExcluded=rec.excluded
+				stats.AIBudgetRecommendationNativeBest=rec.best=="enhanced" and 1 or 0
+				stats.AIBudgetRecommendationNativeGain=good and good.gain
+				stats.AIBudgetRecommendationNativeCost=good and good.cost
+				stats.AIBudgetRecommendationNativePerChaos=good and good.perChaos
+				stats.AIBudgetRecommendationNativeValidation=good and good.validation
+				stats.AIBudgetRecommendationNativeMarketConfirmed=good and good.marketConfirmed
+				stats.AIBudgetRecommendationBadGain=badRow and badRow.gain
+				stats.AIBudgetRecommendationBadValidation=badRow and badRow.validation
+				if goodNative then
+					for _,key in ipairs({"AIBudgetCompatibilityMet","AIBudgetResourceMet","AIBudgetItemsMet","AIBudgetSkillsMet",
+						"AttributeRequirementsMet","ElementalResistanceCapsMet","AISocketRequirementsMet","AIBudgetPreservationMet",
+						"CombinedDPS","TotalEHP","Life"}) do stats["AIBudgetRecommendationGood"..key]=goodNative.stats[key] end
+				end
+				check(#native.plan.plans==2 and native.leader.evaluated==2 and native.referenceMet==1)
+				check(good and good.validation==1 and good.gain and good.gain>1e-6 and good.eligible==1)
+				check(goodNative and goodNative.stats.Life>output.Life)
+				check(badRow and badRow.validation==0 and badRow.eligible==0)
+				check(rec.best=="enhanced" and rec.eligible==1 and rec.rejected==1 and rec.excluded==2)
+				check(rec.rows[1].id=="enhanced" and rec.rows[2].id=="current")
+				check(lookup(rec,"unknown").classification=="unknown_price")
+				check(lookup(rec,"enhanced+incompatible").classification=="slot_conflict")
+				check(good and good.marketConfirmed==0 and good.cost==2.5 and good.remaining==1.5)
+				check(budget.recommend(native.plan,native.rows,-1).best=="current")
+				return {checked=checked,passed=passed}
+			end)
+			stats.AIBudgetRecommendationPreservationCategories=audit.categories
+			stats.AIBudgetRecommendationPreservationMet=audit.unchanged
+			if audit.categories~=7 or audit.unchanged~=1 then
+				local log=io.open(dir.."budget-recommendation-diagnostic.txt","w")
+				if log then
+					log:write(string.format("reason=%d category=%d categories=%d phase=%d innerReason=%d innerCategory=%d\n",
+						reason or 0,audit.category,audit.categories,stats.AIBudgetAllocationPhase or 0,
+						stats.AIBudgetAllocationInnerReason or 0,stats.AIBudgetAllocationInnerCategory or 0))
+					log:close()
+				end
+				error("budget recommendation preservation unverified")
+			end
+			if result then
+				stats.AIBudgetRecommendationChecks,stats.AIBudgetRecommendationPassed=result.checked,result.passed
+				stats.AIBudgetRecommendationTest=result.checked==result.passed and 1 or 0
+			else stats.AIBudgetRecommendationReason=reason or 0 end
 		end
 		if request.id == "jug-budget-validation-20261203-01" then
 			local stats = report.baseline
