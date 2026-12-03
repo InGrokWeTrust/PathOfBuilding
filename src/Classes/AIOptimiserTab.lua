@@ -4,7 +4,7 @@
 -- Read-only native evidence and session-local planning preferences; no execution or save actions.
 local AIOptimiserTabClass = newClass("AIOptimiserTab", "ControlHost", "Control")
 
--- Stable panel IDs for subsequent stages. Dashboard and settings are implemented.
+-- Stable panel IDs. Dashboard, settings and equipment evidence are implemented.
 local panels = {
 	{id="dashboard",label="Dashboard",description="Current build assessment and compatibility."},
 	{id="settings",label="Settings",description="Budget, target level and optimisation priorities."},
@@ -53,6 +53,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.build = build
 	self.panelId = "dashboard"
 	self.dashboardPage = "overview"
+	self.equipmentPage = "results"
+	self.equipmentIndex = 1
 	self.panels = {}
 	for index, panel in ipairs(panels) do
 		self.panels[panel.id] = panel
@@ -70,6 +72,25 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			{196+(index-1)*120,110,114,22},page[2],function() self.dashboardPage=id end)
 		button.locked=function() return self.dashboardPage==id end
 		self.controls["dashboard_"..id]=button
+	end
+	for index,page in ipairs({{"results","Comparisons"},{"approval","Manual approval"}}) do
+		local id=page[1]
+		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*136,110,130,22},page[2],function() self.equipmentPage=id end)
+		button.locked=function() return self.equipmentPage==id end
+		self.controls["equipment_"..id]=button
+	end
+	for index,step in ipairs({-1,1}) do
+		local delta=step
+		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*88,140,82,22},delta<0 and "Previous" or "Next",
+			function() self:MoveEquipmentRow(delta) end)
+		button.enabled=function()
+			local view=self:GetEquipmentView()
+			local count=view.result and #view.result.rows or 0
+			return count>0 and self.equipmentIndex+delta>=1 and self.equipmentIndex+delta<=count
+		end
+		self.controls[delta<0 and "equipment_previous" or "equipment_next"]=button
 	end
 	local ok,passed,total=pcall(self.SettingsFixture)
 	self.settingsFixturePassed=ok and passed==total and total==14
@@ -235,13 +256,106 @@ function AIOptimiserTabClass:DrawSettings(x,y,width)
 	drawWrapped(x,y+206,width,"Focus is a preference, not a change to scoring or safety checks.")
 end
 
+function AIOptimiserTabClass:GetEquipmentView()
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	if trade then
+		local ok,view=pcall(trade.AIGetEquipmentView,trade,self.build)
+		if ok and type(view)=="table" then
+			if view.result and self.equipmentResult~=view.result then
+				self.equipmentResult=view.result
+				self.equipmentIndex=1
+			elseif not view.result then self.equipmentResult=nil; self.equipmentIndex=1 end
+			return view
+		end
+	end
+	return {state="unavailable"}
+end
+
+function AIOptimiserTabClass:MoveEquipmentRow(delta)
+	local view=self:GetEquipmentView()
+	if not view.result then return end
+	local index=self.equipmentIndex+delta
+	if integer(index,1,#view.result.rows) then self.equipmentIndex=index end
+end
+
+local function fitText(text,width)
+	-- Only printable ASCII from local item descriptions / request IDs.
+	local s=tostring(text or ""):gsub("[^ -~]","?"):gsub("%^"," ")
+	if DrawStringWidth(14,"VAR",s)<=width then return s end
+	while #s>0 and DrawStringWidth(14,"VAR",s.."...")>width do s=s:sub(1,-2) end
+	return s.."..."
+end
+
+function AIOptimiserTabClass:DrawEquipment(x,y,width)
+	local view=self:GetEquipmentView()
+	if self.equipmentPage=="approval" then
+		local p=view.pending
+		if p then
+			DrawString(x,y,"LEFT",14,"VAR",p.state=="approval_required" and "^xFFD080Local approval required" or "^1Invalid manual evidence")
+			drawRow(x,y+22,width,"Slot",fitText(p.slot,140))
+			drawRow(x,y+42,width,"Level / maximum chaos",number(p.level).." / "..number(p.maxChaos))
+			drawRow(x,y+62,width,"Candidate limit",number(p.maxCandidates))
+			DrawString(x,y+84,"LEFT",14,"VAR","^7"..fitText("Plan: "..p.id,width))
+			if p.level~=self.build.characterLevel then
+				DrawString(x,y+106,"LEFT",14,"VAR","^1Current level differs from plan.")
+			end
+			drawWrapped(x,y+130,width,"^7Use the local ai_trade_transport.py approval prompt. Review the exact plan and provide manually observed listing evidence.")
+		else
+			drawWrapped(x,y,width,"^7No pending manual trade plan observed in this session.")
+			drawWrapped(x,y+58,width,"^7Approval and cancellation remain in the existing local console workflow.")
+		end
+		return
+	end
+	if view.state~="current" then
+		local messages={not_evaluated="No equipment comparison in this session.",stale="Comparison outdated; request a fresh evaluation.",
+			failed="Latest equipment evaluation failed.",unavailable="Equipment evidence unavailable."}
+		drawWrapped(x,y+34,width,"^7"..(messages[view.state] or messages.unavailable))
+		drawWrapped(x,y+92,width,"^7Existing budget and manual trade requests populate this panel. No search is started here.")
+		return
+	end
+	local result=view.result
+	local row=result.rows[self.equipmentIndex]
+	DrawString(x,y+34,"LEFT",14,"VAR","^7"..(result.kind=="trade_search" and "Manual observation" or "Offline price scenario")
+		.." | "..number(result.maxChaos).."c ceiling | "..number(#result.rows).." rows")
+	if not row then
+		drawWrapped(x,y+62,width,"^7No candidates returned.")
+		return
+	end
+	local names={}
+	for id in tostring(row.id):gmatch("[^+]+") do names[#names+1]=result.labels[id] or id end
+	DrawString(x,y+54,"LEFT",14,"VAR","^7"..fitText("Row "..self.equipmentIndex..": "..table.concat(names," + "),width))
+	local s=row.stats or {}
+	local ref=result.reference or {}
+	local gain=row.score or row.gain
+	local status=row.validation
+	local eligible=row.scenarioEligible or row.eligible
+	local gainText=number(gain,"%+.3f%%")
+	local label=eligible==1 and "^2Validated alternative" or "^xFFD080Not a validated improvement"
+	if row.id=="current" then label="^7Current build" end
+	local cost=number(row.cost,"%.6g")
+	local remaining=number(row.remaining,"%.6g")
+	local rows={
+		{"Weighted gain / rank",gainText.." / "..number(row.rank)},
+		{"Cost / remaining (c)",cost.." / "..remaining},
+		{"Gain per chaos",number(row.perChaos,"%.3f%%")},
+		{"Validation / reference",gate(status).." ^7/ "..gate(result.referenceGate)},
+		{"Compatibility / resources",gate(row.compatibility or s.AIBudgetCompatibilityMet).." ^7/ "..gate(row.resources or s.AIBudgetResourceMet)},
+		{"DPS (current / candidate)",number(ref.CombinedDPS).." / "..number(s.CombinedDPS)},
+		{"EHP (current / candidate)",number(ref.TotalEHP).." / "..number(s.TotalEHP)},
+		{"Life (current / candidate)",number(ref.Life).." / "..number(s.Life)},
+	}
+	for i,pair in ipairs(rows) do drawRow(x,y+58+i*18,width,pair[1],pair[2]) end
+	DrawString(x,y+222,"LEFT",14,"VAR",label)
+	DrawString(x,y+240,"LEFT",14,"VAR","^8Preservation "..number(result.preservation).."/7 | Market unverified")
+end
+
 function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	self.x,self.y = viewPort.x,viewPort.y
 	self.width,self.height = viewPort.width,viewPort.height
 	main:DrawBackground(viewPort)
 	-- On very narrow viewports show a safe compact notice rather than
 	-- overlapping buttons or clipping the native sidebar.
-	local wide = self.width >= 520 and self.height >= 400
+	local wide = self.width >= 520 and self.height >= 420
 	for _, panel in ipairs(panels) do
 		self.controls["panel_"..panel.id].shown = wide
 	end
@@ -250,6 +364,13 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	end
 	for _,id in ipairs({"budget","target","focus","apply","reset"}) do
 		self.controls["settings_"..id].shown=function() return wide and self.panelId=="settings" end
+	end
+	for _,id in ipairs({"results","approval","previous","next"}) do
+		local key=id
+		self.controls["equipment_"..id].shown=function()
+			return wide and self.panelId=="equipment" and
+				((key=="results" or key=="approval") or self.equipmentPage=="results")
+		end
 	end
 	self:ProcessControlsInput(inputEvents,viewPort)
 	SetDrawColor(1,1,1)
@@ -265,6 +386,11 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	SetDrawColor(1,1,1)
 	local panel = self.panels[self.panelId] or self.panels.dashboard
 	DrawString(self.x+196,self.y+84,"LEFT",18,"VAR",panel.label)
+	if panel.id=="equipment" then
+		self:DrawEquipment(self.x+196,self.y+140,self.width-220)
+		self:DrawControls(viewPort)
+		return
+	end
 	if panel.id=="settings" then
 		self:DrawSettings(self.x+196,self.y+118,self.width-220)
 		self:DrawControls(viewPort)
