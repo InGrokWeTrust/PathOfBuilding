@@ -74,6 +74,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			{12,72+(index-1)*28,160,24},panel.label,function()
 				self:SelectPanel(id)
 			end)
+		-- Fit longer navigation labels without changing button hit areas.
+		button.overSizeText=-2
 		button.locked = function() return self.panelId == id end
 		self.controls["panel_"..id] = button
 	end
@@ -209,11 +211,14 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		{374,200,156,26},focusList,function() end)
 	self.controls.settings_apply=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
 		{196,252,156,28},"Apply preferences",function() self:ApplySettings() end)
+	-- Native ButtonControl derives font size from height; keep a comfortable text inset.
+	self.controls.settings_apply.overSizeText=-4
 	self.controls.settings_apply.enabled=function()
 		return self.settingsFixturePassed and self:ReadSettingsDraft()~=nil
 	end
 	self.controls.settings_reset=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
 		{374,252,156,28},"Reset preferences",function() self:ResetSettings() end)
+	self.controls.settings_reset.overSizeText=-4
 	self.controls.settings_reset.enabled=function() return self.settingsFixturePassed end
 	-- Build.lua constructs this tab before loading character level; initialise
 	-- defaults lazily on first entry to Settings.
@@ -373,8 +378,10 @@ function AIOptimiserTabClass:DrawSettings(x,y,width)
 	else
 		DrawString(x,y+182,"LEFT",14,"VAR","^2Session preferences applied.")
 	end
-	drawWrapped(x,y+210,width,"Planning only. Launcher limits and approval still apply.")
-	drawWrapped(x,y+252,width,"Focus is a preference, not a change to scoring or safety checks.")
+	SetDrawColor(1,1,1)
+	drawWrapped(x,y+210,width,"^7Planning only. Launcher limits and approval still apply.")
+	SetDrawColor(1,1,1)
+	drawWrapped(x,y+252,width,"^7Focus is a preference, not a change to scoring or safety checks.")
 end
 
 function AIOptimiserTabClass:GetEquipmentView()
