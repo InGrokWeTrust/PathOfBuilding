@@ -880,13 +880,14 @@ function calcs.getAIAuraChangeOutput(build, groupIndex, gemIndex, expectedGemId,
 end
 
 -- Construct the final detached view before any native calculation.
--- Two to four distinct socketed auras; optionally combine with one bounded
+-- Two to four distinct socketed auras (one with efficiency); combine with one bounded
 -- hypothetical efficiency modifier. No arbitrary modifier strings or edits.
 function calcs.getAIAuraCombinationOutput(build, changes, scope, delta)
 	local function integer(v, lo, hi)
 		return type(v) == "number" and v >= lo and v <= hi and v % 1 == 0
 	end
-	if type(changes) ~= "table" or #changes < 2 or #changes > 4 then return nil, 11 end
+	if type(changes) ~= "table" or #changes < 1 or #changes > 4
+		or (#changes == 1 and scope == nil and delta == nil) then return nil, 11 end
 	local count = 0
 	for key in pairs(changes) do
 		if not integer(key,1,#changes) then return nil, 11 end
