@@ -1,10 +1,10 @@
 -- Path of Building
 --
--- Dedicated AI Optimiser workspace. Stage 4.3 architecture only.
--- Session-local navigation; no calculator, mailbox, network or save actions.
+-- Dedicated AI Optimiser workspace.
+-- Read-only native stats and guarded assessment evidence; no execution or save actions.
 local AIOptimiserTabClass = newClass("AIOptimiserTab", "ControlHost", "Control")
 
--- Stable panel IDs for subsequent stages. Only navigation is implemented.
+-- Stable panel IDs for subsequent stages. Dashboard is implemented.
 local panels = {
 	{id="dashboard",label="Dashboard",description="Current build assessment and compatibility."},
 	{id="settings",label="Settings",description="Budget, target level and optimisation priorities."},
@@ -21,6 +21,7 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self:Control()
 	self.build = build
 	self.panelId = "dashboard"
+	self.dashboardPage = "overview"
 	self.panels = {}
 	for index, panel in ipairs(panels) do
 		self.panels[panel.id] = panel
@@ -31,6 +32,13 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			end)
 		button.locked = function() return self.panelId == id end
 		self.controls["panel_"..id] = button
+	end
+	for index,page in ipairs({{"overview","Overview"},{"checks","Compatibility"}}) do
+		local id=page[1]
+		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*120,110,114,22},page[2],function() self.dashboardPage=id end)
+		button.locked=function() return self.dashboardPage==id end
+		self.controls["dashboard_"..id]=button
 	end
 	return self
 end
@@ -57,6 +65,73 @@ local function drawWrapped(x,y,width,text)
 	if line ~= "" then DrawString(x,y,"LEFT",16,"VAR",line) end
 end
 
+local function number(value,format)
+	if type(value)~="number" or value~=value or math.abs(value)==math.huge then return "N/A" end
+	return string.format(format or "%.0f",value)
+end
+
+local function gate(value)
+	if value==1 then return "^2Pass" end
+	if value==0 then return "^1Fail" end
+	return "^8Unknown"
+end
+
+local function allGates(stats,keys)
+	local unknown=false
+	for _,key in ipairs(keys) do
+		if stats[key]==0 then return 0 end
+		if stats[key]~=1 then unknown=true end
+	end
+	return unknown and -1 or 1
+end
+
+local function drawRow(x,y,width,label,value)
+	DrawString(x,y,"LEFT",14,"VAR","^7"..label)
+	DrawString(x+width,y,"RIGHT_X",14,"VAR","^7"..value)
+end
+
+function AIOptimiserTabClass:DrawDashboard(x,y,width)
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	local ok,view=false,nil
+	if trade then ok,view=pcall(trade.AIGetDashboardSnapshot,trade,self.build) end
+	if not ok or not view then
+		drawWrapped(x,y,width,"Current native calculations unavailable.")
+		return
+	end
+	local s=view.stats
+	local a=view.assessment or {}
+	local rows={}
+	if self.dashboardPage=="overview" then
+		rows={
+			{"Character level",number(view.level)},
+			{"Combined DPS",number(s.CombinedDPS)},
+			{"Effective hit pool",number(s.TotalEHP)},
+			{"Life / unreserved",number(s.Life).." / "..number(s.LifeUnreserved)},
+			{"Mana / unreserved",number(s.Mana).." / "..number(s.ManaUnreserved)},
+			{"Fire / Cold",number(s.FireResist,"%.0f%%").." / "..number(s.ColdResist,"%.0f%%")},
+			{"Lightning / Chaos",number(s.LightningResist,"%.0f%%").." / "..number(s.ChaosResist,"%.0f%%")},
+			{"Hit / crit chance",number(s.HitChance,"%.1f%%").." / "..number(s.CritChance,"%.1f%%")},
+		}
+		DrawString(x,y,"LEFT",14,"VAR","^8Current MAIN output (active PoB configuration)")
+	else
+		local assessmentLabels={current="^2Current assessment",stale="^3Assessment outdated",
+			failed="^1Assessment failed",not_assessed="^8No assessment in this session"}
+		DrawString(x,y,"LEFT",14,"VAR",assessmentLabels[view.assessmentState] or "^8Assessment unavailable")
+		rows={
+			{"Attribute requirements",gate(s.AttributeRequirementsMet)},
+			{"Elemental resistance caps",gate(s.ElementalResistanceCapsMet)},
+			{"Chaos cap (advisory)",s.ChaosResistanceCapMet==0 and "^3Below cap" or gate(s.ChaosResistanceCapMet)},
+			{"Main skill mana (one use)",gate(s.MainSkillManaAffordable)},
+			{"Gems / sockets / supports",gate(allGates(a,{"AIGemRequirementsMet","AIGemSocketsMet","AIGemSupportsMet"}))},
+			{"Active skills / items / triggers",gate(allGates(a,{"AIGemMainSkillMet","AIGemActiveSkillsMet","AIGemItemsMet","AIGemTriggersMet"}))},
+			{"Reservation / activation / stress",gate(allGates(a,{"AIGemResourceReservationMet","AIGemResourceActivationMet","AIGemResourceStatus"}))},
+			{"Passive point ceiling",gate(a.AIProgressionPointCeilingMet)},
+			{"Native preservation",a.AIAssessmentPreservation==7 and "^2 7/7" or "^8Unknown"},
+		}
+	end
+	for i,row in ipairs(rows) do drawRow(x,y+i*19,width,row[1],row[2]) end
+end
+
 function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	self.x,self.y = viewPort.x,viewPort.y
 	self.width,self.height = viewPort.width,viewPort.height
@@ -66,6 +141,9 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	local wide = self.width >= 520 and self.height >= 360
 	for _, panel in ipairs(panels) do
 		self.controls["panel_"..panel.id].shown = wide
+	end
+	for _,id in ipairs({"overview","checks"}) do
+		self.controls["dashboard_"..id].shown=wide and self.panelId=="dashboard"
 	end
 	self:ProcessControlsInput(inputEvents,viewPort)
 	SetDrawColor(1,1,1)
@@ -81,6 +159,11 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	SetDrawColor(1,1,1)
 	local panel = self.panels[self.panelId] or self.panels.dashboard
 	DrawString(self.x+196,self.y+84,"LEFT",18,"VAR",panel.label)
+	if panel.id=="dashboard" then
+		self:DrawDashboard(self.x+196,self.y+140,self.width-220)
+		self:DrawControls(viewPort)
+		return
+	end
 	drawWrapped(self.x+196,self.y+116,self.width-208,panel.description)
 	drawWrapped(self.x+196,self.y+176,self.width-208,
 		"Panel planned. Native calculations and workflow actions are not enabled in this workspace yet.")
