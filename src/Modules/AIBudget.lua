@@ -97,8 +97,8 @@ function budget.plan(maxChaos, offers)
 	local available = {}
 	for _,offer in ipairs(offers) do
 		if type(offer) ~= "table" or type(offer.id) ~= "string" or #offer.id < 1
-			or #offer.id > 64 or not offer.id:match("^[%w_-]+$") or seen[offer.id]
-			or not allocationSlots[offer.slot] or offer.equipped ~= nil then return nil end
+			or #offer.id > 64 or not offer.id:match("^[%w_-]+$") or seen[offer.id] or offer.id == "current"
+			or type(offer.slot) ~= "string" or not allocationSlots[offer.slot] or offer.equipped ~= nil then return nil end
 		seen[offer.id] = true
 		local price = budget.individual(maxChaos,offer.amount,offer.currency)
 		if price.AIBudgetAffordable == -1 then result.unknown = result.unknown + 1
