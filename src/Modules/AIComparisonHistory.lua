@@ -2,7 +2,7 @@
 -- state, approvals, requests, equipment, or saved builds.
 local json=require("dkjson")
 local M={}
-local kinds={"equipment","passive","assessment","gem","progression"}
+local kinds={"equipment","passive","assessment","gem","progression","budget"}
 local baselineKeys={"CombinedDPS","TotalEHP","Life","Mana","LifeUnreserved","ManaUnreserved",
 	"Str","Dex","Int","FireResist","ColdResist","LightningResist","ChaosResist","HitChance","CritChance"}
 local metricKeys={"CombinedDPS","TotalEHP","Life","Mana","AIAssessmentPreservation","AIPassiveRank","AIPassiveGainPerChange"}
@@ -179,6 +179,68 @@ local function projectProgression(view)
 	if not seen.reference then return nil end
 	return out
 end
+-- Separate offline budget history: no raw items, market claims or eligibility.
+local budgetMetrics={"CombinedDPS","TotalEHP","Life","ManaUnreserved","AIBudgetAffordable",
+	"AIBudgetCompatibilityMet","AIBudgetResourceMet","AIBudgetReferenceMet",
+	"AIBudgetPreservationMet","AIBudgetSkillsMet","AIBudgetItemsMet","AIResourceCalculatedCount",
+	"AIResourceSkillCount","AttributeRequirementsMet","ElementalResistanceCapsMet"}
+local budgetClasses={validated_scenario=true,retain_current=true,incompatible=true,unverified=true,
+	no_improvement=true,unknown_price=true,slot_conflict=true,over_budget=true}
+local function projectBudget(view)
+	if view.preservation~=7 or not int(view.maxChaos,1,10000)
+		or not progressionGate(view.referenceGate) or type(view.reference)~="table"
+		or type(view.rows)~="table" or #view.rows<2 or #view.rows>8
+		or type(view.marginal)~="table" or #view.marginal>12
+		or type(view.labels)~="table" then return nil end
+	local out={preservation=7,maxChaos=view.maxChaos,referenceGate=view.referenceGate,
+		reference=nums(view.reference,budgetMetrics),rows={},marginal={},labels={},
+		rawFrontier={},validatedFrontier={}}
+	local count=0
+	for id,label in pairs(view.labels) do
+		if not progressionId(id,64) or type(label)~="string" then return nil end
+		count=count+1
+		if count>3 then return nil end
+		out.labels[id]=clean(label,120)
+	end
+	local seen={}
+	for i,row in ipairs(view.rows) do
+		if type(row)~="table" or type(row.id)~="string" or #row.id<1 or #row.id>194
+			or not row.id:match("^[%w_+%-]+$") or seen[row.id] or row.rank~=i
+			or not budgetClasses[row.classification] or not progressionGate(row.validation) then return nil end
+		local r=nums(row,{"rank","cost","remaining","gain","perChaos","validation"})
+		r.id,r.classification=row.id,row.classification
+		r.stats=nums(row.stats,budgetMetrics)
+		out.rows[#out.rows+1]=r
+		seen[row.id]=r
+	end
+	if not seen.current or not seen[view.best] or view.best~=out.rows[1].id then return nil end
+	out.best=view.best
+	local edges={}
+	for _,e in ipairs(view.marginal) do
+		if type(e)~="table" or not seen[e.from] or not seen[e.to] or not out.labels[e.added]
+			or (e.known~=0 and e.known~=1) or (e.validated~=0 and e.validated~=1)
+			or not finite(e.cost) or e.cost<=0 or not finite(e.remaining) then return nil end
+		local key=e.from..":"..e.to
+		if edges[key] then return nil end
+		edges[key]=true
+		local r=nums(e,{"cost","remaining","known","validated","gain","perChaos","returnStatus",
+			"standaloneGain","interaction","interactionStatus","priorAverage","efficiencyChange","efficiencyStatus"})
+		r.from,r.to,r.added=e.from,e.to,e.added
+		out.marginal[#out.marginal+1]=r
+	end
+	for _,kind in ipairs({"rawFrontier","validatedFrontier"}) do
+		local list=view[kind]
+		if type(list)~="table" or #list>#out.rows then return nil end
+		local used={}
+		for _,id in ipairs(list) do
+			if not seen[id] or used[id] or not finite(seen[id].gain) or not finite(seen[id].cost)
+				or (kind=="validatedFrontier" and seen[id].validation~=1) then return nil end
+			used[id]=true
+			out[kind][#out[kind]+1]=id
+		end
+	end
+	return out
+end
 -- Project through the same bounded whitelist on write and read. Do not
 -- serialise live objects, raw item text, or executable candidate inputs.
 function M.project(kind,view)
@@ -189,6 +251,7 @@ function M.project(kind,view)
 	end
 	if kind=="gem" then return projectGem(view) end
 	if kind=="progression" then return projectProgression(view) end
+	if kind=="budget" then return projectBudget(view) end
 	if kind~="equipment" and kind~="passive" then return nil end
 	if view.preservation~=7 or type(view.rows)~="table" or #view.rows<1 or #view.rows>32
 		or type(view.reference)~="table" then return nil end

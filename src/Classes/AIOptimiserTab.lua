@@ -59,6 +59,9 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.passivePage = "results"
 	self.gemIndex = 1
 	self.gemPage = "results"
+	self.budgetPage = "allocations"
+	self.budgetIndex = 1
+	self.budgetEdgeIndex = 1
 	self.progressionPage = "routes"
 	self.progressionIndex = 1
 	self.progressionStateIndex = 1
@@ -158,6 +161,27 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 				1,#(states and result.states or result.rows))
 		end
 		self.controls[delta<0 and "progression_previous" or "progression_next"]=button
+	end
+	for index,page in ipairs({{"allocations","Allocations"},{"marginal","Marginal value"},{"frontier","Efficiency"}}) do
+		local id=page[1]
+		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*110,110,106,22},page[2],function() self.budgetPage=id end)
+		button.locked=function() return self.budgetPage==id end
+		self.controls["budget_"..id]=button
+	end
+	for index,step in ipairs({-1,1}) do
+		local delta=step
+		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*88,140,82,22},delta<0 and "Previous" or "Next",
+			function() self:MoveBudgetRow(delta) end)
+		button.enabled=function()
+			local result=self:GetBudgetView()
+			if not result then return false end
+			local edge=self.budgetPage=="marginal"
+			return integer((edge and self.budgetEdgeIndex or self.budgetIndex)+delta,
+				1,#(edge and result.marginal or result.rows))
+		end
+		self.controls[delta<0 and "budget_previous" or "budget_next"]=button
 	end
 	local ok,passed,total=pcall(self.SettingsFixture)
 	self.settingsFixturePassed=ok and passed==total and total==14
@@ -746,6 +770,110 @@ function AIOptimiserTabClass:DrawProgression(x,y,width)
 	DrawString(x,y+286,"LEFT",14,"VAR","^8"..(historical and "Previous preservation " or "Preservation ")..number(result.preservation).."/7 | No changes applied")
 end
 
+function AIOptimiserTabClass:GetBudgetView()
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	local view={state="unavailable"}
+	if trade then
+		local ok,value=pcall(trade.AIGetBudgetView,trade,self.build)
+		if ok and type(value)=="table" then view=value end
+	end
+	local result=view.result or (view.history and view.history.data)
+	if self.budgetResult~=result then
+		self.budgetResult=result
+		self.budgetIndex,self.budgetEdgeIndex=1,1
+	end
+	return result,view
+end
+
+function AIOptimiserTabClass:MoveBudgetRow(delta)
+	local result=self:GetBudgetView()
+	if not result then return end
+	if self.budgetPage=="marginal" then
+		local index=self.budgetEdgeIndex+delta
+		if integer(index,1,#result.marginal) then self.budgetEdgeIndex=index end
+	else
+		local index=self.budgetIndex+delta
+		if integer(index,1,#result.rows) then self.budgetIndex=index end
+	end
+end
+
+local function budgetLabel(result,id)
+	if id=="current" then return "Current equipment" end
+	local labels={}
+	for key in id:gmatch("[^+]+") do labels[#labels+1]=result.labels[key] or key end
+	return table.concat(labels," + ")
+end
+
+function AIOptimiserTabClass:DrawBudget(x,y,width)
+	local result,view=self:GetBudgetView()
+	if not result then
+		local messages={not_evaluated="No budget result in this session.",stale="Budget result outdated.",
+			failed="Latest budget evaluation failed.",unavailable="Budget evidence unavailable."}
+		drawWrapped(x,y+34,width,"^7"..(messages[view.state] or messages.unavailable))
+		drawWrapped(x,y+80,width,"^7A fresh guarded offline budget request is required. No trade or equipment actions here.")
+		return
+	end
+	local historical=view.state~="current"
+	DrawString(x,y+34,"LEFT",14,"VAR",historical and "^xFFD080Historical only - fresh evaluation required" or "^2Current native offline budget scenarios")
+	DrawString(x,y+52,"LEFT",14,"VAR","^7"..fitText("Evaluated ceiling: "..result.maxChaos.."c | Prices unverified",width))
+	DrawString(x,y+70,"LEFT",14,"VAR","^8"..fitText(historical and ("Current: "..view.state.." | "..(view.historyMatch and "Selected metrics match only" or "Baseline changed or unavailable")) or ("Request: "..result.id),width))
+	local offset=y+92
+	local rows={}
+	local status
+	if self.budgetPage=="marginal" then
+		local e=result.marginal[self.budgetEdgeIndex]
+		if not e then drawWrapped(x,offset,width,"^8No marginal additions returned."); return end
+		DrawString(x,offset,"LEFT",14,"VAR","^7"..fitText("Edge "..self.budgetEdgeIndex.."/"..#result.marginal..": "..e.from.." -> "..e.to,width))
+		DrawString(x,offset+17,"LEFT",14,"VAR","^7"..fitText("Add: "..budgetLabel(result,e.added),width))
+		offset=offset+18
+		rows={
+			{"Added cost / remaining (c)",number(e.cost,"%.6g").." / "..number(e.remaining,"%.6g")},
+			{"Marginal weighted gain (pp)",number(e.gain,"%+.3f")},
+			{"Marginal gain per chaos (pp/c)",number(e.perChaos,"%+.3f")},
+			{"Standalone weighted gain (pp)",number(e.standaloneGain,"%+.3f")},
+			{"Interaction (pp)",number(e.interaction,"%+.3f")},
+			{"Prior average / change (pp/c)",number(e.priorAverage,"%+.3f").." / "..number(e.efficiencyChange,"%+.3f")},
+			{"Native edge validation",e.known~=1 and "^8Unknown" or gate(e.validated)},
+		}
+		status=e.known~=1 and "^8Marginal evidence unavailable" or e.validated==1
+			and "^7Validated endpoints (not a purchase recommendation)" or "^xFFD080Unvalidated marginal comparison"
+	else
+		local row=result.rows[self.budgetIndex]
+		if not row then return end
+		DrawString(x,offset,"LEFT",14,"VAR","^7"..fitText("Rank "..row.rank.."/"..#result.rows..": "..budgetLabel(result,row.id),width))
+		DrawString(x,offset+17,"LEFT",14,"VAR","^8"..fitText("Scenario: "..row.id.." | "..row.classification:gsub("_"," "),width))
+		offset=offset+18
+		local s=row.id=="current" and result.reference or row.stats
+		rows={
+			{"Weighted gain",number(row.gain,"%+.3f%%")},
+			{"Cost / remaining (c)",number(row.cost,"%.6g").." / "..number(row.remaining,"%.6g")},
+			{"Gain per chaos (pp/c)",number(row.perChaos,"%+.3f")},
+			{"Validation / reference",gate(row.validation).." ^7/ "..gate(result.referenceGate)},
+		}
+		if self.budgetPage=="frontier" then
+			local function member(list,id)
+				for _,v in ipairs(list) do if v==id then return true end end
+				return false
+			end
+			rows[#rows+1]={"Raw efficiency frontier",member(result.rawFrontier,row.id) and "^7Included" or "^8Not included"}
+			rows[#rows+1]={"Validated efficiency frontier",member(result.validatedFrontier,row.id) and "^7Included" or "^8Not included"}
+			rows[#rows+1]={"Native top ranked scenario",row.id==result.best and "^7Yes" or "^8No"}
+		else
+			rows[#rows+1]={"Compatibility / resources",gate(s.AIBudgetCompatibilityMet).." ^7/ "..gate(s.AIBudgetResourceMet)}
+			rows[#rows+1]={"DPS (reference / scenario)",number(result.reference.CombinedDPS).." / "..number(s.CombinedDPS)}
+			rows[#rows+1]={"EHP (reference / scenario)",number(result.reference.TotalEHP).." / "..number(s.TotalEHP)}
+			rows[#rows+1]={"Life (reference / scenario)",number(result.reference.Life).." / "..number(s.Life)}
+		end
+		status=row.id=="current" and "^7Reference allocation"
+			or (result.eligible and result.eligible[row.id]) and "^2Validated offline scenario"
+			or "^xFFD080Not a validated improvement"
+	end
+	for i,pair in ipairs(rows) do drawRow(x,offset+i*17,width,pair[1],pair[2]) end
+	offset=offset+(#rows+1)*17
+	DrawString(x,offset,"LEFT",14,"VAR",historical and "^xFFD080No current recommendation" or status)
+	DrawString(x,offset+18,"LEFT",14,"VAR","^8"..(historical and "Previous preservation " or "Preservation ")..number(result.preservation).."/7 | No currency spent")
+end
+
 function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	self.x,self.y = viewPort.x,viewPort.y
 	self.width,self.height = viewPort.width,viewPort.height
@@ -778,6 +906,9 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	for _,id in ipairs({"routes","steps","states","previous","next"}) do
 		self.controls["progression_"..id].shown=function() return wide and self.panelId=="progression" and self.height>=580 and self.width>=600 end
 	end
+	for _,id in ipairs({"allocations","marginal","frontier","previous","next"}) do
+		self.controls["budget_"..id].shown=function() return wide and self.panelId=="budget" and self.height>=540 and self.width>=640 end
+	end
 	self:ProcessControlsInput(inputEvents,viewPort)
 	SetDrawColor(1,1,1)
 	if not wide then
@@ -792,6 +923,12 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	SetDrawColor(1,1,1)
 	local panel = self.panels[self.panelId] or self.panels.dashboard
 	DrawString(self.x+196,self.y+84,"LEFT",18,"VAR",panel.label)
+	if panel.id=="budget" then
+		if self.height<540 or self.width<640 then drawWrapped(self.x+196,self.y+116,self.width-220,"Enlarge the window to view budget scenarios.")
+		else self:DrawBudget(self.x+196,self.y+140,self.width-220) end
+		self:DrawControls(viewPort)
+		return
+	end
 	if panel.id=="progression" then
 		if self.height<580 or self.width<600 then drawWrapped(self.x+196,self.y+116,self.width-220,"Enlarge the window to view progression scenarios.")
 		else self:DrawProgression(self.x+196,self.y+140,self.width-220) end

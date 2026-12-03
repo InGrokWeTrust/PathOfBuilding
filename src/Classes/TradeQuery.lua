@@ -5962,6 +5962,56 @@ function TradeQueryClass:AIGetProgressionView(build)
 	return view
 end
 
+-- The budget panel keeps its own native evidence; a later manual trade
+-- comparison must not replace an offline allocation or frontier.
+function TradeQueryClass:AIStoreBudgetResult(build,request,report)
+	local view={build=build,revision=build.outputRevision,output=build.calcsTab.mainOutput,
+		spec=build.spec,groups=build.skillsTab.socketGroupList,level=build.characterLevel,
+		id=request.id,status="error"}
+	self.aiBudgetResult=view
+	local s=report.baseline
+	if report.status~="ok" or report.id~=request.id or report.kind~="budget"
+		or report.maxChaos~=request.maxChaos or request.expectedLevel~=build.characterLevel
+		or type(s)~="table" or s.CharacterLevel~=build.characterLevel
+		or s.AIBudgetPreservationCategories~=7 or s.AIBudgetPreservationMet~=1
+		or type(report.allocations)~="table" then return end
+	local labels={}
+	for _,offer in ipairs(request.offers) do
+		local name=offer.itemText:match("^[^\r\n]+\r?\n([^\r\n]+)")
+		labels[offer.id]=offer.slot..": "..(name or offer.id)
+	end
+	local eligible={}
+	for _,row in ipairs(report.allocations) do
+		if row.marketConfirmed~=0 then return end
+		eligible[row.id]=row.eligible==1 and row.validation==1 and row.classification=="validated_scenario"
+	end
+	local display=comparisonHistory.project("budget",{preservation=7,maxChaos=report.maxChaos,
+		referenceGate=s.AIBudgetReferenceMet,reference=s,rows=report.allocations,
+		marginal=report.marginal,best=report.best,rawFrontier=report.rawFrontier,
+		validatedFrontier=report.validatedFrontier,labels=labels})
+	if not display then return end
+	for k,v in pairs(display) do view[k]=v end
+	view.eligible=eligible
+	view.status="ok"
+end
+
+function TradeQueryClass:AIGetBudgetView(build)
+	local view={state="not_evaluated"}
+	if self.itemsTab.build~=build or not build.spec or not build.skillsTab or not build.calcsTab then
+		view.state="unavailable"; return view
+	end
+	view.history,view.historyMatch=self:AIHistoricalComparison(build,"budget")
+	local result=self.aiBudgetResult
+	if result then
+		if result.build~=build or build.buildFlag or result.revision~=build.outputRevision
+			or result.level~=build.characterLevel or result.output~=build.calcsTab.mainOutput
+			or result.spec~=build.spec or result.groups~=build.skillsTab.socketGroupList then view.state="stale"
+		elseif result.status~="ok" then view.state="failed"
+		else view.state="current"; view.result=result end
+	end
+	return view
+end
+
 function TradeQueryClass:AIGetDashboardSnapshot(build)
 	if self.itemsTab.build~=build or build.buildFlag or not build.calcsTab
 		or type(build.calcsTab.mainOutput)~="table" then return nil end
@@ -10404,6 +10454,19 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			if request.kind=="progression" then
 				local ok=pcall(self.AIStoreProgressionResult,self,build,request,report)
 				if not ok then self.aiProgressionResult=nil end
+			end
+			if request.kind=="budget" then
+				local ok=pcall(self.AIStoreBudgetResult,self,build,request,report)
+				if not ok then self.aiBudgetResult=nil end
+				-- Store independently from the existing equipment archive.
+				pcall(function()
+					local v=self.aiBudgetResult
+					if v and v.status=="ok" then
+						self:AILoadComparisonHistory(dir,build)
+						local record=comparisonHistory.store(dir,build,"budget",request.id,v,report.generatedAt)
+						if record then self.aiComparisonHistory.budget=record end
+					end
+				end)
 			end
 			-- Archive failure never invalidates or republishes the native result.
 			pcall(self.AIRecordComparisonHistory,self,dir,build,request,report)
