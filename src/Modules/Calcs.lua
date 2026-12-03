@@ -79,6 +79,7 @@ end
 ---@field repItem Item?
 ---@field repItems table<string, Item>? AI simultaneous replacement map keyed by actual equipment slot
 ---@field aiSkillGroups table? Detached calculation-only socket groups for AI gem evaluation
+---@field aiCharacterLevel number? Bounded future player level for isolated CALCULATOR scenarios
 ---@field toggleFlask Item? Item object used as a table key.
 ---@field toggleTincture Item? Item object used as a table key.
 ---@field conditions string[]?
@@ -607,6 +608,7 @@ local function aiPassiveOutput(build, override, captureReservation)
 		return env.player.output, extra, {
 			effectiveItems = env.player.itemList, mainSkill = env.player.mainSkill,
 			activeSkills = env.player.activeSkillList, reservation = reservation,
+			playerLevel = env.player.level, enemyLevel = env.enemyLevel,
 		}
 	end)
 	GlobalCache.cachedData["CALCULATOR"] = priorCache
@@ -622,6 +624,21 @@ function calcs.getAIGemBaseline(build)
 	if not output then return nil, reason, phaseOrExtra, nativeOrErrorLine end
 	nativeOrErrorLine.skillGroups = groups
 	return output, nativeOrErrorLine
+end
+
+-- Future levels are calculator-only. Do not edit the saved level or
+-- derive stats from estimated per-level gains. Return the identical override
+-- for subsequent native per-skill resource probes.
+function calcs.getAIProgressionLevelOutput(build, level)
+	if type(level) ~= "number" or type(build.characterLevel) ~= "number"
+		or level < build.characterLevel or level > 100 or level % 1 ~= 0 then return nil,11 end
+	local groups = aiDetachedSkillGroups(build)
+	local override = { aiSkillGroups = groups, aiCharacterLevel = level }
+	local output, reason, extra, native = aiPassiveOutput(build, override)
+	if not output then return nil,reason end
+	if native.playerLevel ~= level then return nil,12 end
+	native.skillGroups, native.extraPoints = groups, extra
+	return output,native,override
 end
 
 -- Native reservation evidence for an unchanged detached skill view.
