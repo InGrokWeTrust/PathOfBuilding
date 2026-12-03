@@ -26,7 +26,24 @@ class WaitForChild(Exception):
 
 
 class StopWorkflow(Exception):
-    pass
+    def __init__(self, reason, diagnostic=None):
+        super().__init__(reason)
+        self.diagnostic = diagnostic
+
+
+def child_diagnostic(report, child):
+    """Accept fixed numeric native diagnostics only; no arbitrary text."""
+    if "workflowDiagnostic" not in report:
+        return None
+    d = report["workflowDiagnostic"]
+    limits = {"phase": (1, 3), "code": (1, 99), "categories": (0, 7),
+              "category": (0, 7), "errorLine": (0, 1000000)}
+    if (report.get("status") != "error" or type(d) is not dict or set(d) != set(limits)
+            or any(type(d[k]) is not int or not lo <= d[k] <= hi
+                   for k, (lo, hi) in limits.items())
+            or (d["phase"] in (1, 3) and d["code"] > 8)):
+        raise BridgeError("Invalid workflow diagnostic.")
+    return dict(d, childId=child["id"], childKind=child["kind"])
 
 
 def validate_workflow(job, league, level, budget):
@@ -126,6 +143,10 @@ def run_child(root, parent, child, started, now, *, initial=False):
     current = current_request(root)
     if path.exists():
         report = read_local(path, MAX_REPORT)
+        if type(report) is not dict:
+            raise BridgeError("Invalid workflow child report.")
+        diagnostic = child_diagnostic(report, child)
+        report = {k: v for k, v in report.items() if k != "workflowDiagnostic"}
         if child["kind"] == "trade_search":
             if batch_path(root, child).exists():
                 validate_result(report, child, load_batch(root, child))
@@ -136,7 +157,7 @@ def run_child(root, parent, child, started, now, *, initial=False):
         if not started <= report["generatedAt"] <= now:
             raise StopWorkflow("child_timestamp_mismatch")
         if report["status"] != "ok":
-            raise StopWorkflow("child_failed")
+            raise StopWorkflow("child_failed", diagnostic)
         if report["generatedAt"] >= started + WORKFLOW_SECONDS:
             raise StopWorkflow("workflow_expired")
         return report
@@ -236,6 +257,8 @@ def workflow_cycle(root, args, branch, parent):
         return str(exc)
     except StopWorkflow as exc:
         report.update(status="error", reason=str(exc))
+        if exc.diagnostic is not None:
+            report["diagnostic"] = exc.diagnostic
     except BridgeError:
         # No arbitrary exception text or partial recommendation leaves the PC.
         report.update(status="error", reason="invalid_workflow_evidence")
