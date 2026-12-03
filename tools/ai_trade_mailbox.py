@@ -1500,6 +1500,13 @@ def validate_report(report, job):
 def cycle(root, args):
     branch = verify_private()
     job = read_remote("request.json", branch, MAX_REQUEST)
+    if (root / "workflow-active.json").exists() or (isinstance(job, dict) and job.get("kind") == "workflow"):
+        from ai_build_workflow import protect_active, workflow_cycle
+        protect_active(root, job, branch)
+        if isinstance(job, dict) and job.get("kind") == "workflow":
+            return workflow_cycle(root, args, branch, job)
+    if isinstance(job, dict) and isinstance(job.get("id"), str) and job["id"].startswith("wf-"):
+        raise BridgeError("Workflow child IDs are reserved for local execution.")
     if job is None:
         return "No request in private mailbox."
     if isinstance(job, dict) and job.get("kind") == "trade_search":
