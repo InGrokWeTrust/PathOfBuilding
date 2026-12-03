@@ -4,13 +4,13 @@
 -- Read-only native evidence and session-local planning preferences; no execution or save actions.
 local AIOptimiserTabClass = newClass("AIOptimiserTab", "ControlHost", "Control")
 
--- Stable panel IDs. Dashboard, settings, equipment and passive evidence are implemented.
+-- Stable panel IDs. Dashboard, settings, equipment, passive and gem evidence are implemented.
 local panels = {
 	{id="dashboard",label="Dashboard",description="Current build assessment and compatibility."},
 	{id="settings",label="Settings",description="Budget, target level and optimisation priorities."},
 	{id="equipment",label="Equipment",description="Equipment comparisons and manual trade evidence."},
 	{id="passives",label="Passive tree",description="Allocation and refund comparisons."},
-	{id="skills",label="Skill gems",description="Gem and reservation comparisons."},
+	{id="skills",label="Skill gems",description="Guarded native gem comparisons."},
 	{id="progression",label="Progression",description="Future-level milestones."},
 	{id="budget",label="Budget and ranking",description="Weighted gain, cost and value comparisons."},
 	{id="workflow",label="Workflow",description="Execution controls, status and diagnostics."},
@@ -57,6 +57,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.equipmentIndex = 1
 	self.passiveIndex = 1
 	self.passivePage = "results"
+	self.gemIndex = 1
+	self.gemPage = "results"
 	self.panels = {}
 	for index, panel in ipairs(panels) do
 		self.panels[panel.id] = panel
@@ -113,6 +115,25 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			return result~=nil and integer(self.passiveIndex+delta,1,#result.rows)
 		end
 		self.controls[delta<0 and "passive_previous" or "passive_next"]=button
+	end
+	for index,page in ipairs({{"results","Comparisons"},{"changes","Gem changes"},{"checks","Compatibility"}}) do
+		local id=page[1]
+		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*100,110,96,22},page[2],function() self.gemPage=id end)
+		button.locked=function() return self.gemPage==id end
+		self.controls["gem_"..id]=button
+	end
+	for index,step in ipairs({-1,1}) do
+		local delta=step
+		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*88,140,82,22},delta<0 and "Previous" or "Next",
+			function() self:MoveGemRow(delta) end)
+		button.enabled=function()
+			local view=self:GetGemView()
+			local result=view.result or (view.history and view.history.data)
+			return result~=nil and integer(self.gemIndex+delta,1,#result.rows)
+		end
+		self.controls[delta<0 and "gem_previous" or "gem_next"]=button
 	end
 	local ok,passed,total=pcall(self.SettingsFixture)
 	self.settingsFixturePassed=ok and passed==total and total==14
@@ -500,6 +521,101 @@ function AIOptimiserTabClass:DrawPassives(x,y,width)
 	DrawString(x,y+252,"LEFT",14,"VAR","^8Preservation "..number(result.preservation).."/7 | No points spent")
 end
 
+function AIOptimiserTabClass:GetGemView()
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	if trade then
+		local ok,view=pcall(trade.AIGetGemView,trade,self.build)
+		if ok and type(view)=="table" then
+			local result=view.result or (view.history and view.history.data)
+			if self.gemResult~=result then self.gemResult=result; self.gemIndex=1 end
+			return view
+		end
+	end
+	return {state="unavailable"}
+end
+
+function AIOptimiserTabClass:MoveGemRow(delta)
+	local view=self:GetGemView()
+	local result=view.result or (view.history and view.history.data)
+	local index=self.gemIndex+delta
+	if result and integer(index,1,#result.rows) then self.gemIndex=index end
+end
+
+function AIOptimiserTabClass:DrawGems(x,y,width)
+	local view=self:GetGemView()
+	local historical=view.state~="current" and view.history~=nil
+	local result=view.result or (historical and view.history.data)
+	if not result then
+		local messages={not_evaluated="No gem comparison in this session.",stale="Gem comparison outdated.",
+			failed="Latest gem evaluation failed.",unavailable="Gem evidence unavailable."}
+		drawWrapped(x,y+34,width,"^7"..(messages[view.state] or messages.unavailable))
+		drawWrapped(x,y+80,width,"^7A fresh guarded gem request is required. No gems are changed here.")
+		return
+	end
+	local row=result.rows[self.gemIndex]
+	if not row then return end
+	DrawString(x,y+34,"LEFT",14,"VAR",historical and "^xFFD080Historical only - fresh evaluation required" or "^2Current native gem comparison")
+	DrawString(x,y+52,"LEFT",14,"VAR","^7"..fitText("Row "..self.gemIndex.."/"..#result.rows..": "..row.id,width))
+	if historical then
+		DrawString(x,y+70,"LEFT",14,"VAR","^8"..fitText("Current state: "..view.state.." | "..(view.historyMatch and "Selected metrics match only" or "Baseline changed or unavailable"),width))
+	else
+		DrawString(x,y+70,"LEFT",14,"VAR","^8"..fitText("Request: "..result.id,width))
+	end
+	local offset=y+92
+	local changes=result.changes[row.id] or {}
+	if row.status=="rejected" then
+		DrawString(x,offset,"LEFT",14,"VAR","^1"..(historical and "Previously rejected" or "Candidate rejected").." (code "..number(row.code)..")")
+		offset=offset+18
+		if self.gemPage~="changes" then
+			drawWrapped(x,offset,width,"^7No evaluated candidate statistics. See Gem changes for the rejected proposal.")
+			return
+		end
+	end
+	if self.gemPage=="changes" then
+		if #changes==0 then DrawString(x,offset,"LEFT",14,"VAR","^7Reference - no proposed changes"); return end
+		for _,c in ipairs(changes) do
+			DrawString(x,offset,"LEFT",14,"VAR","^8Group "..number(c.group).." / Gem "..number(c.index))
+			DrawString(x,offset+16,"LEFT",14,"VAR","^7"..fitText("Expected: "..c.oldName.." | L"..number(c.oldLevel).." Q"..number(c.oldQuality).."%",width))
+			DrawString(x,offset+32,"LEFT",14,"VAR","^7"..fitText("Proposed: "..c.name.." | L"..number(c.level).." Q"..number(c.quality).."%",width))
+			offset=offset+50
+		end
+		return
+	end
+	local s,ref=row.stats or {},result.reference or {}
+	local rows
+	if self.gemPage=="checks" then
+		rows={
+			{"Compatibility / resources",gate(s.AIGemCompatibility).." ^7/ "..gate(s.AIGemResourceStatus)},
+			{"Requirements / attributes",gate(s.AIGemRequirementsMet).." ^7/ "..gate(s.AIGemAttributesMet)},
+			{"Sockets / supports",gate(s.AIGemSocketsMet).." ^7/ "..gate(s.AIGemSupportsMet)},
+			{"Main / active skills",gate(s.AIGemMainSkillMet).." ^7/ "..gate(s.AIGemActiveSkillsMet)},
+			{"Items / triggers",gate(s.AIGemItemsMet).." ^7/ "..gate(s.AIGemTriggersMet)},
+			{"Reservation / activation",gate(s.AIGemResourceReservationMet).." ^7/ "..gate(s.AIGemResourceActivationMet)},
+			{"Skills calculated / total",number(s.AIResourceCalculatedCount).." / "..number(s.AIResourceSkillCount)},
+			{"Mana burst / combat margin",number(s.AIManaFullPoolBurstMargin).." / "..number(s.AIManaAllRatesCombatMargin,"%.2f")},
+			{"Unaffordable skills",number(s.AIGemResourceUnaffordableSkills)},
+		}
+	else
+		rows={
+			{"Weighted gain / rank",number(row.score,"%+.3f%%").." / "..number(s.AIGemRank)},
+			{"Changes / gain per change",number(#changes).." / "..number(s.AIGemGainPerChange,"%.3f%%")},
+			{"Compatibility / resources",gate(s.AIGemCompatibility).." ^7/ "..gate(s.AIGemResourceStatus)},
+			{"DPS (reference / candidate)",number(ref.CombinedDPS).." / "..number(s.CombinedDPS)},
+			{"EHP (reference / candidate)",number(ref.TotalEHP).." / "..number(s.TotalEHP)},
+			{"Life (reference / candidate)",number(ref.Life).." / "..number(s.Life)},
+			{"Free mana (ref / candidate)",number(ref.ManaUnreserved).." / "..number(s.ManaUnreserved)},
+		}
+	end
+	for i,pair in ipairs(rows) do drawRow(x,offset+(i-1)*17,width,pair[1],pair[2]) end
+	local status=historical and "^xFFD080No current recommendation"
+		or row.id=="reference" and "^7Current reference"
+		or (s.AIGemRecommendationEligible==1 and s.AIGemCompatibility==1 and s.AIGemResourceStatus==1
+			and s.AIGemPreservationMet==1 and s.AIGemPreservationCategories==7)
+			and "^2Validated comparison" or "^xFFD080Not a validated improvement"
+	DrawString(x,offset+#rows*17,"LEFT",14,"VAR",status)
+	DrawString(x,offset+#rows*17+17,"LEFT",14,"VAR","^8"..(historical and "Previous preservation " or "Preservation ")..number(result.preservation).."/7 | No gems changed")
+end
+
 function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	self.x,self.y = viewPort.x,viewPort.y
 	self.width,self.height = viewPort.width,viewPort.height
@@ -526,6 +642,9 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	for _,id in ipairs({"results","changes","previous","next"}) do
 		self.controls["passive_"..id].shown=function() return wide and self.panelId=="passives" end
 	end
+	for _,id in ipairs({"results","changes","checks","previous","next"}) do
+		self.controls["gem_"..id].shown=function() return wide and self.panelId=="skills" and self.height>=440 end
+	end
 	self:ProcessControlsInput(inputEvents,viewPort)
 	SetDrawColor(1,1,1)
 	if not wide then
@@ -540,6 +659,12 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	SetDrawColor(1,1,1)
 	local panel = self.panels[self.panelId] or self.panels.dashboard
 	DrawString(self.x+196,self.y+84,"LEFT",18,"VAR",panel.label)
+	if panel.id=="skills" then
+		if self.height<440 then drawWrapped(self.x+196,self.y+116,self.width-220,"Enlarge the window to view gem comparisons.")
+		else self:DrawGems(self.x+196,self.y+140,self.width-220) end
+		self:DrawControls(viewPort)
+		return
+	end
 	if panel.id=="passives" then
 		self:DrawPassives(self.x+196,self.y+140,self.width-220)
 		self:DrawControls(viewPort)

@@ -5765,7 +5765,8 @@ function TradeQueryClass:AIRecordComparisonHistory(dir,build,request,report)
 	local kind,view
 	if request.kind=="assessment" then kind,view="assessment",self.aiDashboardAssessment
 	elseif request.kind=="budget" or request.kind=="trade_search" then kind,view="equipment",self.aiEquipmentResult
-	elseif request.kind=="passive" then kind,view="passive",self.aiPassiveResult end
+	elseif request.kind=="passive" then kind,view="passive",self.aiPassiveResult
+	elseif request.kind=="gem" then kind,view="gem",self.aiGemResult end
 	if not kind or not view or view.status=="error" then return end
 	self:AILoadComparisonHistory(dir,build)
 	local record=comparisonHistory.store(dir,build,kind,request.id,view,report.generatedAt)
@@ -5836,6 +5837,65 @@ function TradeQueryClass:AIGetPassiveView(build)
 			or result.level~=build.characterLevel or result.output~=build.calcsTab.mainOutput
 			or (result.reference and result.reference.AIPassivePointsUsed~=view.used) then
 			view.state="stale"
+		elseif result.status~="ok" then view.state="failed"
+		else view.state="current"; view.result=result end
+	end
+	return view
+end
+
+-- Gem UI consumes only the completed guarded report and its validated request.
+-- Keep request identities separate from native metrics, especially for stale targets.
+function TradeQueryClass:AIStoreGemResult(build,request,report)
+	local view={build=build,revision=build.outputRevision,output=build.calcsTab.mainOutput,
+		groups=build.skillsTab.socketGroupList,level=build.characterLevel,id=request.id,
+		status="error",rows={},changes={}}
+	self.aiGemResult=view
+	if report.status~="ok" or report.id~=request.id or report.kind~="gem"
+		or type(report.baseline)~="table" or report.baseline.AIGemPreservationCategories~=7
+		or report.baseline.CharacterLevel~=build.characterLevel
+		or type(report.candidates)~="table" or #report.candidates~=#request.candidates+1 then return end
+	local function gemName(id)
+		local g=build.data.gems[id]
+		return (g and type(g.name)=="string" and g.name or id):gsub("[%c%^]"," "):sub(1,160)
+	end
+	view.changes.reference={}
+	for _,row in ipairs(request.candidates) do
+		local changes={}
+		for _,c in ipairs(row.changes) do
+			changes[#changes+1]={group=row.groupIndex,index=c.gemIndex,
+				oldName=gemName(c.expectedGemId),name=gemName(c.gemId),
+				oldLevel=c.expectedLevel,oldQuality=c.expectedQuality,level=c.level,quality=c.quality}
+		end
+		view.changes[row.id]=changes
+	end
+	local seen={}
+	for _,row in ipairs(report.candidates) do
+		local changes=view.changes[row.id]
+		if not changes or seen[row.id] then return end
+		seen[row.id]=true
+		if row.status=="evaluated" then
+			local s=row.stats
+			if type(s)~="table" or s.AIGemPreservationCategories~=7 or s.AIGemPreservationMet~=1
+				or row.changes~=#changes then return end
+		elseif row.status~="rejected" or row.id=="reference" or row.preservationCategories~=7 then return end
+	end
+	if not seen.reference then return end
+	view.reference,view.rows,view.preservation=report.baseline,report.candidates,7
+	if not comparisonHistory.project("gem",view) then return end
+	view.status="ok"
+end
+
+function TradeQueryClass:AIGetGemView(build)
+	local view={state="not_evaluated"}
+	if self.itemsTab.build~=build or not build.skillsTab or not build.calcsTab then
+		view.state="unavailable"; return view
+	end
+	view.history,view.historyMatch=self:AIHistoricalComparison(build,"gem")
+	local result=self.aiGemResult
+	if result then
+		if result.build~=build or build.buildFlag or result.revision~=build.outputRevision
+			or result.level~=build.characterLevel or result.output~=build.calcsTab.mainOutput
+			or result.groups~=build.skillsTab.socketGroupList then view.state="stale"
 		elseif result.status~="ok" then view.state="failed"
 		else view.state="current"; view.result=result end
 	end
@@ -10276,6 +10336,11 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	if written and closed then
 		local renamed, renameError = os.rename(path .. ".tmp", path)
 		if renamed then
+			-- Gem presentation cannot interfere with native result publication.
+			if request.kind=="gem" then
+				local ok=pcall(self.AIStoreGemResult,self,build,request,report)
+				if not ok then self.aiGemResult=nil end
+			end
 			-- Archive failure never invalidates or republishes the native result.
 			pcall(self.AIRecordComparisonHistory,self,dir,build,request,report)
 			state("Published locally: " .. request.id .. " (" .. report.status .. ")")

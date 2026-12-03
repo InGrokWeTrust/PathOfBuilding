@@ -2,7 +2,7 @@
 -- state, approvals, requests, equipment, or saved builds.
 local json=require("dkjson")
 local M={}
-local kinds={"equipment","passive","assessment"}
+local kinds={"equipment","passive","assessment","gem"}
 local baselineKeys={"CombinedDPS","TotalEHP","Life","Mana","LifeUnreserved","ManaUnreserved",
 	"Str","Dex","Int","FireResist","ColdResist","LightningResist","ChaosResist","HitChance","CritChance"}
 local metricKeys={"CombinedDPS","TotalEHP","Life","Mana","AIAssessmentPreservation","AIPassiveRank","AIPassiveGainPerChange"}
@@ -55,6 +55,54 @@ local function nodes(list)
 	end
 	return out
 end
+-- Gem history stores only the bounded display projection. Proposed saved
+-- values are not proof of actual current gems after a restart or a rejection.
+local gemMetrics={"CombinedDPS","TotalEHP","Life","ManaUnreserved","LifeUnreserved","CritChance",
+	"AIGemRank","AIGemGainPerChange","AIGemCompatibility","AIGemResourceStatus",
+	"AIGemRequirementsMet","AIGemSocketsMet","AIGemSupportsMet","AIGemTriggersMet",
+	"AIGemMainSkillMet","AIGemActiveSkillsMet","AIGemItemsMet","AIGemAttributesMet",
+	"AIGemResourceReservationMet","AIGemResourceActivationMet","AIResourceCalculatedCount",
+	"AIResourceSkillCount","AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin",
+	"AIGemResourceUnaffordableSkills","AIGemAppliedChangedSupports","AIGemChangedSupports"}
+local function gemChanges(changes)
+	if type(changes)~="table" or #changes>3 then return nil end
+	local result={}
+	for _,c in ipairs(changes) do
+		if type(c)~="table" or not int(c.group,1,100) or not int(c.index,1,100)
+			or not int(c.oldLevel,1,100) or not int(c.oldQuality,0,100)
+			or not int(c.level,1,41) or not int(c.quality,0,23)
+			or type(c.oldName)~="string" or type(c.name)~="string" then return nil end
+		result[#result+1]={group=c.group,index=c.index,oldName=clean(c.oldName,160),
+			name=clean(c.name,160),oldLevel=c.oldLevel,oldQuality=c.oldQuality,
+			level=c.level,quality=c.quality}
+	end
+	return result
+end
+local function projectGem(view)
+	if view.preservation~=7 or type(view.reference)~="table" or type(view.rows)~="table"
+		or #view.rows<2 or #view.rows>5 or type(view.changes)~="table" then return nil end
+	local out={preservation=7,reference=nums(view.reference,gemMetrics),rows={},changes={}}
+	local seen={}
+	for _,row in ipairs(view.rows) do
+		if type(row)~="table" or type(row.id)~="string" or #row.id>64
+			or not row.id:match("^[%w_-]+$") or seen[row.id]
+			or (row.status~="evaluated" and row.status~="rejected") then return nil end
+		seen[row.id]=true
+		local changes=gemChanges(view.changes[row.id])
+		if not changes or (row.id=="reference" and #changes~=0)
+			or (row.id~="reference" and #changes<1) then return nil end
+		local r={id=row.id,status=row.status,stats={}}
+		if row.status=="evaluated" then
+			if not finite(row.score) and row.score~=nil then return nil end
+			r.score=row.score
+			r.stats=nums(row.stats,gemMetrics)
+		elseif int(row.code,0,999) then r.code=row.code end
+		out.rows[#out.rows+1]=r
+		out.changes[row.id]=changes
+	end
+	if not seen.reference then return nil end
+	return out
+end
 -- Project through the same bounded whitelist on write and read. Do not
 -- serialise live objects, raw item text, or executable candidate inputs.
 function M.project(kind,view)
@@ -63,6 +111,7 @@ function M.project(kind,view)
 		if type(view.stats)~="table" or view.stats.AIAssessmentPreservation~=7 then return nil end
 		return {stats=nums(view.stats,metricKeys),preservation=7}
 	end
+	if kind=="gem" then return projectGem(view) end
 	if kind~="equipment" and kind~="passive" then return nil end
 	if view.preservation~=7 or type(view.rows)~="table" or #view.rows<1 or #view.rows>32
 		or type(view.reference)~="table" then return nil end
