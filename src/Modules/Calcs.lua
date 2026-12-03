@@ -429,7 +429,29 @@ function calcs.isAIWeaponPairValid(weaponInfo, mainHand, offHand)
 		and ((mainType == "Wand") == (offType == "Wand"))) or false
 end
 
-function calcs.getAICombinationOutput(build, replacements)
+-- Clone only mutable skill group and gem instances. Retain native gem data,
+-- granted effects and item identities; never replace the build's saved lists.
+-- The same detached view is used by the main, Full DPS and trigger passes.
+local function aiDetachedSkillGroups(build)
+	local groups = {}
+	for i, group in ipairs(build.skillsTab.socketGroupList) do
+		local copy = {}
+		for key, value in pairs(group) do copy[key] = value end
+		copy.gemList = {}
+		copy.displayGemList, copy.displaySkillList, copy.displaySkillListCalcs = nil, nil, nil
+		for j, gem in ipairs(group.gemList) do
+			local instance = {}
+			for key, value in pairs(gem) do instance[key] = value end
+			instance.displayEffect, instance.supportEffect = nil, nil
+			copy.gemList[j] = instance
+		end
+		groups[i] = copy
+	end
+	return groups
+end
+
+-- Optional detached mode for the budget optimiser; legacy callers are unchanged.
+function calcs.getAICombinationOutput(build, replacements, detached)
 	if type(replacements) ~= "table" then return nil, nil, 1 end
 	local count, items = 0, {}
 	local tab = build.itemsTab
@@ -459,7 +481,8 @@ function calcs.getAICombinationOutput(build, replacements)
 	local phase = 10
 	local ok, output, details, rejected = pcall(function()
 		GlobalCache.cachedData["CALCULATOR"] = {}
-		local override = { repItems = items }
+		local groups = detached and aiDetachedSkillGroups(build) or nil
+		local override = { repItems = items, aiSkillGroups = groups }
 		local env, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = calcs.initEnv(build, "CALCULATOR", override)
 		phase = 11
 		for slot, item in pairs(replacements) do
@@ -485,7 +508,7 @@ function calcs.getAICombinationOutput(build, replacements)
 			env.player.output.FullDotDPS = full.TotalDotDPS
 		end
 		return env.player.output, {
-			repItems = items, effectiveItems = env.player.itemList,
+			repItems = items, effectiveItems = env.player.itemList, skillGroups = groups,
 			mainSkill = env.player.mainSkill, activeSkills = env.player.activeSkillList,
 		}
 	end)
@@ -589,27 +612,6 @@ local function aiPassiveOutput(build, override, captureReservation)
 	GlobalCache.cachedData["CALCULATOR"] = priorCache
 	if ok and type(output) == "table" and type(output.Life) == "number" then return output, nil, extra, native end
 	return nil, 5, phase, not ok and (tonumber(tostring(output):match(":(%d+):")) or 0) or 0
-end
-
--- Clone only mutable skill group and gem instances. Retain native gem data,
--- granted effects and item identities; never replace the build's saved lists.
--- The same detached view is used by the main, Full DPS and trigger passes.
-local function aiDetachedSkillGroups(build)
-	local groups = {}
-	for i, group in ipairs(build.skillsTab.socketGroupList) do
-		local copy = {}
-		for key, value in pairs(group) do copy[key] = value end
-		copy.gemList = {}
-		copy.displayGemList, copy.displaySkillList, copy.displaySkillListCalcs = nil, nil, nil
-		for j, gem in ipairs(group.gemList) do
-			local instance = {}
-			for key, value in pairs(gem) do instance[key] = value end
-			instance.displayEffect, instance.supportEffect = nil, nil
-			copy.gemList[j] = instance
-		end
-		groups[i] = copy
-	end
-	return groups
 end
 
 -- Unchanged native baseline using the isolated gem calculation path.
