@@ -5709,6 +5709,59 @@ end
 -- compatibility evidence. Numeric diagnostics only, no candidate changes.
 -- UI reads only the current MAIN output and the latest successful guarded
 -- assessment from this build session. Never invoke a calculator from Draw.
+-- Session-only equipment presentation. The request/result transport remains
+-- the sole authority for manual approval, validation and publication.
+function TradeQueryClass:AIStoreEquipmentResult(build,request,report,batch)
+	local view={build=build,revision=build.outputRevision,output=build.calcsTab.mainOutput,
+		level=build.characterLevel,id=request.id,kind=request.kind,maxChaos=request.maxChaos,
+		slot=request.slot,status=report.status,rows={},labels={}}
+	local function label(text)
+		-- Item names are local display text, not a shell argument or a command.
+		local name=type(text)=="string" and text:match("^[^\r\n]+\r?\n([^\r\n]+)") or nil
+		return name and name:gsub("[%c%^]"," "):sub(1,80) or nil
+	end
+	for _,entry in ipairs(request.offers or (batch and batch.candidates) or {}) do
+		view.labels[entry.id]=label(entry.itemText)
+	end
+	if report.status=="ok" then
+		if request.kind=="trade_search" then
+			local e=report.evaluation
+			if type(e)=="table" and e.preservation==7 then
+				view.reference,view.referenceGate,view.preservation=e.reference,e.referenceGate,e.preservation
+				view.bestPerformance,view.bestValue=e.bestPerformance,e.bestValue
+				view.rows=e.rows
+			else view.status="error" end
+		elseif request.kind=="budget" then
+			local s=report.baseline
+			if type(s)=="table" and s.AIBudgetPreservationCategories==7 and s.AIBudgetPreservationMet==1 then
+				view.reference,view.referenceGate,view.preservation=s,s.AIBudgetReferenceMet,7
+				view.bestPerformance=report.best
+				view.rows=report.allocations
+			else view.status="error" end
+		end
+	end
+	if type(view.rows)~="table" or #view.rows>16 then view.status="error"; view.rows={} end
+	self.aiEquipmentResult=view
+end
+
+function TradeQueryClass:AIGetEquipmentView(build)
+	local view={state="not_evaluated"}
+	if self.itemsTab.build~=build then return view end
+	local pending=self.aiEquipmentPending
+	if pending and pending.build==build then
+		view.pending=pending
+	end
+	local result=self.aiEquipmentResult
+	if result then
+		if result.build~=build or build.buildFlag or result.revision~=build.outputRevision
+			or result.level~=build.characterLevel or result.output~=build.calcsTab.mainOutput then
+			view.state="stale"
+		elseif result.status~="ok" then view.state="failed"
+		else view.state="current"; view.result=result end
+	end
+	return view
+end
+
 function TradeQueryClass:AIGetDashboardSnapshot(build)
 	if self.itemsTab.build~=build or build.buildFlag or not build.calcsTab
 		or type(build.calcsTab.mainOutput)~="table" then return nil end
@@ -6024,6 +6077,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	local now = os.time()
 	if self.aiAnalysisPollAt and now >= self.aiAnalysisPollAt and now - self.aiAnalysisPollAt < (self.aiAnalysisPollInterval or 5) then return end
 	self.aiAnalysisPollAt = now
+	self.aiEquipmentPending=nil
 	self.aiAnalysisPollInterval = 5 -- idle, invalid or completed request
 	local root = os.getenv("LOCALAPPDATA")
 	if not root or root == "" then return end
@@ -6093,6 +6147,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		local reason
 		manualBatch,reason=bridgeReadManualBatch(dir,request)
 		if not manualBatch then
+			self.aiEquipmentPending={build=self.itemsTab.build,id=request.id,slot=request.slot,
+				level=request.expectedLevel,maxChaos=request.maxChaos,maxCandidates=request.maxCandidates,
+				state=reason=="missing" and "approval_required" or "invalid_evidence"}
 			state(reason=="missing" and "Waiting: local manual approval and evidence" or "Rejected: invalid local manual evidence")
 			return
 		end
@@ -10123,6 +10180,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		end
 	end
 	if request.kind == "assessment" then self:AIStoreDashboardAssessment(build,report) end
+	if request.kind=="trade_search" or request.kind=="budget" then self:AIStoreEquipmentResult(build,request,report,manualBatch) end
 	local encodedOk, encoded = pcall(dkjson.encode, report, { indent = true })
 	if not encodedOk or type(encoded) ~= "string" then state("Encoding error: " .. tostring(encoded)); return end
 	local result = io.open(path .. ".tmp", "w")
