@@ -3871,6 +3871,159 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			stats.AIReservationCombinationChecks,stats.AIReservationCombinationPassed = checks,passed
 			stats.AIReservationCombinationFailedCount = failed
 		end
+		-- Reservation-specific validation gate, shared with future ranking.
+		if request.id == "jug-reservation-sustainability-20261203-01" then
+			local stats = report.baseline
+			stats.AIReservationSustainabilityTest = -1
+			local checks,passed,failed = 0,0,0
+			local function check(value)
+				checks = checks + 1
+				if value then passed = passed + 1 else
+					failed = failed + 1
+					if failed <= 16 then stats["AIReservationSustainabilityFailedCheck"..failed] = checks end
+				end
+			end
+			local calcs = build.calcsTab.calcs
+			local function equal(a,b)
+				return type(a) == "number" and type(b) == "number"
+					and math.abs(a-b) <= 1e-9 * math.max(1,math.abs(a),math.abs(b))
+			end
+			local ok,err = pcall(function()
+				local reference,why,audit = bridgeEvaluateReservation(build,nil,function()
+					return calcs.getAIReservationBaseline(build)
+				end)
+				check(audit.categories == 7 and audit.unchanged == 1)
+				if not reference then stats.AIReservationSustainabilityReason = why or 0; error("reference unavailable") end
+				check(reference.stats.AIReservationValidationStatus == 1)
+				for _,key in ipairs({"Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","TotalEHP","CombinedDPS"}) do
+					check(equal(reference.nativeOutput[key],output[key]))
+				end
+				local root = "Metadata/Items/Gems/SkillGem"
+				local function change(oldId,newId,level,quality)
+					local found
+					for i,group in ipairs(build.skillsTab.socketGroupList) do
+						for j,g in ipairs(group.gemList) do
+							if g.gemId == root..oldId and g.enabled and group.enabled then
+								assert(not found,"ambiguous fixture target")
+								found = {groupIndex=i,gemIndex=j,expectedGemId=g.gemId,gemId=root..newId,
+									level=level or g.level,quality=quality or g.quality}
+							end
+						end
+					end
+					assert(found,"fixture target absent")
+					return found
+				end
+				local precision = change("Precision","Precision",1)
+				local clarity = change("Clarity","Clarity",20)
+				local determination = change("FleshAndStone","Determination")
+				local purity = change("PurityOfElements","PurityOfElements",17)
+				local function record(label,row)
+					local prefix = "AIReservationSustainability"..label
+					for _,key in ipairs({"AIReservationValidationStatus","AIReservationAccountingMet","AIReservationPoolFit",
+						"AIReservationCoverageMet","AIReservationCompatibilityMet","AIReservationSustainabilityMet",
+						"AIReservationPreservationMet","AIGemChanges","AIResourceCalculatedCount","AIGemResourceActivationMet",
+						"AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin",
+						"AIGemResourceLifeBurstMargin","CombinedDPS","TotalEHP","LifeUnreserved","ManaUnreserved"}) do
+						local v = row.stats[key]
+						if bridgeRecoveryNumber(v) ~= nil then stats[prefix..key] = v end
+					end
+				end
+				record("Reference",reference)
+				local cases = {
+					{"Expensive",{precision,determination},nil,nil,0},
+					{"Restored",{precision,determination},"Mana",100,1},
+					{"Four",{precision,clarity,determination,purity},"All",100},
+				}
+				for _,case in ipairs(cases) do
+					local label,changes,scope,delta,wanted = unpack(case,1,5)
+					local row,reason,a = bridgeEvaluateReservation(build,reference,function()
+						return calcs.getAIAuraCombinationOutput(build,changes,scope,delta)
+					end)
+					check(a.categories == 7 and a.unchanged == 1)
+					check(row ~= nil)
+					if not row then stats["AIReservationSustainability"..label.."Reason"] = reason or 0
+					else
+						record(label,row)
+						local v = row.stats
+						check(v.AIReservationAccountingMet == 1)
+						check(v.AIReservationPoolFit == 1)
+						check(v.AIReservationCoverageMet == 1)
+						check(v.AIReservationPreservationMet == 1)
+						check(v.AIGemChanges == #changes and #row.native.changedReservations == #changes)
+						if wanted ~= nil then check(v.AIReservationValidationStatus == wanted)
+						else
+							-- Lower Purity may change resistance caps: verify the
+							-- gate reflects native evidence, not a forced pass.
+							check(v.AIReservationValidationStatus == bridgeReservationAll({
+								v.AIReservationCompatibilityMet,v.AIReservationSustainabilityMet}))
+							check(v.AIReservationSustainabilityMet == 1)
+						end
+					end
+				end
+				-- Pure gate regression cases use copied native baseline evidence,
+				-- not fabricated claims about the actual character.
+				local function clone(t)
+					local c = {}; for k,v in pairs(t) do c[k] = v end; return c
+				end
+				local function gate(mutate,want)
+					local v = clone(reference.stats)
+					local accounting = {Life=clone(reference.accounting.Life),Mana=clone(reference.accounting.Mana)}
+					local state = {coverage=1,audit={categories=7,unchanged=1},accounting=accounting}
+					mutate(v,state)
+					check(bridgeReservationGate(v,state.accounting,state.coverage,state.audit) == want)
+				end
+				gate(function() end,1)
+				gate(function(v,x) x.accounting = nil end,-1)
+				gate(function(v,x) x.accounting.Mana.accountingMet = 0 end,0)
+				gate(function(v,x) x.accounting.Mana.contributionsMet = 0 end,0)
+				gate(function(v,x) x.accounting.Mana.poolKnown = 0; x.accounting.Mana.accountingMet = -1 end,-1)
+				gate(function(v,x) x.accounting.Mana.overreserved = 1; x.accounting.Mana.nativeRawReserved = 700; x.accounting.Mana.nativeUnreserved = -5 end,0)
+				gate(function(v,x) x.accounting.Life.nativeRawReserved = x.accounting.Life.max; x.accounting.Life.nativeUnreserved = 0 end,0)
+				gate(function(v,x) x.accounting.Mana.nativeUnreserved = nil end,-1)
+				gate(function(v,x) x.coverage = -1 end,-1)
+				gate(function(v,x) x.coverage = 0 end,0)
+				gate(function(v,x) v.AIGemRequirementsMet = 0 end,0)
+				gate(function(v,x) v.AIGemRequirementsMet = -1 end,-1)
+				gate(function(v,x) v.ElementalResistanceCapsMet = 0 end,0)
+				gate(function(v,x) v.AIGemResourceActivationMet = 0 end,0)
+				gate(function(v,x) v.AIGemResourceReservationMet = 0 end,0)
+				gate(function(v,x) v.AIManaFullPoolBurstMargin = -1 end,0)
+				gate(function(v,x) v.AIManaAllRatesCombatMargin = -1 end,0)
+				gate(function(v,x) v.AIRecoveryLifeAllRatesCombatMargin = -1 end,0)
+				gate(function(v,x) v.AIGemResourceLifeBurstMargin = 0 end,0)
+				gate(function(v,x) v.AIManaAllRatesCombatMargin = nil end,-1)
+				gate(function(v,x) v.AIResourceCalculatedCount = 0 end,-1)
+				gate(function(v,x) x.audit = nil end,-1)
+				gate(function(v,x) x.audit = {categories=6,unchanged=0} end,0)
+				gate(function(v,x) x.audit = {categories=6,unchanged=1} end,-1)
+				gate(function(v,x) x.accounting = nil; v.AIGemRequirementsMet = 0 end,0)
+				-- Coverage checks distinguish absent rows from duplicated identities.
+				local original = reference.native
+				local capture = original.reservation
+				local view = {activeSkills=original.activeSkills,reservation={skills={}}}
+				for i,row in ipairs(capture.skills) do view.reservation.skills[i] = row end
+				check(bridgeReservationCoverage(view,reference.stats) == 1)
+				table.remove(view.reservation.skills)
+				check(bridgeReservationCoverage(view,reference.stats) == -1)
+				view.reservation.skills[#view.reservation.skills+1] = view.reservation.skills[1]
+				check(bridgeReservationCoverage(view,reference.stats) == 0)
+				local after,reason,a = bridgeEvaluateReservation(build,reference,function() return calcs.getAIReservationBaseline(build) end)
+				check(a.categories == 7 and a.unchanged == 1)
+				check(after ~= nil)
+				if after then
+					check(after.stats.AIReservationValidationStatus == 1)
+					for _,key in ipairs({"Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved","TotalEHP","CombinedDPS"}) do
+						check(equal(after.nativeOutput[key],reference.nativeOutput[key]))
+					end
+				end
+				stats.AIReservationSustainabilityPreservationCategories = a.categories
+				stats.AIReservationSustainabilityPreservationMet = a.unchanged
+			end)
+			if not ok then stats.AIReservationSustainabilityErrorLine = tonumber(tostring(err):match(":(%d+):")) or 0
+			else stats.AIReservationSustainabilityTest = checks == passed and 1 or 0 end
+			stats.AIReservationSustainabilityChecks,stats.AIReservationSustainabilityPassed = checks,passed
+			stats.AIReservationSustainabilityFailedCount = failed
+		end
 		-- Fixed offline baseline fixture; no actual gem or configuration changes.
 		if request.id == "jug-gem-baseline-20261201-01" then
 			local stats = report.baseline
