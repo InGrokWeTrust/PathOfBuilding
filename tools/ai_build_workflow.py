@@ -95,7 +95,7 @@ def active_record(root):
     path = root / ACTIVE_FILE
     if not path.exists():
         return None
-    row = read_local(path, MAX_REQUEST + 1024)
+    row = read_local(path, 2 * MAX_REQUEST)  # nested pretty-printed request
     if (type(row) is not dict or set(row) != {"version", "job", "startedAt"}
             or type(row["version"]) is not int or row["version"] != 1
             or type(row["startedAt"]) is not int or row["startedAt"] <= 0
