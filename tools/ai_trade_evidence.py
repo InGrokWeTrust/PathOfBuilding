@@ -97,7 +97,7 @@ def validate_manual_listing_batch(plan, rows, *, issued_at, now):
         if listing_id is not None:
             seen_listings.add(listing_id)
         result.append({
-            "id": "manual-" + item_key, "source": "manual", "realm": row["realm"],
+            "id": item_key, "source": "manual", "realm": row["realm"],
             "league": row["league"], "slot": row["slot"], "searchUrl": url,
             "listingId": listing_id, "observedAt": observed,
             "currency": "chaos", "amount": units / CHAOS_SCALE,
