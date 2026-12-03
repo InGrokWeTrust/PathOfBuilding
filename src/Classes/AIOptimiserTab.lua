@@ -202,18 +202,18 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	end
 	self.integrationChecks[#self.integrationChecks+1]={name="Panel registration",passed=navigationPassed,total=#panels,ok=navigationPassed==#panels}
 	self.controls.settings_budget=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
-		{354,114,120,22},"10",nil,"%D",2)
+		{374,116,156,26},"10",nil,"%D",2)
 	self.controls.settings_target=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
-		{354,148,120,22},"",nil,"%D",3)
+		{374,158,156,26},"",nil,"%D",3)
 	self.controls.settings_focus=new("DropDownControl"):DropDownControl({"TOPLEFT",self,"TOPLEFT"},
-		{354,182,136,22},focusList,function() end)
+		{374,200,156,26},focusList,function() end)
 	self.controls.settings_apply=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
-		{196,224,136,24},"Apply preferences",function() self:ApplySettings() end)
+		{196,252,156,28},"Apply preferences",function() self:ApplySettings() end)
 	self.controls.settings_apply.enabled=function()
 		return self.settingsFixturePassed and self:ReadSettingsDraft()~=nil
 	end
 	self.controls.settings_reset=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
-		{340,224,134,24},"Reset preferences",function() self:ResetSettings() end)
+		{374,252,156,28},"Reset preferences",function() self:ResetSettings() end)
 	self.controls.settings_reset.enabled=function() return self.settingsFixturePassed end
 	-- Build.lua constructs this tab before loading character level; initialise
 	-- defaults lazily on first entry to Settings.
@@ -360,21 +360,21 @@ end
 function AIOptimiserTabClass:DrawSettings(x,y,width)
 	local draft,reason=self:ReadSettingsDraft()
 	local applied=self:GetOptimisationSettings()
-	DrawString(x,y,"LEFT",14,"VAR","Budget (chaos)")
-	DrawString(x,y+34,"LEFT",14,"VAR","Target level")
-	DrawString(x,y+68,"LEFT",14,"VAR","Preferred focus")
+	DrawString(x,y+4,"LEFT",14,"VAR","Budget (chaos)")
+	DrawString(x,y+46,"LEFT",14,"VAR","Target level")
+	DrawString(x,y+88,"LEFT",14,"VAR","Preferred focus")
 	if not self.settingsFixturePassed then
-		DrawString(x,y+144,"LEFT",14,"VAR","^1Settings self-check failed.")
+		DrawString(x,y+182,"LEFT",14,"VAR","^1Settings self-check failed.")
 	elseif not draft then
-		DrawString(x,y+144,"LEFT",14,"VAR","^1"..reason)
+		DrawString(x,y+182,"LEFT",14,"VAR","^1"..reason)
 	elseif not applied or draft.maxChaos~=applied.maxChaos or draft.targetLevel~=applied.targetLevel
 		or draft.focusIndex~=applied.focusIndex then
-		DrawString(x,y+144,"LEFT",14,"VAR","^xFFD080Draft not applied.")
+		DrawString(x,y+182,"LEFT",14,"VAR","^xFFD080Draft not applied.")
 	else
-		DrawString(x,y+144,"LEFT",14,"VAR","^2Session preferences applied.")
+		DrawString(x,y+182,"LEFT",14,"VAR","^2Session preferences applied.")
 	end
-	drawWrapped(x,y+164,width,"Planning only. Launcher limits and approval still apply.")
-	drawWrapped(x,y+206,width,"Focus is a preference, not a change to scoring or safety checks.")
+	drawWrapped(x,y+210,width,"Planning only. Launcher limits and approval still apply.")
+	drawWrapped(x,y+252,width,"Focus is a preference, not a change to scoring or safety checks.")
 end
 
 function AIOptimiserTabClass:GetEquipmentView()
