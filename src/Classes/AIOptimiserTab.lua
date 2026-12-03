@@ -19,6 +19,14 @@ local panels = {
 -- These are UI planning preferences, never launcher authorisation.
 local budgetLimit=10
 local minWorkspaceWidth,minWorkspaceHeight=660,580
+-- All workspace push buttons use the same 16px native font, independently
+-- of hit-box height. Do not modify the shared PoB ButtonControl class.
+local workspaceButtonFont=16
+local function workspaceButton(anchor,rect,label,onClick)
+	local button=new("ButtonControl"):ButtonControl(anchor,rect,label,onClick)
+	button.overSizeText=(workspaceButtonFont-rect[4]+4)/2
+	return button
+end
 local focusList={"Balanced","Equipment","Passive tree","Skill gems","Reservation","Progression"}
 local function integer(value,minimum,maximum)
 	return type(value)=="number" and value%1==0 and value>=minimum and value<=maximum
@@ -70,33 +78,31 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	for index, panel in ipairs(panels) do
 		self.panels[panel.id] = panel
 		local id = panel.id
-		local button = new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+		local button = workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 			{12,72+(index-1)*28,160,24},panel.label,function()
 				self:SelectPanel(id)
 			end)
-		-- Fit longer navigation labels without changing button hit areas.
-		button.overSizeText=-2
 		button.locked = function() return self.panelId == id end
 		self.controls["panel_"..id] = button
 	end
 	for index,page in ipairs({{"overview","Overview"},{"checks","Compatibility"},{"integration","Integration"}}) do
 		local id=page[1]
-		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
-			{196+(index-1)*120,110,114,22},page[2],function() self.dashboardPage=id end)
+		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*140,110,132,22},page[2],function() self.dashboardPage=id end)
 		button.locked=function() return self.dashboardPage==id end
 		self.controls["dashboard_"..id]=button
 	end
 	for index,page in ipairs({{"results","Comparisons"},{"approval","Manual approval"}}) do
 		local id=page[1]
-		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
-			{196+(index-1)*136,110,130,22},page[2],function() self.equipmentPage=id end)
+		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*140,110,132,22},page[2],function() self.equipmentPage=id end)
 		button.locked=function() return self.equipmentPage==id end
 		self.controls["equipment_"..id]=button
 	end
 	for index,step in ipairs({-1,1}) do
 		local delta=step
-		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
-			{196+(index-1)*88,140,82,22},delta<0 and "Previous" or "Next",
+		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*110,140,100,22},delta<0 and "Previous" or "Next",
 			function() self:MoveEquipmentRow(delta) end)
 		button.enabled=function()
 			local view=self:GetEquipmentView()
@@ -108,15 +114,15 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	end
 	for index,page in ipairs({{"results","Comparisons"},{"changes","Node changes"}}) do
 		local id=page[1]
-		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
-			{196+(index-1)*136,110,130,22},page[2],function() self.passivePage=id end)
+		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*140,110,132,22},page[2],function() self.passivePage=id end)
 		button.locked=function() return self.passivePage==id end
 		self.controls["passive_"..id]=button
 	end
 	for index,step in ipairs({-1,1}) do
 		local delta=step
-		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
-			{196+(index-1)*88,140,82,22},delta<0 and "Previous" or "Next",
+		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*110,140,100,22},delta<0 and "Previous" or "Next",
 			function() self:MovePassiveRow(delta) end)
 		button.enabled=function()
 			local view=self:GetPassiveView()
@@ -127,15 +133,15 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	end
 	for index,page in ipairs({{"results","Comparisons"},{"changes","Gem changes"},{"checks","Compatibility"}}) do
 		local id=page[1]
-		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
-			{196+(index-1)*100,110,96,22},page[2],function() self.gemPage=id end)
+		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*140,110,132,22},page[2],function() self.gemPage=id end)
 		button.locked=function() return self.gemPage==id end
 		self.controls["gem_"..id]=button
 	end
 	for index,step in ipairs({-1,1}) do
 		local delta=step
-		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
-			{196+(index-1)*88,140,82,22},delta<0 and "Previous" or "Next",
+		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*110,140,100,22},delta<0 and "Previous" or "Next",
 			function() self:MoveGemRow(delta) end)
 		button.enabled=function()
 			local view=self:GetGemView()
@@ -146,15 +152,15 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	end
 	for index,page in ipairs({{"routes","Roadmaps"},{"steps","Route steps"},{"states","Level states"}}) do
 		local id=page[1]
-		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
-			{196+(index-1)*100,110,96,22},page[2],function() self.progressionPage=id end)
+		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*140,110,132,22},page[2],function() self.progressionPage=id end)
 		button.locked=function() return self.progressionPage==id end
 		self.controls["progression_"..id]=button
 	end
 	for index,step in ipairs({-1,1}) do
 		local delta=step
-		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
-			{196+(index-1)*88,140,82,22},delta<0 and "Previous" or "Next",
+		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*110,140,100,22},delta<0 and "Previous" or "Next",
 			function() self:MoveProgressionRow(delta) end)
 		button.enabled=function()
 			local result=self:GetProgressionView()
@@ -167,15 +173,15 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	end
 	for index,page in ipairs({{"allocations","Allocations"},{"marginal","Marginal value"},{"frontier","Efficiency"}}) do
 		local id=page[1]
-		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
-			{196+(index-1)*110,110,106,22},page[2],function() self.budgetPage=id end)
+		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*140,110,132,22},page[2],function() self.budgetPage=id end)
 		button.locked=function() return self.budgetPage==id end
 		self.controls["budget_"..id]=button
 	end
 	for index,step in ipairs({-1,1}) do
 		local delta=step
-		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
-			{196+(index-1)*88,140,82,22},delta<0 and "Previous" or "Next",
+		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*110,140,100,22},delta<0 and "Previous" or "Next",
 			function() self:MoveBudgetRow(delta) end)
 		button.enabled=function()
 			local result=self:GetBudgetView()
@@ -209,16 +215,13 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		{374,158,156,26},"",nil,"%D",3)
 	self.controls.settings_focus=new("DropDownControl"):DropDownControl({"TOPLEFT",self,"TOPLEFT"},
 		{374,200,156,26},focusList,function() end)
-	self.controls.settings_apply=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+	self.controls.settings_apply=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{196,252,156,28},"Apply preferences",function() self:ApplySettings() end)
-	-- Native ButtonControl derives font size from height; keep a comfortable text inset.
-	self.controls.settings_apply.overSizeText=-4
 	self.controls.settings_apply.enabled=function()
 		return self.settingsFixturePassed and self:ReadSettingsDraft()~=nil
 	end
-	self.controls.settings_reset=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
+	self.controls.settings_reset=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{374,252,156,28},"Reset preferences",function() self:ResetSettings() end)
-	self.controls.settings_reset.overSizeText=-4
 	self.controls.settings_reset.enabled=function() return self.settingsFixturePassed end
 	-- Build.lua constructs this tab before loading character level; initialise
 	-- defaults lazily on first entry to Settings.
