@@ -568,7 +568,257 @@ def validate_budget_report(report, job):
     return report
 
 
+# Independent bounded progression request and response validation. Native
+# performance is supplied by PoB; the mailbox reconstructs the route policy.
+def progression_plan(job, league, level, budget):
+    def integer(v, lo, hi):
+        return type(v) is int and lo <= v <= hi
+
+    def ident(v, n=32):
+        return isinstance(v, str) and len(v) <= n and ID.fullmatch(v) and v != "reference"
+
+    def fields(v, keys):
+        return isinstance(v, dict) and set(v) == keys
+
+    def array(v, lo, hi):
+        return isinstance(v, list) and lo <= len(v) <= hi
+
+    def fail():
+        raise BridgeError("Invalid progression request or local approval.")
+
+    if not fields(job, {"version", "kind", "id", "league", "expectedLevel",
+                        "expectedPointsUsed", "targetLevel", "maxChaos", "actions", "routes"}):
+        fail()
+    start, end, cap = job["expectedLevel"], job["targetLevel"], job["maxChaos"]
+    if (not integer(job["version"], 1, 1) or job["kind"] != "progression"
+            or not isinstance(job["id"], str) or not ID.fullmatch(job["id"])
+            or job["league"] != league or not isinstance(league, str) or not 1 <= len(league.encode("utf-8")) <= 100
+            or not integer(start, 1, 99) or not integer(end, start + 1, min(100, start + 6, level))
+            or not integer(job["expectedPointsUsed"], 0, 300)
+            or not integer(cap, 1, min(budget, 10000))
+            or not array(job["actions"], 1, 6) or not array(job["routes"], 1, 8)):
+        fail()
+    catalog, slots, nodes = {}, set(), set()
+    gems = 0
+    for a in job["actions"]:
+        if (not isinstance(a, dict) or not ident(a.get("id")) or a["id"] in catalog
+                or not integer(a.get("earliest"), start + 1, end)):
+            fail()
+        keys = {"id", "kind", "earliest"}
+        if a.get("kind") == "item":
+            keys |= {"slot", "currency", "itemText", "requiredLevel"}
+            if a.get("currency") == "chaos":
+                keys.add("amount")
+            elif a.get("currency") != "unknown":
+                fail()
+            if (not fields(a, keys) or not isinstance(a["slot"], str)
+                    or a["slot"] not in COMBINATION_SLOTS or a["slot"] in slots or len(slots) >= 3
+                    or not integer(a["requiredLevel"], 0, 100)):
+                fail()
+            raw = a["itemText"]
+            try:
+                valid = isinstance(raw, str) and 1 <= len(raw.encode("utf-8")) <= 4096 and "\x00" not in raw
+            except UnicodeError:
+                valid = False
+            if not valid or (a["currency"] == "chaos" and chaos_units(a["amount"]) <= 0):
+                fail()
+            slots.add(a["slot"])
+        elif a.get("kind") == "passive":
+            if (not fields(a, keys | {"nodeId"}) or not integer(a["nodeId"], 1, 2147483647)
+                    or a["nodeId"] in nodes):
+                fail()
+            nodes.add(a["nodeId"])
+        elif a.get("kind") == "natural_gem":
+            if (not fields(a, keys | {"groupIndex", "gemIndex", "expectedGemId", "level", "quality"})
+                    or gems or not integer(a["groupIndex"], 1, 100) or not integer(a["gemIndex"], 1, 20)
+                    or not isinstance(a["expectedGemId"], str)
+                    or not re.fullmatch(r"[A-Za-z0-9_ /-]{1,128}", a["expectedGemId"])
+                    or not integer(a["level"], 1, 100) or not integer(a["quality"], 0, 20)):
+                fail()
+            gems += 1
+        else:
+            fail()
+        catalog[a["id"]] = a
+    planned = {(n, "reference") for n in range(start + 1, end + 1)}
+    seen, used = set(), set()
+    for route in job["routes"]:
+        if (not fields(route, {"id", "checkpoints"}) or not ident(route["id"]) or route["id"] in seen
+                or not array(route["checkpoints"], end - start, end - start)):
+            fail()
+        seen.add(route["id"])
+        selected = set()
+        for n, c in enumerate(route["checkpoints"], start + 1):
+            if not fields(c, {"level", "actions"}) or not integer(c["level"], n, n) or not array(c["actions"], 0, 6):
+                fail()
+            planned.add((n, "+".join(sorted(selected)) or "reference"))
+            for name in c["actions"]:
+                if not isinstance(name, str) or name not in catalog or name in selected:
+                    fail()
+                selected.add(name)
+                used.add(name)
+                planned.add((n, "+".join(sorted(selected))))
+    if used != set(catalog) or len(planned) > 24:
+        fail()
+    try:
+        if len(json.dumps(job, indent=2, allow_nan=False).encode("utf-8")) > MAX_REQUEST:
+            fail()
+    except (ValueError, UnicodeError):
+        fail()
+    return sorted(planned, key=lambda x: (x[0], x[1] != "reference", x[1])), catalog
+
+
+def validate_progression_request(job, league, level, budget):
+    progression_plan(job, league, level, budget)
+    return job
+
+
+def progression_expected(job, states, catalog):
+    start, end, cap = job["expectedLevel"], job["targetLevel"], job["maxChaos"]
+    routes = [{"id": "reference", "checkpoints": [
+        {"level": n, "actions": []} for n in range(start + 1, end + 1)]}] + job["routes"]
+    rows = []
+    for route in routes:
+        selected, known, unknown = set(), 0, False
+        row = dict(id=route["id"], gate=1, steps=[], checkpoints=[],
+                   marketConfirmed=0, recommendationEligible=0)
+        scores = []
+        def evidence(n):
+            key = "+".join(sorted(selected)) or "reference"
+            s = states[n, key]
+            return key, s.get("score"), s["gate"]
+        def account():
+            remaining = cap * CHAOS_SCALE - known
+            return (None if unknown else known / CHAOS_SCALE,
+                    None if unknown else remaining / CHAOS_SCALE,
+                    0 if remaining < 0 else -1 if unknown else 1)
+        def compact(v):
+            return {k: x for k, x in v.items() if x is not None}
+        for c in route["checkpoints"]:
+            n = c["level"]
+            _, before, g = evidence(n)
+            row["gate"] = budget_evidence([row["gate"], states[n, "reference"]["gate"], g])
+            for name in c["actions"]:
+                a = catalog[name]
+                if a["kind"] == "item":
+                    if a["currency"] == "chaos":
+                        known += chaos_units(a["amount"])
+                    else:
+                        unknown = True
+                selected.add(name)
+                _, after, g = evidence(n)
+                cost, remaining, affordable = account()
+                row["gate"] = budget_evidence([row["gate"], int(n >= a["earliest"]), g, affordable])
+                row["steps"].append(compact(dict(id=name, level=n, gate=row["gate"], nativeGate=g,
+                    totalCost=cost, remaining=remaining, affordable=affordable, score=after,
+                    delta=after-before if after is not None and before is not None else None)))
+                before = after
+            key, score, g = evidence(n)
+            row["gate"] = budget_evidence([row["gate"], g])
+            row["checkpoints"].append(compact(dict(level=n, key=key, score=score, gate=row["gate"])))
+            scores.append(score)
+        row["totalCost"], row["remaining"], row["affordable"] = account()
+        row["finalScore"] = scores[-1]
+        row["earlyScore"] = sum(scores[:-1]) / max(1, len(scores)-1) if all(x is not None for x in scores) else None
+        row["actionCount"] = len(row["steps"])
+        row["scenarioEligible"] = int(row["gate"] == 1 and row["finalScore"] is not None and row["finalScore"] > 1e-6)
+        row["tier"] = 4 if row["scenarioEligible"] else 3 if row["id"] == "reference" else 2 if row["gate"] == -1 else 1 if row["gate"] == 1 else 0
+        rows.append(row)
+    def order(row):
+        return (-row["tier"], row["finalScore"] is None, -(row["finalScore"] or 0),
+                row["totalCost"] is None, row["totalCost"] or 0, row["earlyScore"] is None,
+                -(row["earlyScore"] or 0), row["actionCount"], row["id"])
+    rows.sort(key=order)
+    for i, row in enumerate(rows, 1):
+        row["rank"], row["frontier"] = i, 0
+        if row["gate"] == 1 and (row["scenarioEligible"] or row["id"] == "reference"):
+            row["frontier"] = 1
+            for other in rows:
+                if (other is not row and other["gate"] == 1 and (other["scenarioEligible"] or other["id"] == "reference")
+                        and other["finalScore"] >= row["finalScore"] and other["totalCost"] <= row["totalCost"]
+                        and other["earlyScore"] >= row["earlyScore"]
+                        and (other["finalScore"] > row["finalScore"] or other["totalCost"] < row["totalCost"]
+                             or other["earlyScore"] > row["earlyScore"])):
+                    row["frontier"] = 0
+                    break
+    return dict(rows=[{k: v for k, v in row.items() if v is not None} for row in rows],
+                eligible=sum(r["scenarioEligible"] for r in rows), best=rows[0]["id"],
+                marketConfirmed=0, recommendationEligible=0)
+
+
+def validate_progression_report(report, job):
+    def fail():
+        raise BridgeError("Invalid offline progression result.")
+
+    header = {"version", "kind", "id", "league", "generatedAt", "status"}
+    if (not isinstance(report, dict) or type(report.get("version")) is not int
+            or report["version"] != 1 or any(report.get(k) != job[k] for k in ("kind", "id", "league"))
+            or type(report.get("generatedAt")) is not int or report["generatedAt"] <= 0):
+        fail()
+    if report.get("status") == "error":
+        if set(report) != header | {"reason"} or report["reason"] != "offline calculation unavailable":
+            fail()
+        return report
+    context = {"expectedLevel", "expectedPointsUsed", "targetLevel", "maxChaos"}
+    if (report.get("status") != "ok" or set(report) != header | context | {"preservation", "states", "roadmaps"}
+            or any(type(report[k]) is not int or report[k] != job[k] for k in context)
+            or type(report["preservation"]) is not int or report["preservation"] != 7):
+        fail()
+    plan, catalog = progression_plan(job, job["league"], 100, 10000)
+    metrics = ("CombinedDPS", "TotalEHP", "Life", "Mana", "LifeReserved", "ManaReserved",
+               "LifeUnreserved", "ManaUnreserved")
+    gates = ("compat", "resources", "structure", "coverage", "levelGate", "pointsMet", "gemMet", "referenceGate")
+    core = {"key", "level", "gate", "preservation", "available"}
+    states = {}
+    if not isinstance(report["states"], list) or len(report["states"]) != len(plan):
+        fail()
+    for (n, key), s in zip(plan, report["states"]):
+        if (not isinstance(s, dict) or s.get("key") != key or type(s.get("level")) is not int or s["level"] != n
+                or type(s.get("preservation")) is not int or s["preservation"] != 7
+                or type(s.get("gate")) is not int or s["gate"] not in (-1, 0, 1)
+                or type(s.get("available")) is not int or s["available"] not in (0, 1)):
+            fail()
+        if not s["available"]:
+            if set(s) != core or s["gate"] != -1:
+                fail()
+        else:
+            if (set(s) != core | set(metrics) | set(gates) | {"score", "skillCount", "calculatedCount"}
+                    or any(not finite_number(s[k]) for k in (*metrics, "score"))
+                    or any(type(s[k]) is not int or s[k] not in (-1, 0, 1) for k in gates)
+                    or any(type(s[k]) is not int or not 0 <= s[k] <= 1000 for k in ("skillCount", "calculatedCount"))):
+                fail()
+            ref = s if key == "reference" else states[n, "reference"]
+            if not ref["available"] or s["referenceGate"] != (1 if key == "reference" else ref["gate"]):
+                fail()
+            if any(ref[k] <= 0 or s[k] < 0 for k in metrics[:3]):
+                fail()
+            expected_score = ((s["CombinedDPS"]/ref["CombinedDPS"] + s["TotalEHP"]/ref["TotalEHP"]
+                               + 0.5*s["Life"]/ref["Life"])/2.5 - 1)*100
+            if not budget_close(s["score"], expected_score) or (key == "reference" and s["score"] != 0):
+                fail()
+            coverage = int(s["skillCount"] > 0 and s["calculatedCount"] == s["skillCount"]
+                           and s["skillCount"] == ref["skillCount"])
+            if s["coverage"] != coverage or s["gate"] != budget_evidence([s[k] for k in gates]):
+                fail()
+        states[n, key] = s
+    expected = progression_expected(job, states, catalog)
+    def same(actual, wanted):
+        if isinstance(wanted, dict):
+            return isinstance(actual, dict) and set(actual) == set(wanted) and all(same(actual[k], v) for k, v in wanted.items())
+        if isinstance(wanted, list):
+            return isinstance(actual, list) and len(actual) == len(wanted) and all(same(a, w) for a, w in zip(actual, wanted))
+        if type(wanted) is int:
+            return type(actual) is int and actual == wanted
+        if type(wanted) is float:
+            return budget_close(actual, wanted)
+        return type(actual) is type(wanted) and actual == wanted
+    if not same(report["roadmaps"], expected):
+        fail()
+    return report
+
+
 def validate_request(job, league, level, budget):
+    if isinstance(job, dict) and job.get("kind") == "progression":
+        return validate_progression_request(job, league, level, budget)
     if isinstance(job, dict) and job.get("kind") == "budget":
         return validate_budget_request(job, league, budget)
     if isinstance(job, dict) and job.get("kind") == "reservation":
@@ -1154,6 +1404,8 @@ def validate_reservation_report(report, job):
 
 
 def validate_report(report, job):
+    if job.get("kind") == "progression":
+        return validate_progression_report(report, job)
     if job.get("kind") == "budget":
         return validate_budget_report(report, job)
     if job.get("kind") == "reservation":
@@ -1245,7 +1497,7 @@ def cycle(root, args):
     if job is None:
         return "No request in private mailbox."
     job = validate_request(job, args.league, args.level, args.max_chaos)
-    analysis = job.get("kind") in {"analysis", "combination", "passive", "gem", "reservation", "budget"}
+    analysis = job.get("kind") in {"analysis", "combination", "passive", "gem", "reservation", "budget", "progression"}
     filename = "result-" + job["id"] + ".json"
     remote_path = "results/" + filename
     if read_remote(remote_path, branch, MAX_REPORT) is not None:
