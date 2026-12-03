@@ -1268,10 +1268,22 @@ local function aiPassiveChangeOutput(build, override, details)
 	return output, details, override
 end
 
+-- Isolate the current-level reference probe just as future-level evaluation
+-- isolates groups and passive-granted skill metadata. No saved objects are edited.
+function calcs.getAIPassiveReferenceOverride(build)
+	return {aiSkillGroups=aiDetachedSkillGroups(build),aiCharacterLevel=build.characterLevel}
+end
+
 function calcs.getAIPassiveChangeOutput(build, addIds, removeIds, confirmedFree, refundBudget)
 	local override, details = calcs.getAIPassiveChangeOverride(build,addIds,removeIds,confirmedFree,refundBudget)
 	if not override then return nil,details end
-	return aiPassiveChangeOutput(build,override,details)
+	local isolated=calcs.getAIPassiveReferenceOverride(build)
+	override.aiSkillGroups,override.aiCharacterLevel=isolated.aiSkillGroups,isolated.aiCharacterLevel
+	local output,result,usedOverride=aiPassiveChangeOutput(build,override,details)
+	if not output then return nil,result end
+	if result.native.playerLevel~=build.characterLevel then return nil,12 end
+	result.native.skillGroups=override.aiSkillGroups
+	return output,result,usedOverride
 end
 
 -- A bounded future-only allocation scenario; no current unspent points,
