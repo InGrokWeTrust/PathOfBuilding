@@ -5,9 +5,9 @@ import unittest
 import ai_trade_mailbox as mailbox
 
 
-def fixture():
+def fixture(request_id="jug-progression-passive-20261203-04"):
     job = {"version": 1, "kind": "analysis",
-           "id": "jug-progression-passive-20261203-03", "league": "Covens"}
+           "id": request_id, "league": "Covens"}
     report = dict(job, generatedAt=1, status="error",
                   reason="offline calculation unavailable",
                   diagnostic={"stage": 23, "reason": 20, "errorLine": 3800,
@@ -18,6 +18,10 @@ def fixture():
 class ProgressionMailboxTests(unittest.TestCase):
     def test_guard_error_diagnostic(self):
         job, report = fixture()
+        self.assertEqual(mailbox.validate_report(report, job), report)
+
+    def test_previous_diagnostic_request_unchanged(self):
+        job, report = fixture("jug-progression-passive-20261203-03")
         self.assertEqual(mailbox.validate_report(report, job), report)
 
     def test_old_error_unchanged(self):
