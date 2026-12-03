@@ -2713,12 +2713,12 @@ end
 -- Shared offline combination evaluation. Physical socket fit is evaluated
 -- against the entire effective item set, not independent item deltas.
 -- Socket evidence is explicit for each changed item; missing evidence is unknown.
-local function bridgeEvaluateCombination(build, baseline, replacements, socketEvidence, amount, diagnostic)
+local function bridgeEvaluateCombination(build, baseline, replacements, socketEvidence, amount, diagnostic, detached)
 	local function phase(value)
 		if diagnostic then diagnostic.AICombinationEvalPhase = value end
 	end
 	phase(1)
-	local output, details, failure, line = build.calcsTab.calcs.getAICombinationOutput(build, replacements)
+	local output, details, failure, line = build.calcsTab.calcs.getAICombinationOutput(build, replacements, detached)
 	if not output or not details then
 		if diagnostic then
 			diagnostic.AICombinationNativeFailure = failure or 99
@@ -2753,7 +2753,26 @@ local function bridgeEvaluateCombination(build, baseline, replacements, socketEv
 	stats.AICombinationMainSkillMet = -1
 	if previous and previous.mainSkill and previous.mainSkill.activeEffect and main and main.activeEffect then
 		local old = previous.mainSkill
-		stats.AICombinationMainSkillMet = (old.socketGroup == main.socketGroup
+		local sameGroup = old.socketGroup == main.socketGroup
+		if detached then
+			sameGroup = false
+			for index, group in ipairs(build.skillsTab.socketGroupList) do
+				if group == old.socketGroup then
+					local clone = details.skillGroups and details.skillGroups[index]
+					if clone and main.socketGroup == clone then
+						for gemIndex, gem in ipairs(group.gemList or {}) do
+							if gem == old.activeEffect.srcInstance
+								and clone.gemList[gemIndex] == main.activeEffect.srcInstance then
+								sameGroup = true
+								break
+							end
+						end
+					end
+					break
+				end
+			end
+		end
+		stats.AICombinationMainSkillMet = (sameGroup
 			and old.activeEffect.grantedEffect.id == main.activeEffect.grantedEffect.id
 			and main.skillFlags and not main.skillFlags.disable) and 1 or 0
 	end
@@ -6288,9 +6307,10 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIGemResourceErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
-		if request.id == "jug-budget-value-20261203-01" then
+		if request.id == "jug-budget-value-20261203-01" or request.id == "jug-budget-value-20261203-02" then
 			local stats = report.baseline
 			stats.AIBudgetValueTest = -1
+			stats.AIBudgetValuePhase = 1
 			local expected = bridgeGemPreservationSnapshot(build)
 			local result, reason, audit = bridgeGuardGemEvaluation(build,expected,function()
 				local budget = require("Modules.AIBudget")
@@ -6344,8 +6364,20 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				local ring = ringSlot and tab.items[ringSlot.selItemId]
 				assert(amulet and ring,"budget fixture reference unavailable")
 				local evidence = {Amulet=true,["Ring 1"]=true}
-				local ref = bridgeEvaluateCombination(build,output,{Amulet=amulet,["Ring 1"]=ring},evidence,0)
-				assert(ref,"budget fixture native reference unavailable")
+				local function evaluate(items,amount,phase)
+					stats.AIBudgetValuePhase = phase
+					local row, why, guard = bridgeGuardGemEvaluation(build,expected,function()
+						return bridgeEvaluateCombination(build,output,items,evidence,amount,stats,true)
+					end)
+					stats.AIBudgetValueInnerReason = why or 0
+					stats.AIBudgetValueInnerCategory = guard.category
+					stats.AIBudgetValueInnerCategories = guard.categories
+					assert(row and guard.categories == 7 and guard.unchanged == 1,
+						"budget fixture isolated evaluation unavailable")
+					check(row.stats.AICombinationMainSkillMet == 1)
+					return row
+				end
+				local ref = evaluate({Amulet=amulet,["Ring 1"]=ring},0,2)
 				check(ref.stats.AIBudgetScoreKnown == 1 and ref.stats.AIBudgetCostKnown == 1 and ref.stats.AIBudgetValueKnown == 0)
 				check(close(ref.stats.AIBudgetWeightedGain,0) and ref.stats.AIBudgetGainPerChaos == nil)
 				for _,key in ipairs({"CombinedDPS","TotalEHP","Life"}) do
@@ -6355,8 +6387,8 @@ function TradeQueryClass:PollAIBuildAnalysis()
 					"--------","Item Level: 75","--------","+100 to maximum Life","+100 to Strength"},"\n"))
 				local account = budget.account(10,{{amount=2.5},{amount=0,equipped=true}})
 				assert(account and account.affordable,"budget fixture accounting unavailable")
-				local candidate = bridgeEvaluateCombination(build,output,{Amulet=item,["Ring 1"]=ring},evidence,account.totalChaos)
-				assert(candidate,"budget fixture native candidate unavailable")
+				local candidate = evaluate({Amulet=item,["Ring 1"]=ring},account.totalChaos,3)
+				stats.AIBudgetValuePhase = 4
 				local native = candidate.nativeOutput
 				local base = weightedRatioOutputs(output,output,bridgePassiveWeights)
 				local raw = weightedRatioOutputs(output,native,bridgePassiveWeights)
@@ -6373,7 +6405,19 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			end)
 			stats.AIBudgetValuePreservationCategories = audit.categories
 			stats.AIBudgetValuePreservationMet = audit.unchanged
-			assert(audit.categories == 7 and audit.unchanged == 1,"budget value preservation unverified")
+			-- A failed audit still invalidates the entire batch. Keep only bounded
+			-- numeric diagnostics locally, since error reports discard stats.
+			if audit.categories ~= 7 or audit.unchanged ~= 1 then
+				local log = io.open(dir .. "budget-value-diagnostic.txt","w")
+				if log then
+					log:write(string.format("phase=%d reason=%d categories=%d category=%d innerReason=%d innerCategory=%d nativePhase=%d nativeFailure=%d\n",
+						stats.AIBudgetValuePhase,reason or 0,audit.categories,audit.category,
+						stats.AIBudgetValueInnerReason or 0,stats.AIBudgetValueInnerCategory or 0,
+						stats.AICombinationEvalPhase or 0,stats.AICombinationNativeFailure or 0))
+					log:close()
+				end
+				error("budget value preservation unverified")
+			end
 			if result then
 				stats.AIBudgetValueChecks,stats.AIBudgetValuePassed = result.checked,result.passed
 				stats.AIBudgetValueFixtureGain,stats.AIBudgetValueFixturePerChaos = result.gain,result.perChaos
