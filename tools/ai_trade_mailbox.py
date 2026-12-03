@@ -79,6 +79,39 @@ def finite_number(value):
     return type(value) in (int, float) and -1e308 <= value <= 1e308 and math.isfinite(value)
 
 
+# Same bounded integer accounting as Modules.AIBudget. Never round a price.
+CHAOS_SCALE = 1_000_000
+
+
+def chaos_units(value):
+    if not finite_number(value) or not 0 <= value <= 10000:
+        raise BridgeError("Invalid chaos amount.")
+    units = math.floor(value * CHAOS_SCALE + 0.5)
+    if units / CHAOS_SCALE != value:
+        raise BridgeError("Chaos amount exceeds supported six-decimal precision.")
+    return units
+
+
+def currency_account(max_chaos, items):
+    if type(max_chaos) is not int or not 1 <= max_chaos <= 10000:
+        raise BridgeError("Invalid chaos limit.")
+    if not isinstance(items, list) or not 1 <= len(items) <= 3:
+        raise BridgeError("Invalid currency item count.")
+    total = 0
+    for item in items:
+        if not isinstance(item, dict):
+            raise BridgeError("Invalid currency item.")
+        units = chaos_units(item.get("amount"))
+        if "equipped" in item:
+            if item["equipped"] is not True or units != 0:
+                raise BridgeError("Equipped references must be free.")
+        elif units == 0:
+            raise BridgeError("Replacement price must be positive.")
+        total += units
+    remaining = max_chaos * CHAOS_SCALE - total
+    return total, remaining
+
+
 def validate_combination_request(job, league, budget):
     if set(job) != {"version", "kind", "id", "league", "maxChaos", "combinations"}:
         raise BridgeError("Invalid combination request fields.")
@@ -86,7 +119,7 @@ def validate_combination_request(job, league, budget):
         raise BridgeError("Invalid combination version or league.")
     if not isinstance(job["id"], str) or not ID.fullmatch(job["id"]):
         raise BridgeError("Invalid combination request ID.")
-    if type(job["maxChaos"]) is not int or not 1 <= job["maxChaos"] <= budget:
+    if type(job["maxChaos"]) is not int or not 1 <= job["maxChaos"] <= min(budget, 10000):
         raise BridgeError("Combination budget exceeds local approval.")
     rows = job["combinations"]
     if not isinstance(rows, list) or not 1 <= len(rows) <= 8:
@@ -102,7 +135,7 @@ def validate_combination_request(job, league, budget):
         items = row["items"]
         if not isinstance(items, list) or not 2 <= len(items) <= 3:
             raise BridgeError("Expected two or three distinct slots.")
-        slots, total = set(), 0
+        slots = set()
         for item in items:
             if not isinstance(item, dict) or set(item) not in (
                 {"slot", "amount", "equipped"}, {"slot", "amount", "itemText"}
@@ -127,8 +160,8 @@ def validate_combination_request(job, league, budget):
                     raise BridgeError("Invalid combination item text.")
                 if amount <= 0:
                     raise BridgeError("Replacement price must be positive.")
-            total += amount
-        if total > job["maxChaos"]:
+        _, remaining = currency_account(job["maxChaos"], items)
+        if remaining < 0:
             raise BridgeError("Combination exceeds budget.")
     # Local pretty-printing and ASCII escaping can expand the remote payload.
     if len(json.dumps(job, indent=2, allow_nan=False).encode("utf-8")) > MAX_REQUEST:
@@ -379,7 +412,7 @@ def validate_combination_report(report, job):
         raise BridgeError("Invalid combination character level.")
     if baseline.get("AICombinationEquipmentUnchanged") != 1:
         raise BridgeError("Combination equipment preservation not confirmed.")
-    expected = {r["id"]: sum(i["amount"] for i in r["items"]) for r in job["combinations"]}
+    expected = {r["id"]: currency_account(job["maxChaos"], r["items"])[0] for r in job["combinations"]}
     rows = report["combinations"]
     if not isinstance(rows, list) or len(rows) != len(expected):
         raise BridgeError("Invalid combination result count.")
@@ -389,9 +422,7 @@ def validate_combination_report(report, job):
         if not isinstance(row, dict) or not isinstance(row.get("id"), str):
             raise BridgeError("Invalid combination result row.")
         key = row["id"]
-        if key not in expected or key in seen or not finite_number(row.get("amount")) or not math.isclose(
-            row["amount"], expected[key], rel_tol=1e-9, abs_tol=1e-9
-        ):
+        if key not in expected or key in seen or chaos_units(row.get("amount")) != expected[key]:
             raise BridgeError("Combination result identity or price mismatch.")
         seen.add(key)
         if row.get("status") == "rejected":
