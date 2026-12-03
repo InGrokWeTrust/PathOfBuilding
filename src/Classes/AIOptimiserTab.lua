@@ -89,7 +89,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			function() self:MoveEquipmentRow(delta) end)
 		button.enabled=function()
 			local view=self:GetEquipmentView()
-			local count=view.result and #view.result.rows or 0
+			local result=view.result or (view.history and view.history.data)
+			local count=result and #result.rows or 0
 			return count>0 and self.equipmentIndex+delta>=1 and self.equipmentIndex+delta<=count
 		end
 		self.controls[delta<0 and "equipment_previous" or "equipment_next"]=button
@@ -108,7 +109,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			function() self:MovePassiveRow(delta) end)
 		button.enabled=function()
 			local view=self:GetPassiveView()
-			return view.result~=nil and integer(self.passiveIndex+delta,1,#view.result.rows)
+			local result=view.result or (view.history and view.history.data)
+			return result~=nil and integer(self.passiveIndex+delta,1,#result.rows)
 		end
 		self.controls[delta<0 and "passive_previous" or "passive_next"]=button
 	end
@@ -241,6 +243,10 @@ function AIOptimiserTabClass:DrawDashboard(x,y,width)
 		local assessmentLabels={current="^2Current assessment",stale="^xFFD080Assessment outdated",
 			failed="^1Assessment failed",not_assessed="^8No assessment in this session"}
 		DrawString(x,y,"LEFT",14,"VAR",assessmentLabels[view.assessmentState] or "^8Assessment unavailable")
+		if view.assessmentState~="current" and view.history then
+			DrawString(x,y+202,"LEFT",14,"VAR","^xFFD080Historical assessment retained - fresh native assessment required")
+			DrawString(x,y+220,"LEFT",14,"VAR",view.historyMatch and "^8Selected baseline metrics match only" or "^xFFD080Baseline changed or unavailable")
+		end
 		rows={
 			{"Attribute requirements",gate(s.AttributeRequirementsMet)},
 			{"Elemental resistance caps",gate(s.ElementalResistanceCapsMet)},
@@ -281,10 +287,11 @@ function AIOptimiserTabClass:GetEquipmentView()
 	if trade then
 		local ok,view=pcall(trade.AIGetEquipmentView,trade,self.build)
 		if ok and type(view)=="table" then
-			if view.result and self.equipmentResult~=view.result then
-				self.equipmentResult=view.result
+			local result=view.result or (view.history and view.history.data)
+			if self.equipmentResult~=result then
+				self.equipmentResult=result
 				self.equipmentIndex=1
-			elseif not view.result then self.equipmentResult=nil; self.equipmentIndex=1 end
+			end
 			return view
 		end
 	end
@@ -293,9 +300,10 @@ end
 
 function AIOptimiserTabClass:MoveEquipmentRow(delta)
 	local view=self:GetEquipmentView()
-	if not view.result then return end
+	local result=view.result or (view.history and view.history.data)
+	if not result then return end
 	local index=self.equipmentIndex+delta
-	if integer(index,1,#view.result.rows) then self.equipmentIndex=index end
+	if integer(index,1,#result.rows) then self.equipmentIndex=index end
 end
 
 local function fitText(text,width)
@@ -304,6 +312,49 @@ local function fitText(text,width)
 	if DrawStringWidth(14,"VAR",s)<=width then return s end
 	while #s>0 and DrawStringWidth(14,"VAR",s.."...")>width do s=s:sub(1,-2) end
 	return s.."..."
+end
+
+-- Historical display has no live validation, rank eligibility, approval or
+-- market status. A baseline match is weaker than native proof.
+local function drawHistory(x,y,width,view,index,showNodes)
+	local h=view.history
+	local data=h.data
+	DrawString(x,y,"LEFT",14,"VAR","^xFFD080Historical comparison only - fresh evaluation required")
+	DrawString(x,y+18,"LEFT",14,"VAR","^7"..fitText(h.id.." | Level "..number(h.level).." | Current: "..view.state,width))
+	DrawString(x,y+36,"LEFT",14,"VAR",view.historyMatch
+		and "^8Selected baseline metrics match (not full build validation)"
+		or "^xFFD080Baseline changed or unavailable")
+	local row=data.rows[index]
+	if not row then return end
+	DrawString(x,y+56,"LEFT",14,"VAR","^7"..fitText("Row "..index.."/"..#data.rows..": "..(row.label or row.id),width))
+	if showNodes then
+		local change=data.changes[row.id]
+		local offset=y+78
+		if change then
+			for _,kind in ipairs({"add","remove"}) do
+				DrawString(x,offset,"LEFT",14,"VAR","^8"..(kind=="add" and "Historical additions" or "Historical refunds"))
+				offset=offset+17
+				for i,node in ipairs(change[kind]) do
+					if i>8 then DrawString(x,offset,"LEFT",14,"VAR","^8More nodes in original result"); offset=offset+17; break end
+					DrawString(x,offset,"LEFT",14,"VAR","^7"..fitText(number(node.id)..": "..(node.name or "Unknown node"),width))
+					offset=offset+17
+				end
+			end
+		end
+		return
+	end
+	local s,ref=row.stats,data.reference
+	local rows={{"Historical weighted gain",number(row.score or row.gain,"%+.3f%%")},
+		{"Past DPS (reference / candidate)",number(ref.CombinedDPS).." / "..number(s.CombinedDPS)},
+		{"Past EHP (reference / candidate)",number(ref.TotalEHP).." / "..number(s.TotalEHP)},
+		{"Past life (reference / candidate)",number(ref.Life).." / "..number(s.Life)}}
+	if data.kind then
+		rows[#rows+1]={"Past cost / remaining (c)",number(row.cost,"%.6g").." / "..number(row.remaining,"%.6g")}
+	else
+		rows[#rows+1]={"Past adds / refunds",number(row.pointsAdded).." / "..number(row.refundsRequired)}
+	end
+	for i,pair in ipairs(rows) do drawRow(x,y+56+i*18,width,pair[1],pair[2]) end
+	DrawString(x,y+170,"LEFT",14,"VAR","^8Previous preservation 7/7 | No current recommendation")
 end
 
 function AIOptimiserTabClass:DrawEquipment(x,y,width)
@@ -327,6 +378,7 @@ function AIOptimiserTabClass:DrawEquipment(x,y,width)
 		return
 	end
 	if view.state~="current" then
+		if view.history then drawHistory(x,y+34,width,view,self.equipmentIndex,false); return end
 		local messages={not_evaluated="No equipment comparison in this session.",stale="Comparison outdated; request a fresh evaluation.",
 			failed="Latest equipment evaluation failed.",unavailable="Equipment evidence unavailable."}
 		drawWrapped(x,y+34,width,"^7"..(messages[view.state] or messages.unavailable))
@@ -374,8 +426,9 @@ function AIOptimiserTabClass:GetPassiveView()
 	if trade then
 		local ok,view=pcall(trade.AIGetPassiveView,trade,self.build)
 		if ok and type(view)=="table" then
-			if self.passiveResult~=view.result then
-				self.passiveResult=view.result
+			local result=view.result or (view.history and view.history.data)
+			if self.passiveResult~=result then
+				self.passiveResult=result
 				self.passiveIndex=1
 			end
 			return view
@@ -387,7 +440,8 @@ end
 function AIOptimiserTabClass:MovePassiveRow(delta)
 	local view=self:GetPassiveView()
 	local index=self.passiveIndex+delta
-	if view.result and integer(index,1,#view.result.rows) then self.passiveIndex=index end
+	local result=view.result or (view.history and view.history.data)
+	if result and integer(index,1,#result.rows) then self.passiveIndex=index end
 end
 
 function AIOptimiserTabClass:DrawPassives(x,y,width)
@@ -396,6 +450,7 @@ function AIOptimiserTabClass:DrawPassives(x,y,width)
 	drawRow(x,y+30,width,"Allocated / point ceiling",number(view.used).." / "..number(view.ceiling))
 	drawRow(x,y+48,width,"Headroom (upper bound only)",number(headroom))
 	if view.state~="current" then
+		if view.history then drawHistory(x,y+78,width,view,self.passiveIndex,self.passivePage=="changes"); return end
 		local messages={not_evaluated="No passive comparison in this session.",stale="Passive comparison outdated.",
 			failed="Latest passive evaluation failed.",unavailable="Passive evidence unavailable."}
 		drawWrapped(x,y+78,width,"^7"..(messages[view.state] or messages.unavailable))

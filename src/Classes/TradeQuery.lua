@@ -6,6 +6,7 @@
 
 
 local dkjson = require "dkjson"
+local comparisonHistory = require("Modules.AIComparisonHistory")
 local itemSlotHelper = require("Modules.ItemSlotHelper")
 local tradeHelpers = require("Classes.TradeHelpers")
 local weightedRatioOutputs = require("Modules.TradeScore")
@@ -5709,7 +5710,7 @@ end
 -- compatibility evidence. Numeric diagnostics only, no candidate changes.
 -- UI reads only the current MAIN output and the latest successful guarded
 -- assessment from this build session. Never invoke a calculator from Draw.
--- Session-only equipment presentation. The request/result transport remains
+-- Current equipment presentation remains session-bound. The request/result transport remains
 -- the sole authority for manual approval, validation and publication.
 function TradeQueryClass:AIStoreEquipmentResult(build,request,report,batch)
 	local view={build=build,revision=build.outputRevision,output=build.calcsTab.mainOutput,
@@ -5744,9 +5745,37 @@ function TradeQueryClass:AIStoreEquipmentResult(build,request,report,batch)
 	self.aiEquipmentResult=view
 end
 
+-- Local archive is separate from current evidence. Load in the opted-in
+-- analysis poll, never from Draw; a restart never grants authority.
+function TradeQueryClass:AILoadComparisonHistory(dir,build)
+	local key=comparisonHistory.key(build)
+	if self.aiHistoryLoaded and self.aiHistoryKey==key then return end
+	self.aiHistoryLoaded=true
+	self.aiHistoryKey=key
+	local ok,records=pcall(comparisonHistory.load,dir,build)
+	self.aiComparisonHistory=ok and records or {}
+end
+function TradeQueryClass:AIHistoricalComparison(build,kind)
+	if self.aiHistoryKey~=comparisonHistory.key(build) or not self.aiComparisonHistory then return nil end
+	local record=self.aiComparisonHistory[kind]
+	if record then return record,comparisonHistory.matches(record,build) end
+end
+function TradeQueryClass:AIRecordComparisonHistory(dir,build,request,report)
+	if report.status~="ok" then return end
+	local kind,view
+	if request.kind=="assessment" then kind,view="assessment",self.aiDashboardAssessment
+	elseif request.kind=="budget" or request.kind=="trade_search" then kind,view="equipment",self.aiEquipmentResult
+	elseif request.kind=="passive" then kind,view="passive",self.aiPassiveResult end
+	if not kind or not view or view.status=="error" then return end
+	self:AILoadComparisonHistory(dir,build)
+	local record=comparisonHistory.store(dir,build,kind,request.id,view,report.generatedAt)
+	if record then self.aiComparisonHistory[kind]=record end
+end
+
 function TradeQueryClass:AIGetEquipmentView(build)
 	local view={state="not_evaluated"}
 	if self.itemsTab.build~=build then return view end
+	view.history,view.historyMatch=self:AIHistoricalComparison(build,"equipment")
 	local pending=self.aiEquipmentPending
 	if pending and pending.build==build then
 		view.pending=pending
@@ -5798,6 +5827,7 @@ function TradeQueryClass:AIGetPassiveView(build)
 	if self.itemsTab.build~=build or not build.spec or not build.calcsTab or build.buildFlag then
 		view.state="unavailable"; return view
 	end
+	view.history,view.historyMatch=self:AIHistoricalComparison(build,"passive")
 	view.used=build.spec:CountAllocNodes()
 	view.ceiling=build:GetAIPassivePointCeiling()
 	local result=self.aiPassiveResult
@@ -5821,6 +5851,7 @@ function TradeQueryClass:AIGetDashboardSnapshot(build)
 		stats[key]=bridgeRecoveryNumber(output[key])
 	end
 	local view={level=build.characterLevel,revision=build.outputRevision,stats=stats,assessmentState="not_assessed"}
+	view.history,view.historyMatch=self:AIHistoricalComparison(build,"assessment")
 	local cached=self.aiDashboardAssessment
 	if cached then
 		if cached.build~=build or cached.revision~=build.outputRevision or cached.output~=output
@@ -6149,8 +6180,12 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	if self.aiBridgeBusy or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext
 		and self.tradeQueryGenerator.calcContext.co) then state("Waiting: trade calculation busy"); return end
 	local enabled = io.open(dir .. "auto-analysis.enabled", "r")
-	if not enabled then state("Waiting: local analysis opt-in missing"); return end
+	if not enabled then
+		self.aiHistoryLoaded=false; self.aiComparisonHistory=nil
+		state("Waiting: local analysis opt-in missing"); return
+	end
 	enabled:close()
+	self:AILoadComparisonHistory(dir,self.itemsTab.build)
 	local file = io.open(dir .. "request.json", "r")
 	if not file then state("Waiting: request missing or unreadable"); return end
 	local raw = file:read(16385)
@@ -10240,7 +10275,10 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	local closed = result:close()
 	if written and closed then
 		local renamed, renameError = os.rename(path .. ".tmp", path)
-		if renamed then state("Published locally: " .. request.id .. " (" .. report.status .. ")")
+		if renamed then
+			-- Archive failure never invalidates or republishes the native result.
+			pcall(self.AIRecordComparisonHistory,self,dir,build,request,report)
+			state("Published locally: " .. request.id .. " (" .. report.status .. ")")
 		else state("Unable to rename result: " .. tostring(renameError)) end
 	else state("Unable to write or close result file") end
 end
