@@ -3027,6 +3027,45 @@ local function bridgeProcessCombinationRequest(build, output, request, report)
 	for _, row in ipairs(rejected) do t_insert(report.combinations, row) end
 end
 
+-- Internal bounded allocation evaluator. Explicit offline offers only.
+-- Do not call legacy trade search or rank/resource probes from this path.
+local function bridgeBudgetAllocation(build, baseline, maxChaos, offers, diagnostic)
+	local budget = require("Modules.AIBudget")
+	local plan = budget.plan(maxChaos,offers)
+	if not plan then return nil,1 end
+	local expected = bridgeGemPreservationSnapshot(build)
+	local byId, gains, rows = {},{},{}
+	for _,offer in ipairs(offers) do byId[offer.id] = offer end
+	for index,scenario in ipairs(plan.plans) do
+		if diagnostic then diagnostic.AIBudgetAllocationPhase = index end
+		local row,reason,audit = bridgeGuardGemEvaluation(build,expected,function()
+			local replacements,evidence = {},{}
+			for _,entry in ipairs(scenario.items) do
+				local offer = byId[entry.id]
+				if type(offer.itemText) ~= "string" or #offer.itemText < 1 or #offer.itemText > 4096
+					or offer.itemText:find("%z") then return nil,2 end
+				local item = new("Item"):Item(offer.itemText)
+				if not item or not item.base then return nil,3 end
+				replacements[entry.slot] = item
+				evidence[entry.slot] = (offer.itemText:match("^Sockets:") or offer.itemText:match("\nSockets:")) ~= nil
+			end
+			return bridgeEvaluateCombination(build,baseline,replacements,evidence,scenario.totalChaos,diagnostic,true)
+		end)
+		if diagnostic then
+			diagnostic.AIBudgetAllocationInnerReason = reason or 0
+			diagnostic.AIBudgetAllocationInnerCategory = audit.category
+			diagnostic.AIBudgetAllocationInnerCategories = audit.categories
+		end
+		-- Do not proceed after any failed preservation audit.
+		if audit.categories ~= 7 or audit.unchanged ~= 1 then return nil,20 end
+		if row then
+			rows[scenario.id] = row
+			if row.stats.AIBudgetScoreKnown == 1 then gains[scenario.id] = row.stats.AIBudgetWeightedGain end
+		end
+	end
+	return {plan=plan,gains=gains,rows=rows,leader=budget.leader(plan,gains)}
+end
+
 -- Explicit bounded offline candidate batch. No tree edits or trade calls.
 local function bridgePassiveRequestValid(request)
 	local function array(rows, low, high)
@@ -6306,6 +6345,116 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIGemResourceTest = -1
 				stats.AIGemResourceErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
+		end
+		if request.id == "jug-budget-allocation-20261203-01" then
+			local stats = report.baseline
+			stats.AIBudgetAllocationTest = -1
+			stats.AIBudgetAllocationPhase = 0
+			local result,reason,audit = bridgeGuardGemEvaluation(build,nil,function()
+				local budget = require("Modules.AIBudget")
+				local checked,passed = 0,0
+				local function check(v)
+					checked = checked + 1
+					if v then passed = passed + 1 end
+				end
+				local function close(a,b)
+					return type(a) == "number" and type(b) == "number"
+						and math.abs(a-b) <= 1e-8 * math.max(1,math.abs(a),math.abs(b))
+				end
+				local function offer(id,slot,amount,currency)
+					return {id=id,slot=slot,amount=amount,currency=currency or "chaos"}
+				end
+				local a,b,c = offer("a","Amulet",2.5),offer("b","Ring 1",1.5),offer("c","Belt",1)
+				local all = budget.plan(5,{a,b,c})
+				assert(all,"allocation fixture unavailable")
+				check(#all.plans == 7 and all.overBudget == 0 and all.conflicts == 0)
+				check(all.plans[7].id == "a+b+c" and all.plans[7].totalChaos == 5 and all.plans[7].remainingChaos == 0)
+				local limited = budget.plan(4,{a,b,c})
+				check(#limited.plans == 6 and limited.overBudget == 1)
+				local reverse = budget.plan(5,{c,b,a})
+				for i,row in ipairs(all.plans) do
+					check(reverse.plans[i].id == row.id and reverse.plans[i].totalUnits == row.totalUnits)
+				end
+				local competing = budget.plan(5,{a,offer("d","Amulet",1),b})
+				check(#competing.plans == 5 and competing.conflicts == 2)
+				for _,row in ipairs(competing.plans) do check(not row.id:find("a+d",1,true)) end
+				local partial = budget.plan(3,{a,offer("u","Belt",nil),offer("v","Ring 1",4)})
+				check(#partial.plans == 1 and partial.unknown == 1 and partial.unaffordable == 1)
+				local foreign = budget.plan(3,{offer("u","Belt",1,"divine")})
+				check(#foreign.plans == 0 and foreign.unknown == 1)
+				local fractional = budget.plan(1,{offer("a","Amulet",0.33),offer("b","Ring 1",0.56),offer("c","Belt",0.11)})
+				check(#fractional.plans == 7 and fractional.plans[7].totalUnits == 1000000 and fractional.plans[7].remainingChaos == 0)
+				check(budget.plan(0,{a}) == nil)
+				check(budget.plan(5,{}) == nil)
+				check(budget.plan(5,{a,b,c,offer("d","Ring 2",1)}) == nil)
+				check(budget.plan(5,{a,a}) == nil)
+				check(budget.plan(5,{offer("current","Amulet",1)}) == nil)
+				check(budget.plan(5,{offer("x","Flask 1",1)}) == nil)
+				check(budget.plan(5,{a,extra=true}) == nil)
+				local leader = budget.leader(all,{a=4,b=4,c=-1,["a+b"]=7,["a+c"]=3,["b+c"]=6,["a+b+c"]=5})
+				check(leader.id == "a+b" and leader.gain == 7 and leader.cost == 4 and leader.remaining == 1 and leader.evaluated == 7)
+				local tie = budget.leader(all,{a=4,b=4})
+				check(tie.id == "b" and tie.unknown == 5)
+				local none = budget.leader(all,{a=-1,b=0,c=0/0})
+				check(none.id == "current" and none.cost == 0 and none.remaining == 5 and none.evaluated == 2 and none.unknown == 5)
+				local lexical = budget.leader(budget.plan(2,{offer("z","Amulet",1),offer("y","Ring 1",1)}),{z=1,y=1})
+				check(lexical.id == "y")
+				-- Synthetic items and explicit fixture-only prices. Never equip or search.
+				a.itemText = table.concat({"Rarity: RARE","AI Budget Amulet","Amber Amulet","--------","Item Level: 75","--------","+100 to maximum Life","+100 to Strength"},"\n")
+				b.itemText = table.concat({"Rarity: RARE","AI Budget Ring","Coral Ring","--------","Item Level: 75","--------","+100 to maximum Life","+80 to Strength"},"\n")
+				c.itemText = table.concat({"Rarity: RARE","AI Budget Belt","Leather Belt","--------","Item Level: 75","--------","+100 to maximum Life","+80 to Strength"},"\n")
+				local native,why = bridgeBudgetAllocation(build,output,5,{a,b,c},stats)
+				if not native then return nil,why end
+				local plan,gains,rows,best = native.plan,native.gains,native.rows,native.leader
+				check(#plan.plans == 7 and best.evaluated == 7 and best.unknown == 0)
+				local base = weightedRatioOutputs(output,output,bridgePassiveWeights)
+				for _,scenario in ipairs(plan.plans) do
+					local row = rows[scenario.id]
+					check(row and row.amount == scenario.totalChaos and row.stats.AIBudgetValueKnown == 1)
+					if row then
+						local raw = weightedRatioOutputs(output,row.nativeOutput,bridgePassiveWeights)
+						check(close(gains[scenario.id],(raw/base-1)*100))
+						check(close(row.stats.AIBudgetGainPerChaos,gains[scenario.id] and gains[scenario.id]/scenario.totalChaos))
+						check(row.stats.AICombinationMainSkillMet == 1)
+					else check(false); check(false); check(false) end
+				end
+				local triple = rows["a+b+c"]
+				check(triple and triple.amount == 5 and gains["a+b+c"] ~= nil)
+				check(best.gain > 0 and best.cost <= 5 and best.remaining == 5-best.cost)
+				for _,gain in pairs(gains) do check(best.gain >= gain) end
+				local winningRow = rows[best.id]
+				check(winningRow and close(best.gain,winningRow.stats.AIBudgetWeightedGain))
+				local winningMask = 0
+				for index,scenario in ipairs(plan.plans) do if scenario.id == best.id then winningMask = index end end
+				return {checked=checked,passed=passed,plans=#plan.plans,evaluated=best.evaluated,
+					unknown=best.unknown,gain=best.gain,cost=best.cost,remaining=best.remaining,
+					mask=winningMask,tripleGain=gains["a+b+c"],singleA=gains.a,singleB=gains.b,singleC=gains.c,
+					pairAB=gains["a+b"],pairAC=gains["a+c"],pairBC=gains["b+c"]}
+			end)
+			stats.AIBudgetAllocationPreservationCategories = audit.categories
+			stats.AIBudgetAllocationPreservationMet = audit.unchanged
+			if audit.categories ~= 7 or audit.unchanged ~= 1 then
+				local log = io.open(dir .. "budget-allocation-diagnostic.txt","w")
+				if log then
+					log:write(string.format("phase=%d reason=%d categories=%d category=%d innerReason=%d innerCategory=%d nativePhase=%d nativeFailure=%d\n",
+						stats.AIBudgetAllocationPhase,reason or 0,audit.categories,audit.category,
+						stats.AIBudgetAllocationInnerReason or 0,stats.AIBudgetAllocationInnerCategory or 0,
+						stats.AICombinationEvalPhase or 0,stats.AICombinationNativeFailure or 0))
+					log:close()
+				end
+				error("budget allocation preservation unverified")
+			end
+			if result then
+				stats.AIBudgetAllocationChecks,stats.AIBudgetAllocationPassed = result.checked,result.passed
+				stats.AIBudgetAllocationPlans,stats.AIBudgetAllocationEvaluated = result.plans,result.evaluated
+				stats.AIBudgetAllocationUnknown,stats.AIBudgetAllocationLeaderGain = result.unknown,result.gain
+				stats.AIBudgetAllocationLeaderCost,stats.AIBudgetAllocationRemaining = result.cost,result.remaining
+				stats.AIBudgetAllocationLeaderMask = result.mask
+				stats.AIBudgetAllocationTripleGain = result.tripleGain
+				stats.AIBudgetAllocationSingleA,stats.AIBudgetAllocationSingleB,stats.AIBudgetAllocationSingleC = result.singleA,result.singleB,result.singleC
+				stats.AIBudgetAllocationPairAB,stats.AIBudgetAllocationPairAC,stats.AIBudgetAllocationPairBC = result.pairAB,result.pairAC,result.pairBC
+				stats.AIBudgetAllocationTest = result.checked == result.passed and 1 or 0
+			else stats.AIBudgetAllocationReason = reason or 0 end
 		end
 		if request.id == "jug-budget-affordability-20261203-01" then
 			local stats = report.baseline
