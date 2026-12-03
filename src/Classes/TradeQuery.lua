@@ -5758,6 +5758,75 @@ end
 -- Cross-request guard for locally staged workflow children. The snapshot
 -- never leaves PoB memory. Restarting or changing the saved build invalidates
 -- later children instead of silently rebasing an approved workflow.
+-- Across UI frames, dropdown drawing/search/focus fields can change without
+-- changing any item. Project only those explicitly identified UI fields out
+-- of slot-control copies. Do not remove the slot, selected item, activation,
+-- item/set data, socket contents or other categories from the comparison.
+-- Within a native transaction the original unprojected audit still applies.
+function TradeQueryClass.AIWorkflowFrameSnapshot(snapshot,slots)
+	local projected={}
+	for key,value in pairs(snapshot) do projected[key]=value end
+	projected.objects={}
+	for key,value in pairs(snapshot.objects) do projected.objects[key]=value end
+	projected.objects.equipment={}
+	for object,fields in pairs(snapshot.objects.equipment) do
+		projected.objects.equipment[object]=fields
+	end
+	local ui={dropHeight=true,dropUp=true,hoverSelDrop=true,hoverSel=true,
+		dropped=true,selControl=true,hasFocus=true,searchTerm=true,
+		searchInfos=true,matchCount=true,droppedWidth=true}
+	for _,control in pairs(slots) do
+		local fields=snapshot.objects.equipment[control]
+		if not fields then error("workflow slot snapshot unavailable") end
+		local copy={}
+		for key,value in pairs(fields) do
+			if not ui[key] then copy[key]=value end
+		end
+		projected.objects.equipment[control]=copy
+	end
+	return projected
+end
+
+-- Disposable regression: rendering/search changes are accepted across
+-- frames but still fail the full audit. Real equipment changes fail both.
+function TradeQueryClass.AIWorkflowFrameFixture()
+	local slot={}
+	local item={}
+	local function sample()
+		return {tree={},paths={},selections={},equipment={selected=1},skills={},config={},calculation={},
+			objects={equipment={[slot]={selItemId=1,active=true,nodeId=12,weaponSet=1,dropHeight=20,
+				dropUp=false,searchTerm="",searchInfos={}},[item]={raw="fixture",variant=1}}}}
+	end
+	local a,b=sample(),sample()
+	-- Use identical UI references before simulating a frame update.
+	b.objects.equipment[slot].searchInfos=a.objects.equipment[slot].searchInfos
+	if not bridgeGemPreservationCompare(a,b) then return false end
+	b.objects.equipment[slot].dropHeight=40
+	b.objects.equipment[slot].dropUp=true
+	b.objects.equipment[slot].searchTerm="fixture"
+	b.objects.equipment[slot].searchInfos={}
+	if bridgeGemPreservationCompare(a,b) then return false end
+	local pa=TradeQueryClass.AIWorkflowFrameSnapshot(a,{slot})
+	local function matches()
+		return bridgeGemPreservationCompare(pa,TradeQueryClass.AIWorkflowFrameSnapshot(b,{slot}))
+	end
+	if not matches() or a.objects.equipment[slot].dropHeight~=20 then return false end
+	for _,key in ipairs({"selItemId","active","nodeId","weaponSet"}) do
+		local saved=b.objects.equipment[slot][key]
+		b.objects.equipment[slot][key]=nil
+		if matches() then return false end
+		b.objects.equipment[slot][key]=saved
+	end
+	b.objects.equipment[item].raw="changed fixture"
+	if matches() then return false end
+	b.objects.equipment[item].raw="fixture"
+	b.equipment.selected=2
+	if matches() then return false end
+	b.equipment.selected=1
+	b.skills.changed=true
+	return not matches()
+end
+
 function TradeQueryClass:AIWorkflowContextValid(dir,request,build,now,before)
 	if not request.id:match("^wf%-") then
 		self.aiWorkflowContext=nil
@@ -5778,21 +5847,43 @@ function TradeQueryClass:AIWorkflowContextValid(dir,request,build,now,before)
 	if now>=marker.expiresAt or marker.expiresAt-now>900 then return false,4 end
 	if marker.initial==1 then
 		if request.kind~="assessment" then return false,3 end
-		-- The assessment already runs its full seven-category transaction
-		-- audit. Establish cross-child context only after that audit succeeds.
-		if before then self.aiWorkflowContext=nil; return true end
+		if before then
+			self.aiWorkflowContext=nil
+			return true
+		end
+		-- Initial assessment has already passed its full native transaction
+		-- guard. Run the disposable projection regression before accepting it.
+		local fixtureOK,passed=pcall(self.AIWorkflowFrameFixture)
+		if not fixtureOK or not passed then return false,5 end
 		local captured,snapshot=pcall(self.AIProgressionPreservationSnapshot,build)
 		if not captured then return false,5 end
-		self.aiWorkflowContext={parentId=marker.parentId,build=build,snapshot=snapshot}
+		local projected,frame=pcall(self.AIWorkflowFrameSnapshot,snapshot,build.itemsTab.slots)
+		if not projected then return false,5 end
+		self.aiWorkflowContext={parentId=marker.parentId,build=build,snapshot=frame}
 		return true
 	end
 	local context=self.aiWorkflowContext
 	if not context or context.parentId~=marker.parentId or context.build~=build then return false,6 end
 	local captured,snapshot=pcall(self.AIProgressionPreservationSnapshot,build)
 	if not captured then return false,5 end
-	local compared,same,count,category=pcall(bridgeGemPreservationCompare,context.snapshot,snapshot)
-	if not compared then return false,7 end
-	if not same or count~=7 then return false,8,count,category end
+	local compared,same,count,category
+	if before then
+		local projected,frame=pcall(self.AIWorkflowFrameSnapshot,snapshot,build.itemsTab.slots)
+		if not projected then return false,5 end
+		compared,same,count,category=pcall(bridgeGemPreservationCompare,context.snapshot,frame)
+		if not compared then return false,7 end
+		if not same or count~=7 then return false,8,count,category end
+		-- Keep the unfiltered audit for this synchronous calculation.
+		context.transaction=snapshot
+		context.childId=request.id
+	else
+		if not context.transaction or context.childId~=request.id then return false,6 end
+		local baseline=context.transaction
+		context.transaction,context.childId=nil,nil
+		compared,same,count,category=pcall(bridgeGemPreservationCompare,baseline,snapshot)
+		if not compared then return false,7 end
+		if not same or count~=7 then return false,8,count,category end
+	end
 	return true
 end
 
