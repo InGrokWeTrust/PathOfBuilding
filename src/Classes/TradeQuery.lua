@@ -6012,6 +6012,85 @@ function TradeQueryClass:AIGetBudgetView(build)
 	return view
 end
 
+-- Read bounded local observations only. No status file can authorize a
+-- calculation, approval, dispatch, saved-build change or recommendation.
+function TradeQueryClass:AIGetWorkflowView(build)
+	if self.itemsTab.build~=build then return {state="unavailable"} end
+	local root=os.getenv("LOCALAPPDATA")
+	if not root or root=="" then return {state="unavailable"} end
+	local dir=root.."/PoBTradeBridge/"
+	local enabled=io.open(dir.."auto-analysis.enabled","r")
+	if not enabled then return {state="paused"} end
+	enabled:close()
+	local now=os.time()
+	if self.aiWorkflowUIReadAt and now>=self.aiWorkflowUIReadAt and now-self.aiWorkflowUIReadAt<2 then
+		return self.aiWorkflowUIView
+	end
+	local function read()
+		local file=io.open(dir.."workflow-ui-status.json","r")
+		if not file then return {state="not_observed"} end
+		local raw=file:read(8193)
+		file:close()
+		if not raw or #raw>8192 then return {state="invalid"} end
+		local s=dkjson.decode(raw)
+		local function int(v,min,max)
+			return type(v)=="number" and v%1==0 and v>=min and v<=max
+		end
+		local function invalid() return {state="invalid"} end
+		if type(s)~="table" or s.version~=1 or type(s.id)~="string" or #s.id<1 or #s.id>64
+			or not s.id:match("^[%w_-]+$") or not int(s.observedAt,1,now)
+			or not int(s.expectedLevel,1,100) or not int(s.maxChaos,1,10000) then return invalid() end
+		local view={state=s.phase,id=s.id,observedAt=s.observedAt,expectedLevel=s.expectedLevel,
+			maxChaos=s.maxChaos,age=now-s.observedAt}
+		if s.phase=="waiting" then
+			local waits={manual_approval=true,native_pending=true,other_pending=true,child_staged=true,unknown=true}
+			local kinds={assessment=true,trade_search=true,gem=true,passive=true,reservation=true}
+			if not waits[s.waiting] or (s.childKind~=nil and not kinds[s.childKind]) then return invalid() end
+			view.waiting,view.childKind=s.waiting,s.childKind
+			-- An observation is never proof that the bridge is still running.
+			if view.age>30 then view.state="stale" end
+		elseif s.phase=="returned" then
+			if not int(s.generatedAt,1,s.observedAt) then return invalid() end
+			view.status,view.generatedAt=s.status,s.generatedAt
+			if s.status=="ok" then
+				if s.marketConfirmed~=0 or s.recommendationEligible~=0 or s.allocatedChaos~=0
+					or s.combinedGainKnown~=0 or s.dispatchAuthorized~=0 or type(s.tasks)~="table"
+					or #s.tasks>4 or not int(s.evaluatedCount,0,4) or not int(s.inputRequiredCount,0,4) then return invalid() end
+				local kinds={equipment="trade_search",gems="gem",passives="passive",resources="reservation"}
+				local seen,evaluated,missing={},0,0
+				view.tasks={}
+				for _,t in ipairs(s.tasks) do
+					if type(t)~="table" or not kinds[t.domain] or seen[t.domain]
+						or t.engine~=kinds[t.domain] or (t.state~="evaluated" and t.state~="input_required") then return invalid() end
+					seen[t.domain]=true
+					if t.state=="evaluated" then evaluated=evaluated+1 else missing=missing+1 end
+					view.tasks[#view.tasks+1]={domain=t.domain,engine=t.engine,state=t.state}
+				end
+				if evaluated~=s.evaluatedCount or missing~=s.inputRequiredCount then return invalid() end
+				view.evaluatedCount,view.inputRequiredCount=evaluated,missing
+			elseif s.status=="error" then
+				local reasons={child_failed=true,child_timestamp_mismatch=true,workflow_expired=true,
+					reference_blocked=true,reference_changed=true,invalid_workflow_evidence=true}
+				if not reasons[s.reason] then return invalid() end
+				view.reason=s.reason
+				if s.diagnostic~=nil then
+					local d=s.diagnostic
+					if type(d)~="table" or not int(d.phase,1,3) or not int(d.code,1,99)
+						or not int(d.categories,0,7) or not int(d.category,0,7)
+						or not int(d.errorLine,0,1000000) or ((d.phase==1 or d.phase==3) and d.code>8) then return invalid() end
+					view.diagnostic={phase=d.phase,code=d.code,categories=d.categories,
+						category=d.category,errorLine=d.errorLine}
+				end
+			else return invalid() end
+		else return invalid() end
+		return view
+	end
+	local ok,view=pcall(read)
+	self.aiWorkflowUIView=ok and view or {state="invalid"}
+	self.aiWorkflowUIReadAt=now
+	return self.aiWorkflowUIView
+end
+
 function TradeQueryClass:AIGetDashboardSnapshot(build)
 	if self.itemsTab.build~=build or build.buildFlag or not build.calcsTab
 		or type(build.calcsTab.mainOutput)~="table" then return nil end

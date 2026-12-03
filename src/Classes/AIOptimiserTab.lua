@@ -874,6 +874,65 @@ function AIOptimiserTabClass:DrawBudget(x,y,width)
 	DrawString(x,offset+18,"LEFT",14,"VAR","^8"..(historical and "Previous preservation " or "Preservation ")..number(result.preservation).."/7 | No currency spent")
 end
 
+function AIOptimiserTabClass:DrawWorkflow(x,y,width)
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	local view={state="unavailable"}
+	if trade then
+		local ok,value=pcall(trade.AIGetWorkflowView,trade,self.build)
+		if ok and type(value)=="table" then view=value end
+	end
+	local messages={not_observed="No workflow observation recorded yet.",paused="Local analysis opt-in missing.",
+		invalid="Workflow display evidence invalid.",unavailable="Workflow status unavailable."}
+	if messages[view.state] then
+		drawWrapped(x,y,width,"^7"..messages[view.state])
+		drawWrapped(x,y+52,width,"^7Use the existing locally approved offline workflow. This panel cannot dispatch requests or approve trade.")
+		return
+	end
+	local historical=view.state=="returned"
+	DrawString(x,y,"LEFT",14,"VAR",historical and "^xFFD080Historical workflow result - not current build proof"
+		or view.state=="stale" and "^xFFD080Old observation - live status unknown" or "^7Last observed workflow progress")
+	DrawString(x,y+20,"LEFT",14,"VAR","^7"..fitText("Workflow: "..view.id,width))
+	drawRow(x,y+40,width,"Requested level / ceiling",number(view.expectedLevel).." / "..number(view.maxChaos).."c")
+	drawRow(x,y+60,width,"Observation age (seconds)",number(view.age))
+	if view.expectedLevel~=self.build.characterLevel then
+		DrawString(x,y+80,"LEFT",14,"VAR","^xFFD080Current level differs from workflow scope")
+	end
+	local offset=y+104
+	if not historical then
+		local waiting={manual_approval="Local manual approval required",native_pending="Native child pending",
+			other_pending="Different request outstanding",child_staged="Offline child staged",unknown="Unknown waiting state"}
+		drawRow(x,offset,width,"Last observed state",waiting[view.waiting] or "Unknown")
+		drawRow(x,offset+20,width,"Child engine",view.childKind or "Unknown")
+		drawWrapped(x,offset+52,width,"^7Approval and cancellation remain in the existing local console workflow.")
+		return
+	end
+	if view.status=="error" then
+		DrawString(x,offset,"LEFT",14,"VAR","^1Workflow stopped: "..view.reason:gsub("_"," "))
+		if view.diagnostic then
+			local d=view.diagnostic
+			drawRow(x,offset+22,width,"Phase / code",number(d.phase).." / "..number(d.code))
+			drawRow(x,offset+42,width,"Preservation categories / affected",number(d.categories).." / "..number(d.category))
+			drawRow(x,offset+62,width,"Native error line",number(d.errorLine))
+		end
+		drawWrapped(x,offset+92,width,"^7No validated workflow improvement. Inspect the existing local diagnostics.")
+		return
+	end
+	DrawString(x,offset,"LEFT",14,"VAR","^7Previous workflow returned successfully")
+	offset=offset+22
+	drawRow(x,offset,width,"Evaluated / input required",number(view.evaluatedCount).." / "..number(view.inputRequiredCount))
+	offset=offset+20
+	for _,task in ipairs(view.tasks) do
+		drawRow(x,offset,width,task.domain.." ("..task.engine..")",
+			task.state=="evaluated" and "^7Evaluated" or "^xFFD080Input required")
+		offset=offset+20
+	end
+	offset=offset+10
+	drawRow(x,offset,width,"Allocated chaos","0")
+	drawRow(x,offset+20,width,"Market / combined gain","Unconfirmed / unknown")
+	drawRow(x,offset+40,width,"Dispatch / recommendation","Not authorized")
+	drawWrapped(x,offset+68,width,"^7Historical observation only; no fresh build validation or execution authority.")
+end
+
 function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	self.x,self.y = viewPort.x,viewPort.y
 	self.width,self.height = viewPort.width,viewPort.height
@@ -923,6 +982,12 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	SetDrawColor(1,1,1)
 	local panel = self.panels[self.panelId] or self.panels.dashboard
 	DrawString(self.x+196,self.y+84,"LEFT",18,"VAR",panel.label)
+	if panel.id=="workflow" then
+		if self.height<560 or self.width<660 then drawWrapped(self.x+196,self.y+116,self.width-220,"Enlarge the window to view workflow status.")
+		else self:DrawWorkflow(self.x+196,self.y+116,self.width-220) end
+		self:DrawControls(viewPort)
+		return
+	end
 	if panel.id=="budget" then
 		if self.height<540 or self.width<640 then drawWrapped(self.x+196,self.y+116,self.width-220,"Enlarge the window to view budget scenarios.")
 		else self:DrawBudget(self.x+196,self.y+140,self.width-220) end

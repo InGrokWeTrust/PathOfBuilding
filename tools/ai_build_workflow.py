@@ -215,6 +215,53 @@ def execute(root, parent, started, now, approved_level):
             "marketConfirmed": 0, "recommendationEligible": 0, "allocatedChaos": 0}
 
 
+# Display-only sidecar. Never read by the executor or used as authority.
+# Keep the last observation across restart, with no child inputs or raw errors.
+def publish_workflow_ui(root, parent, phase, *, report=None, waiting=None):
+    try:
+        view = dict(version=1, id=parent["id"], phase=phase,
+                    observedAt=int(time.time()), expectedLevel=parent["expectedLevel"],
+                    maxChaos=parent["maxChaos"])
+        if phase == "waiting":
+            view["waiting"] = {
+                "Manual trade plan awaiting local approval and evidence.": "manual_approval",
+                "Offline analysis ready. PoB will process it automatically.": "native_pending",
+                "A different local request is still outstanding; complete it first.": "other_pending",
+                "New offline analysis staged. No click required.": "child_staged",
+            }.get(waiting, "unknown")
+            marker = read_local(root / CHILD_FILE, 1024) if (root / CHILD_FILE).is_file() else None
+            child = current_request(root)
+            if (type(marker) is dict and marker.get("parentId") == parent["id"]
+                    and child is not None and marker.get("childId") == child.get("id")
+                    and child.get("kind") in {"assessment", "trade_search", "gem", "passive", "reservation"}):
+                view["childKind"] = child["kind"]
+        elif phase == "returned":
+            view["status"] = report["status"]
+            view["generatedAt"] = report["generatedAt"]
+            if report["status"] == "ok":
+                w = report["workflow"]
+                view["tasks"] = [{k: t[k] for k in ("domain", "engine", "state")} for t in w["tasks"]]
+                view["evaluatedCount"] = w["evaluatedCount"]
+                view["inputRequiredCount"] = w["inputRequiredCount"]
+                view["marketConfirmed"] = w["marketConfirmed"]
+                view["recommendationEligible"] = w["recommendationEligible"]
+                view["allocatedChaos"] = w["allocatedChaos"]
+                view["combinedGainKnown"] = w["budget"]["combinedGainKnown"]
+                view["dispatchAuthorized"] = w["budget"]["dispatchAuthorized"]
+            else:
+                view["reason"] = report["reason"]
+                if "diagnostic" in report:
+                    view["diagnostic"] = {k: report["diagnostic"][k] for k in
+                                          ("phase", "code", "categories", "category", "errorLine")}
+        else:
+            return
+        if len(json.dumps(view, indent=2, allow_nan=False).encode("utf-8")) <= 8192:
+            atomic_write(root / "workflow-ui-status.json", view)
+    except Exception:
+        # Display failure must not interrupt, retry or alter execution.
+        pass
+
+
 def workflow_cycle(root, args, branch, parent):
     validate_workflow(parent, args.league, args.level, args.max_chaos)
     path = "results/result-" + parent["id"] + ".json"
@@ -254,6 +301,7 @@ def workflow_cycle(root, args, branch, parent):
     except WaitForChild as exc:
         if local.exists():
             raise BridgeError("Cached workflow has unfinished child.") from None
+        publish_workflow_ui(root, parent, "waiting", waiting=str(exc))
         return str(exc)
     except StopWorkflow as exc:
         report.update(status="error", reason=str(exc))
@@ -275,6 +323,7 @@ def workflow_cycle(root, args, branch, parent):
     api("repos/" + REPO + "/contents/" + path, "PUT", {
         "message": "Return native workflow " + parent["id"],
         "content": base64.b64encode(encoded).decode("ascii"), "branch": branch})
+    publish_workflow_ui(root, parent, "returned", report=report)
     (root / ACTIVE_FILE).unlink()
     (root / CHILD_FILE).unlink(missing_ok=True)
     return "Returned result " + parent["id"] + " to private GitHub mailbox."
