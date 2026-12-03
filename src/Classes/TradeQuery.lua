@@ -4315,6 +4315,249 @@ function TradeQueryClass:RunAICombinedProgressionFixture(build,request,report)
 	report.baseline = result
 end
 
+-- Rank complete bounded routes from native state evidence, including
+-- carry-forward at the next level and every intermediate purchase order.
+function TradeQueryClass:RunAIRoadmapProgressionFixture(build,request,report)
+	local d = {stage=1,reason=0,errorLine=0,categories=0,category=0}
+	report.diagnostic = d
+	local snapshot = self.AIProgressionPreservationSnapshot
+	local function record(reason,audit)
+		if d.reason == 0 then
+			d.reason,d.errorLine = reason or 0,audit.errorLine or 0
+			d.categories,d.category = audit.categories,audit.category
+		end
+	end
+	local result,reason,audit = bridgeGuardGemEvaluation(build,nil,function()
+		local calcs = build.calcsTab.calcs
+		local budget = require("Modules.AIBudget")
+		local progression = require("Modules.AIProgression")
+		local level = build.characterLevel
+		local _,base = build.calcsTab:GetMiscCalculator()
+		if type(base) ~= "table" or type(base.Life) ~= "number" or level > 98 then return nil,12 end
+		local first,last = level+1,level+2
+		local prefix = "AIProgressionRoadmap"
+		local stats = bridgeSnapshot(base)
+		stats.CharacterLevel,stats[prefix.."FirstLevel"],stats[prefix.."LastLevel"] = level,first,last
+		stats[prefix.."MaxChaos"] = 1
+		local checks,failed = 0,0
+		local function check(value)
+			checks = checks+1
+			if not value then
+				failed = failed+1
+				if failed <= 16 then stats[prefix.."FailedCheck"..failed] = checks end
+			end
+		end
+		local expected = snapshot(build)
+		local function guarded(fn)
+			local row,why,a = bridgeGuardGemEvaluation(build,expected,fn,snapshot)
+			if not row or a.categories ~= 7 or a.unchanged ~= 1 then
+				record(why or 20,a); return nil,why or 20
+			end
+			row.preservation = a.categories
+			return row
+		end
+		d.stage = 2
+		local tab = build.itemsTab
+		local control = tab.slots["Ring 1"]
+		local ring = control and tab.items[control.selItemId]
+		if not ring or ring.rarity ~= "RARE" or progression.equipmentLevel(ring,level,true) ~= 1 then return nil,31 end
+		local badRaw = table.concat({"Rarity: RARE","AI Progression Amulet","Amber Amulet",
+			"--------","Item Level: 75","--------","Requires Level: 60",
+			"--------","+100 to maximum Life","+100 to Strength"},"\n")
+		local rescueRaw = ring:BuildRaw().."\n+100 to Dexterity\n+100 to Intelligence\n+100% to all Elemental Resistances"
+		local main = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.mainSkill
+		if not main or not main.activeEffect or main.activeEffect.grantedEffect.id ~= "Sunder" then return nil,15 end
+		local gem
+		for i,group in ipairs(build.skillsTab.socketGroupList) do
+			for j,g in ipairs(group.gemList) do
+				if group == main.socketGroup and g == main.activeEffect.srcInstance then
+					gem = {groupIndex=i,gemIndex=j,expectedGemId=g.gemId,level=g.level+1,quality=g.quality}
+				end
+			end
+		end
+		if not gem then return nil,15 end
+		local add = calcs.getAIProgressionPassivePath(build,first,420)
+		if not add or #add ~= 1 then return nil,14 end
+		local actions = {
+			{id="ring",kind="item",slot="Ring 1",earliest=first,amount=0.4,currency="chaos"},
+			{id="amulet",kind="item",slot="Amulet",earliest=first,amount=0.6,currency="chaos"},
+			{id="gem",kind="natural_gem",earliest=first},
+			{id="passive",kind="passive",earliest=first},
+		}
+		local states,refs = {},{}
+		local evaluated = 0
+		local function publish(row,key)
+			evaluated=evaluated+1
+			row.key=key
+			states[row.level][key]=row
+			local q=prefix.."Native"..evaluated
+			stats[q.."Level"],stats[q.."Gate"],stats[q.."Score"],stats[q.."Preservation"] =
+				row.level,row.gate,row.score,row.preservation
+			stats[q.."SkillCount"],stats[q.."CalculatedCount"] = row.stats.AIResourceSkillCount,row.stats.AIResourceCalculatedCount
+			check(row.preservation == 7 and row.score ~= nil)
+			check(row.stats.AIResourceSkillCount > 0 and row.stats.AIResourceCalculatedCount == row.stats.AIResourceSkillCount)
+			for _,k in ipairs({"CombinedDPS","TotalEHP","Life","ManaUnreserved"}) do
+				stats[q..k]=bridgeRecoveryNumber(row.nativeOutput[k])
+				check(stats[q..k] ~= nil)
+			end
+		end
+		for target=first,last do
+			d.stage=3+target-first
+			states[target]={}
+			local row,why=guarded(function()
+				local out,native,override=calcs.getAIProgressionLevelOutput(build,target)
+				if not out then return nil,native end
+				local ref=bridgeGemRankSnapshot(build,out,native,override,native)
+				ref.native,ref.level,ref.score=native,target,bridgePassiveScore(out,out)
+				ref.gate=budget.allEvidence({c=bridgeGemRankCompatibility(ref.stats),r=bridgeGemResourceStatus(ref.stats),
+					s=native.playerLevel == target and ref.changes == 0 and ref.score == 0 and 1 or 0},{"c","r","s"})
+				return ref
+			end)
+			if not row then return nil,why end
+			refs[target]=row
+			check(row.gate == 1)
+			publish(row,"reference")
+		end
+		-- Each key is derived from the actual retained action set, never from
+		-- a caller's claimed final score. Reuse a state across competing routes.
+		local proposals={
+			{level=first,ids={"ring"}},{level=first,ids={"gem"}},
+			{level=last,ids={"ring"}},{level=last,ids={"amulet"}},
+			{level=last,ids={"amulet","ring"}},{level=last,ids={"amulet","gem","ring"}},
+			{level=last,ids={"amulet","gem","passive","ring"}},{level=last,ids={"gem"}},
+		}
+		for i,p in ipairs(proposals) do
+			d.stage=10+i
+			local row,why=guarded(function()
+				local selected,replacements,evidence={},{},{}
+				for _,id in ipairs(p.ids) do selected[id]=true end
+				if selected.amulet then
+					replacements.Amulet=new("Item"):Item(badRaw)
+					if not replacements.Amulet or not replacements.Amulet.base then return nil,33 end
+					evidence.Amulet=true
+				end
+				if selected.ring then
+					replacements["Ring 1"]=new("Item"):Item(rescueRaw)
+					if not replacements["Ring 1"] or not replacements["Ring 1"].base then return nil,33 end
+					evidence["Ring 1"]=true
+				end
+				return self.AIEvaluateProgressionCombined(build,refs[p.level],selected.passive and add or {},
+					selected.gem and gem or nil,replacements,evidence)
+			end)
+			if not row then return nil,why end
+			check(row.structure == 1 and row.coverage == 1 and row.pointsMet == 1 and row.gemMet == 1)
+			check(row.gate == (i == 4 and 0 or 1))
+			publish(row,table.concat(p.ids,"+"))
+		end
+		d.stage=30
+		local function route(id,a,b)
+			return {id=id,checkpoints={{level=first,actions=a},{level=last,actions=b}}}
+		end
+		local full={"ring","amulet","gem","passive"}
+		local routes={
+			route("early",{"ring"},{"amulet","gem","passive"}),
+			route("deferred",{},full),
+			route("wrong_order",{},{"amulet","ring","gem","passive"}),
+			route("natural_early",{"gem"},{}),
+			route("natural_late",{},{"gem"}),
+			route("missing",{"passive"},{}),
+			route("ring_only",{"ring"},{}),
+		}
+		local function rank(a,s,r)
+			return progression.rankRoadmaps(1,level,last,a or actions,s or states,r or routes)
+		end
+		local ranked=rank()
+		if not ranked then return nil,35 end
+		local byId={}
+		for _,row in ipairs(ranked.rows) do byId[row.id]=row end
+		local early,late,bad=byId.early,byId.deferred,byId.wrong_order
+		local natural,wait=byId.natural_early,byId.natural_late
+		check(ranked.best == "early" and ranked.eligible == 5 and #ranked.rows == 8)
+		check(early.rank == 1 and late.rank == 2 and early.gate == 1 and late.gate == 1)
+		check(early.finalScore == late.finalScore and early.totalCost == 1 and late.totalCost == 1)
+		check(early.earlyScore > late.earlyScore and early.frontier == 1 and late.frontier == 0)
+		check(bad.gate == 0 and bad.finalScore == early.finalScore and bad.steps[1].nativeGate == 0
+			and bad.steps[2].nativeGate == 1 and bad.steps[4].gate == 0 and bad.scenarioEligible == 0)
+		check(natural.gate == 1 and natural.totalCost == 0 and natural.remaining == 1
+			and natural.finalScore == wait.finalScore and natural.rank < wait.rank)
+		check(natural.frontier == 1 and wait.frontier == 0)
+		check(byId.missing.gate == -1 and byId.missing.finalScore == nil)
+		check(byId.reference.totalCost == 0 and byId.reference.finalScore == 0 and byId.reference.gate == 1)
+		check(byId.reference.rank < bad.rank and byId.reference.rank < byId.missing.rank)
+		check(early.steps[1].totalCost == 0.4 and early.steps[1].remaining == 0.6
+			and early.steps[2].totalCost == 1 and early.steps[2].remaining == 0)
+		check(early.steps[2].delta == states[last]["amulet+ring"].score-states[last].ring.score)
+		check(early.checkpoints[1].score == states[first].ring.score
+			and early.finalScore == states[last]["amulet+gem+passive+ring"].score)
+		stats[prefix.."BestCode"],stats[prefix.."Eligible"] = 1,ranked.eligible
+		stats[prefix.."BestCode"] = ranked.best == "early" and 1 or 0
+		local order={"early","deferred","wrong_order","natural_early","natural_late","missing","ring_only","reference"}
+		for i,id in ipairs(order) do
+			local row=byId[id]
+			local q=prefix.."Route"..i
+			for _,k in ipairs({"rank","gate","finalScore","earlyScore","totalCost","remaining","affordable",
+				"frontier","scenarioEligible","marketConfirmed","recommendationEligible","actionCount"}) do
+				stats[q..k:sub(1,1):upper()..k:sub(2)]=row[k]
+			end
+			check(row.marketConfirmed == 0 and row.recommendationEligible == 0)
+			for j,step in ipairs(row.steps) do
+				local p=q.."Step"..j
+				for _,k in ipairs({"level","gate","nativeGate","totalCost","remaining","affordable","score","delta"}) do
+					stats[p..k:sub(1,1):upper()..k:sub(2)]=step[k]
+				end
+			end
+		end
+		check(ranked.marketConfirmed == 0 and ranked.recommendationEligible == 0)
+		d.stage=40
+		local function copy(t)
+			local v={}
+			for k,x in pairs(t) do v[k]=x end
+			return v
+		end
+		local function changedAction(index,field,value)
+			local a=copy(actions); a[index]=copy(a[index]); a[index][field]=value; return a
+		end
+		local function firstRoute(a,s)
+			local result=rank(a,s,{routes[1]})
+			if not result then return nil end
+			for _,row in ipairs(result.rows) do if row.id == "early" then return row end end
+		end
+		local over=firstRoute(changedAction(2,"amount",0.600001))
+		check(over and over.gate == 0 and over.totalCost == 1.000001 and over.remaining == -0.000001)
+		local unknown=firstRoute(changedAction(2,"amount",nil))
+		check(unknown and unknown.gate == -1 and unknown.totalCost == nil and unknown.remaining == nil)
+		local premature=firstRoute(changedAction(1,"earliest",last))
+		check(premature and premature.gate == 0)
+		local incomplete=copy(states); incomplete[last]=copy(states[last]); incomplete[last].ring=nil
+		local missingCarry=firstRoute(nil,incomplete)
+		check(missingCarry and missingCarry.gate == -1 and missingCarry.finalScore == early.finalScore)
+		local mismatch=copy(states); mismatch[last]=copy(states[last]); mismatch[last].ring=copy(states[last].ring)
+		mismatch[last].ring.key="gem"
+		check(firstRoute(nil,mismatch).gate == -1)
+		mismatch[last].ring.key="ring"; mismatch[last].ring.preservation=6
+		check(firstRoute(nil,mismatch).gate == -1)
+		check(not rank(changedAction(2,"slot","Ring 1")))
+		check(not rank(nil,nil,{route("duplicate",{"ring"},{"ring"})}))
+		check(not rank(nil,nil,{route("unknown_action",{"bogus"},{})}))
+		check(not rank(nil,nil,{routes[1],routes[1]}))
+		check(not rank(nil,nil,{{id="gap",checkpoints={{level=last,actions=full}}}}))
+		check(not rank(nil,nil,{route("sparse",{[2]="ring"},{})}))
+		check(not progression.rankRoadmaps(0,level,last,actions,states,routes))
+		check(not progression.rankRoadmaps(1,level,level+7,actions,states,routes))
+		stats[prefix.."NativeEvaluated"],stats[prefix.."RoutesEvaluated"]=evaluated,#ranked.rows
+		stats[prefix.."Checks"],stats[prefix.."Passed"],stats[prefix.."Failed"]=checks,checks-failed,failed
+		stats[prefix.."Test"]=failed == 0 and 1 or 0
+		d.stage=50
+		return stats
+	end,snapshot)
+	record(reason,audit)
+	assert(result and audit.categories == 7 and audit.unchanged == 1,
+		"roadmap progression fixture unavailable: "..tostring(reason))
+	result.AIProgressionRoadmapPreservationCategories=audit.categories
+	result.AIProgressionRoadmapPreservationMet=audit.unchanged
+	report.baseline=result
+end
+
 -- Future-level same-gem progression, using the existing native gem ranking.
 -- All candidates are independent alternatives at the same target level.
 function TradeQueryClass:RunAIGemProgressionFixture(build, request, report)
@@ -5046,7 +5289,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	state("Calculating: " .. request.id)
 	local report = { version = 1, kind = request.kind, id = request.id, league = request.league, generatedAt = now }
 	local success, calcError
-	if request.kind == "analysis" and request.id == "jug-progression-combined-20261203-01" then
+	if request.kind == "analysis" and request.id == "jug-progression-roadmap-20261203-01" then
+		success, calcError = pcall(self.RunAIRoadmapProgressionFixture,self,build,request,report)
+	elseif request.kind == "analysis" and request.id == "jug-progression-combined-20261203-01" then
 		success, calcError = pcall(self.RunAICombinedProgressionFixture,self,build,request,report)
 	elseif request.kind == "analysis" and request.id == "jug-progression-budget-20261203-01" then
 		success, calcError = pcall(self.RunAIBudgetProgressionFixture,self,build,request,report)
@@ -9017,7 +9262,8 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			or request.id == "jug-progression-gem-20261203-01"
 			or request.id == "jug-progression-equipment-20261203-01"
 			or request.id == "jug-progression-budget-20261203-01"
-			or request.id == "jug-progression-combined-20261203-01") then
+			or request.id == "jug-progression-combined-20261203-01"
+			or request.id == "jug-progression-roadmap-20261203-01") then
 			local d = report.diagnostic or {stage=0,reason=0,errorLine=0,categories=0,category=0}
 			if d.errorLine == 0 then d.errorLine = tonumber(tostring(calcError):match(":(%d+):")) or 0 end
 			report.diagnostic = d
