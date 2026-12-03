@@ -4,7 +4,7 @@
 -- Read-only native evidence and session-local planning preferences; no execution or save actions.
 local AIOptimiserTabClass = newClass("AIOptimiserTab", "ControlHost", "Control")
 
--- Stable panel IDs. Dashboard, settings, equipment, passive and gem evidence are implemented.
+-- Stable panel IDs for the integrated read-only workspace.
 local panels = {
 	{id="dashboard",label="Dashboard",description="Current build assessment and compatibility."},
 	{id="settings",label="Settings",description="Budget, target level and optimisation priorities."},
@@ -13,11 +13,12 @@ local panels = {
 	{id="skills",label="Skill gems",description="Guarded native gem comparisons."},
 	{id="progression",label="Progression",description="Future-level milestones."},
 	{id="budget",label="Budget and ranking",description="Weighted gain, cost and value comparisons."},
-	{id="workflow",label="Workflow",description="Execution controls, status and diagnostics."},
+	{id="workflow",label="Workflow",description="Read-only execution status and diagnostics."},
 }
 
 -- These are UI planning preferences, never launcher authorisation.
 local budgetLimit=10
+local minWorkspaceWidth,minWorkspaceHeight=660,580
 local focusList={"Balanced","Equipment","Passive tree","Skill gems","Reservation","Progression"}
 local function integer(value,minimum,maximum)
 	return type(value)=="number" and value%1==0 and value>=minimum and value<=maximum
@@ -76,7 +77,7 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		button.locked = function() return self.panelId == id end
 		self.controls["panel_"..id] = button
 	end
-	for index,page in ipairs({{"overview","Overview"},{"checks","Compatibility"}}) do
+	for index,page in ipairs({{"overview","Overview"},{"checks","Compatibility"},{"integration","Integration"}}) do
 		local id=page[1]
 		local button=new("ButtonControl"):ButtonControl({"TOPLEFT",self,"TOPLEFT"},
 			{196+(index-1)*120,110,114,22},page[2],function() self.dashboardPage=id end)
@@ -185,6 +186,21 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	end
 	local ok,passed,total=pcall(self.SettingsFixture)
 	self.settingsFixturePassed=ok and passed==total and total==14
+	self.integrationChecks={}
+	local function run(name,fn,expected)
+		local success,p,n=pcall(fn)
+		self.integrationChecks[#self.integrationChecks+1]={name=name,passed=success and p or 0,
+			total=expected,ok=success and p==expected and n==expected}
+	end
+	run("Settings boundaries",self.SettingsFixture,14)
+	local history=require("Modules.AIComparisonHistory")
+	run("History identity and projection",history.fixture,7)
+	run("Integrated history projections",history.integrationFixture,14)
+	local navigationPassed=0
+	for _,panel in ipairs(panels) do
+		if self.panels[panel.id]==panel and self.controls["panel_"..panel.id] then navigationPassed=navigationPassed+1 end
+	end
+	self.integrationChecks[#self.integrationChecks+1]={name="Panel registration",passed=navigationPassed,total=#panels,ok=navigationPassed==#panels}
 	self.controls.settings_budget=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
 		{354,114,120,22},"10",nil,"%D",2)
 	self.controls.settings_target=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
@@ -286,6 +302,16 @@ local function drawRow(x,y,width,label,value)
 end
 
 function AIOptimiserTabClass:DrawDashboard(x,y,width)
+	if self.dashboardPage=="integration" then
+		DrawString(x,y,"LEFT",14,"VAR","^7Local disposable UI checks (not native engine regression)")
+		for i,c in ipairs(self.integrationChecks) do
+			drawRow(x,y+i*22,width,c.name,(c.ok and "^2" or "^1")..number(c.passed).."/"..number(c.total))
+		end
+		drawWrapped(x,y+114,width,"^7Read-only comparisons. Session settings are not launcher approval.")
+		drawWrapped(x,y+162,width,"^7Historical results require fresh native evaluation. No automatic allocation, purchases, or trade dispatch.")
+		drawWrapped(x,y+230,width,"^7Existing local mailbox and console remain the execution path.")
+		return
+	end
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 	local ok,view=false,nil
 	if trade then ok,view=pcall(trade.AIGetDashboardSnapshot,trade,self.build) end
@@ -404,7 +430,7 @@ local function drawHistory(x,y,width,view,index,showNodes)
 				DrawString(x,offset,"LEFT",14,"VAR","^8"..(kind=="add" and "Historical additions" or "Historical refunds"))
 				offset=offset+17
 				for i,node in ipairs(change[kind]) do
-					if i>8 then DrawString(x,offset,"LEFT",14,"VAR","^8More nodes in original result"); offset=offset+17; break end
+					if i>5 then DrawString(x,offset,"LEFT",14,"VAR","^8More nodes in original result"); offset=offset+17; break end
 					DrawString(x,offset,"LEFT",14,"VAR","^7"..fitText(number(node.id)..": "..(node.name or "Unknown node"),width))
 					offset=offset+17
 				end
@@ -540,7 +566,8 @@ function AIOptimiserTabClass:DrawPassives(x,y,width)
 			local nodes=changes[kind]
 			DrawString(x,y+offset,"LEFT",14,"VAR","^7"..(kind=="add" and "Proposed additions" or "Proposed refunds").." ("..#nodes..")")
 			offset=offset+17
-			for _,node in ipairs(nodes) do
+			for i,node in ipairs(nodes) do
+				if i>5 then DrawString(x,y+offset,"LEFT",14,"VAR","^8More nodes in original result"); offset=offset+17; break end
 				DrawString(x,y+offset,"LEFT",14,"VAR","^7"..fitText(number(node.id)..": "..(node.name or "Unknown node"),width))
 				offset=offset+17
 			end
@@ -939,11 +966,11 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	main:DrawBackground(viewPort)
 	-- On very narrow viewports show a safe compact notice rather than
 	-- overlapping buttons or clipping the native sidebar.
-	local wide = self.width >= 520 and self.height >= 420
+	local wide = self.width >= minWorkspaceWidth and self.height >= minWorkspaceHeight
 	for _, panel in ipairs(panels) do
 		self.controls["panel_"..panel.id].shown = wide
 	end
-	for _,id in ipairs({"overview","checks"}) do
+	for _,id in ipairs({"overview","checks","integration"}) do
 		self.controls["dashboard_"..id].shown=wide and self.panelId=="dashboard"
 	end
 	for _,id in ipairs({"budget","target","focus","apply","reset"}) do
@@ -972,7 +999,7 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	SetDrawColor(1,1,1)
 	if not wide then
 		drawWrapped(self.x+8,self.y+12,math.max(1,self.width-16),
-			"AI Optimiser: enlarge the window to view the workspace.")
+			"AI Optimiser: enlarge the window to at least 660 x 580 for the workspace.")
 		return
 	end
 	DrawString(self.x+12,self.y+12,"LEFT",22,"VAR","AI Optimiser")

@@ -304,8 +304,8 @@ local function read(dir,key,kind,slot)
 		or not int(r.serial,1,9007199254740990) or not int(r.level,1,100)
 		or not int(r.observedAt,1,9007199254740990) or type(r.baseline)~="table"
 		or type(r.id)~="string" or #r.id>64 or not r.id:match("^[%w_-]+$") then return nil end
-	local data=M.project(kind,r.data)
-	if not data then return nil end
+	local projected,data=pcall(M.project,kind,r.data)
+	if not projected or not data then return nil end
 	return {version=1,buildKey=key,kind=kind,serial=r.serial,level=r.level,
 		observedAt=r.observedAt,id=r.id,baseline=nums(r.baseline,baselineKeys),data=data}
 end
@@ -362,5 +362,55 @@ function M.fixture()
 	local passed=0
 	for _,check in ipairs(checks) do if check then passed=passed+1 end end
 	return passed,7
+end
+-- Pure integration checks for newer display projections; no file or build writes.
+function M.integrationFixture()
+	local passed,total=0,0
+	local function check(value) total=total+1; if value then passed=passed+1 end end
+	local function project(kind,v)
+		local ok,r=pcall(M.project,kind,v)
+		return ok and r or nil
+	end
+	local stats={CombinedDPS=100,TotalEHP=50,Life=10}
+	local assessment=project("assessment",{stats={CombinedDPS=100,AIAssessmentPreservation=7,secret="not display"}})
+	check(assessment and assessment.stats.CombinedDPS==100 and assessment.stats.secret==nil)
+	check(project("assessment",assessment)~=nil)
+	check(project("assessment",{stats={AIAssessmentPreservation=6}})==nil)
+	local passive={preservation=7,reference=stats,rows={{id="reference",score=0,stats=stats},{id="swap",score=1,stats=stats}},
+		changes={swap={add={{id=1,name="A"}},remove={{id=2,name="B"}}}}}
+	local p=project("passive",passive)
+	check(p and #p.changes.swap.add==1 and project("passive",p)~=nil)
+	passive.changes.swap.add[1].id=-1
+	check(project("passive",passive)==nil)
+	local gem={preservation=7,reference=stats,rows={{id="reference",status="evaluated",stats=stats},
+		{id="quality",status="evaluated",score=1,stats={CombinedDPS=101,AIGemRecommendationEligible=1}}},
+		changes={reference={},quality={{group=1,index=1,oldName="Gem",name="Gem",oldLevel=17,oldQuality=0,level=17,quality=20}}}}
+	local g=project("gem",gem)
+	check(g and g.rows[2].stats.AIGemRecommendationEligible==nil and g.changes.quality[1].quality==20)
+	check(project("gem",g)~=nil)
+	gem.rows[2].id="reference"
+	check(project("gem",gem)==nil)
+	local route={preservation=7,expectedLevel=78,targetLevel=79,expectedPointsUsed=101,maxChaos=1,
+		labels={gem="Gem"},states={{key="reference",level=79,gate=-1,preservation=7,available=0},
+		{key="gem",level=79,gate=-1,preservation=7,available=0}},rows={
+		{id="reference",rank=1,gate=-1,affordable=1,actionCount=0,steps={},checkpoints={{level=79,key="reference",gate=-1}}},
+		{id="upgrade",rank=2,gate=-1,affordable=1,actionCount=1,recommendationEligible=1,
+		steps={{id="gem",level=79,gate=-1,nativeGate=-1,affordable=1}},checkpoints={{level=79,key="gem",gate=-1}}}}}
+	local r=project("progression",route)
+	check(r and r.rows[2].recommendationEligible==nil and r.states[2].score==nil)
+	check(project("progression",r)~=nil)
+	route.rows[2].checkpoints[1].key="missing"
+	check(project("progression",route)==nil)
+	local b={preservation=7,maxChaos=1,referenceGate=1,reference=stats,best="item",labels={item="Item"},
+		rows={{id="item",rank=1,classification="validated_scenario",validation=1,gain=1,cost=0.4,eligible=1,marketConfirmed=0},
+		{id="current",rank=2,classification="retain_current",validation=1,gain=0,cost=0}},
+		marginal={{from="current",to="item",added="item",cost=0.4,remaining=0.6,known=1,validated=1,gain=1}},
+		rawFrontier={"current","item"},validatedFrontier={"current","item"}}
+	local v=project("budget",b)
+	check(v and v.rows[1].eligible==nil and v.rows[1].marketConfirmed==nil)
+	check(project("budget",v)~=nil)
+	b.rows[1].validation=0
+	check(project("budget",b)==nil)
+	return passed,total
 end
 return M
