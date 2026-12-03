@@ -6307,6 +6307,70 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIGemResourceErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
 		end
+		if request.id == "jug-budget-affordability-20261203-01" then
+			local stats = report.baseline
+			stats.AIBudgetAffordabilityTest = -1
+			local result, reason, audit = bridgeGuardGemEvaluation(build,nil,function()
+				local budget = require("Modules.AIBudget")
+				local checked, passed = 0, 0
+				local function check(v)
+					checked = checked + 1
+					if v then passed = passed + 1 end
+				end
+				local function case(limit,price,currency,equipped,status,knownPrice,remaining,knownLimit,reference)
+					local row = budget.individual(limit,price,currency,equipped)
+					check(row.AIBudgetAffordable == status
+						and row.AIBudgetLimitKnown == (knownLimit ~= nil and 1 or 0)
+						and row.AIBudgetLimitChaos == knownLimit
+						and row.AIBudgetPriceKnown == (knownPrice ~= nil and 1 or 0)
+						and row.AIBudgetPriceChaos == knownPrice
+						and row.AIBudgetRemainingChaos == remaining
+						and row.AIBudgetEquippedReference == (reference and 1 or 0))
+				end
+				case(10,2.5,"chaos",nil,1,2.5,7.5,10)
+				case(10,10,"chaos",nil,1,10,0,10)
+				case(10,10.000001,"chaos",nil,0,10.000001,-0.000001,10)
+				case(10,9.999999,"chaos",nil,1,9.999999,0.000001,10)
+				case(1,0.000001,"chaos",nil,1,0.000001,0.999999,1)
+				case(1,10000,"chaos",nil,0,10000,-9999,1)
+				case(10000,10000,"chaos",nil,1,10000,0,10000)
+				case(10,0,"chaos",true,1,0,10,10,true)
+				case(nil,0,"chaos",true,-1,0,nil,nil,true)
+				case(10,0,"chaos",nil,-1,nil,nil,10)
+				case(10,1,"chaos",true,-1,nil,nil,10)
+				case(10,1,"chaos",false,-1,nil,nil,10)
+				case(10,1,"chaos",1,-1,nil,nil,10)
+				case(10,nil,"chaos",nil,-1,nil,nil,10)
+				case(10,1,nil,nil,-1,nil,nil,10)
+				case(10,1,"divine",nil,-1,nil,nil,10)
+				case(10,1,"Chaos",nil,-1,nil,nil,10)
+				for _,price in ipairs({-1,0.0000001,1.0000001,10001,true,"1",0/0,math.huge,-math.huge}) do
+					case(10,price,"chaos",nil,-1,nil,nil,10)
+				end
+				case(nil,1,"chaos",nil,-1,1,nil,nil)
+				for _,limit in ipairs({0,-1,1.5,10001,true,"10",0/0,math.huge,-math.huge}) do
+					case(limit,1,"chaos",nil,-1,1,nil,nil)
+				end
+				for _,price in ipairs({0.1,0.33,0.56,0.11,1,1.000001,10000}) do
+					local a = budget.account(1,{{amount=price}})
+					local row = budget.individual(1,price,"chaos")
+					check(a and row.AIBudgetAffordable == (a.affordable and 1 or 0)
+						and row.AIBudgetRemainingChaos == a.remainingChaos
+						and row.AIBudgetPriceChaos == a.totalChaos)
+				end
+				local row = budget.individual(10,2.5,"chaos")
+				row.AIBudgetAffordable = 0
+				check(budget.individual(10,2.5,"chaos").AIBudgetAffordable == 1)
+				return {checked=checked,passed=passed}
+			end)
+			stats.AIBudgetAffordabilityPreservationCategories = audit.categories
+			stats.AIBudgetAffordabilityPreservationMet = audit.unchanged
+			assert(audit.categories == 7 and audit.unchanged == 1,"budget affordability preservation unverified")
+			if result then
+				stats.AIBudgetAffordabilityChecks,stats.AIBudgetAffordabilityPassed = result.checked,result.passed
+				stats.AIBudgetAffordabilityTest = result.checked == result.passed and 1 or 0
+			else stats.AIBudgetAffordabilityReason = reason or 0 end
+		end
 		if request.id == "jug-budget-value-20261203-01" or request.id == "jug-budget-value-20261203-02" then
 			local stats = report.baseline
 			stats.AIBudgetValueTest = -1
@@ -6676,6 +6740,7 @@ function TradeQueryClass:RunAITradeRequest()
 		or type(request.id) ~= "string" or #request.id > 64 or not request.id:match("^[%w_-]+$")
 		or not bridgeSlots[request.slot] or request.league ~= self.pbLeague
 		or type(request.maxChaos) ~= "number" or request.maxChaos < 1 or request.maxChaos > 10000
+		or request.maxChaos % 1 ~= 0
 		or type(request.maxLevel) ~= "number" or request.maxLevel < 1 or request.maxLevel > 100
 		or request.maxLevel % 1 ~= 0 then
 		return notice("AI search: invalid request or league mismatch.")
@@ -6746,8 +6811,9 @@ function TradeQueryClass:RunAITradeRequest()
 					report.searchUrl = self.tradeQueryRequests:buildUrl(self.hostName .. "trade/search", realm, league, queryId)
 				end
 				for _, entry in ipairs(self:FilterToSafeItems(items, request.slot)) do
-					if entry.currency == "chaos" and type(entry.amount) == "number" and entry.amount > 0
-						and entry.amount <= request.maxChaos then
+					local affordability = require("Modules.AIBudget").individual(request.maxChaos, entry.amount, entry.currency)
+					-- Existing trade search remains manually initiated and budget bounded.
+					if affordability.AIBudgetAffordable == 1 then
 						local item = new("Item"):Item(entry.item_string)
 						local output = calcFunc({ repSlotName = request.slot, repItem = item })
 						local score = generator.WeightedRatioOutputs(base, output, weights)
@@ -6755,6 +6821,7 @@ function TradeQueryClass:RunAITradeRequest()
 							itemText = entry.item_string, amount = entry.amount, currency = entry.currency,
 							stats = bridgeSnapshot(output),
 						}
+						for key, value in pairs(affordability) do candidate.stats[key] = value end
 						bridgeSocketCandidate(buildAtStart, request.slot, item, entry.item_string, candidate.stats)
 						bridgeRecoverySnapshot(output, candidate.stats)
 						if type(score) == "number" and score == score and math.abs(score) < math.huge then
