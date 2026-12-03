@@ -1166,6 +1166,9 @@ def validate_report(report, job):
         return validate_combination_report(report, job)
     if job.get("kind") == "analysis":
         allowed = {"version", "kind", "id", "league", "generatedAt", "status", "baseline", "reason", "skills", "skillCount"}
+        diagnostic_job = job.get("id") == "jug-progression-passive-20261203-03"
+        if diagnostic_job and isinstance(report, dict) and report.get("status") == "error":
+            allowed.add("diagnostic")
         if not isinstance(report, dict) or set(report) - allowed:
             raise BridgeError("Unexpected offline analysis result fields.")
         if type(report.get("version")) is not int or report["version"] != 1 or any(
@@ -1186,6 +1189,16 @@ def validate_report(report, job):
         elif report.get("status") == "error":
             if any(key in report for key in ("baseline", "skills", "skillCount")) or report.get("reason") != "offline calculation unavailable":
                 raise BridgeError("Unexpected offline analysis error.")
+            if "diagnostic" in report:
+                # Exact bounded schema, only for the explicit failed test job.
+                # No performance, character data, free text or arbitrary fields.
+                bounds = {"stage": 50, "reason": 99, "errorLine": 100000,
+                          "categories": 7, "category": 7}
+                d = report["diagnostic"]
+                if (not diagnostic_job or not isinstance(d, dict) or set(d) != set(bounds)
+                        or any(type(d[k]) is not int or not 0 <= d[k] <= limit
+                               for k, limit in bounds.items())):
+                    raise BridgeError("Invalid offline progression diagnostic.")
         else:
             raise BridgeError("Offline analysis has not completed.")
         return report
