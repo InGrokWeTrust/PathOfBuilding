@@ -23,6 +23,7 @@ POB_STATES = (
     ("Rejected: invalid gem request", "request_invalid"),
     ("Rejected: invalid reservation request", "request_invalid"),
     ("Rejected: invalid budget request", "request_invalid"),
+    ("Rejected: invalid progression request", "request_invalid"),
     ("Waiting: build calculations not ready", "build_not_ready"),
     ("Calculating:", "calculating"),
     ("Calculation error:", "calculation_error"),
