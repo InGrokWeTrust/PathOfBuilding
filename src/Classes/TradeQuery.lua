@@ -5723,6 +5723,10 @@ function TradeQueryClass:RunAIBuildAssessment(build,request,report)
 		end
 		return stats
 	end,self.AIProgressionPreservationSnapshot)
+	if request.id:match("^wf%-") and (not result or audit.categories~=7 or audit.unchanged~=1) then
+		report.workflowDiagnostic={phase=2,code=reason or 99,categories=audit.categories or 0,
+			category=audit.category or 0,errorLine=audit.errorLine or 0}
+	end
 	assert(result and audit.categories==7 and audit.unchanged==1,"assessment unavailable: "..tostring(reason))
 	result.AIAssessmentPreservation=audit.categories
 	report.baseline=result
@@ -5737,29 +5741,36 @@ function TradeQueryClass:AIWorkflowContextValid(dir,request,build,now,before)
 		return true
 	end
 	local file=io.open(dir.."workflow-child.json","r")
-	if not file then return false end
+	if not file then return false,1 end
 	local raw=file:read(1025)
 	file:close()
-	if not raw or #raw>1024 then return false end
+	if not raw or #raw>1024 then return false,2 end
 	local ok,marker=pcall(dkjson.decode,raw)
 	if not ok or not bridgeExactFields(marker,{version=true,parentId=true,childId=true,initial=true,expiresAt=true})
 		or marker.version~=1 or marker.childId~=request.id
 		or type(marker.parentId)~="string" or #marker.parentId<1 or #marker.parentId>64
 		or not marker.parentId:match("^[%w_-]+$")
 		or (marker.initial~=0 and marker.initial~=1)
-		or type(marker.expiresAt)~="number" or marker.expiresAt%1~=0
-		or now>=marker.expiresAt or marker.expiresAt-now>900 then return false end
-	local captured,snapshot=pcall(self.AIProgressionPreservationSnapshot,build)
-	if not captured then return false end
-	local context=self.aiWorkflowContext
-	if before and marker.initial==1 and request.kind=="assessment"
-		and (not context or context.parentId~=marker.parentId) then
+		or type(marker.expiresAt)~="number" or marker.expiresAt%1~=0 then return false,3 end
+	if now>=marker.expiresAt or marker.expiresAt-now>900 then return false,4 end
+	if marker.initial==1 then
+		if request.kind~="assessment" then return false,3 end
+		-- The assessment already runs its full seven-category transaction
+		-- audit. Establish cross-child context only after that audit succeeds.
+		if before then self.aiWorkflowContext=nil; return true end
+		local captured,snapshot=pcall(self.AIProgressionPreservationSnapshot,build)
+		if not captured then return false,5 end
 		self.aiWorkflowContext={parentId=marker.parentId,build=build,snapshot=snapshot}
 		return true
 	end
-	if not context or context.parentId~=marker.parentId or context.build~=build then return false end
-	local compared,same,count=pcall(bridgeGemPreservationCompare,context.snapshot,snapshot)
-	return compared and same and count==7
+	local context=self.aiWorkflowContext
+	if not context or context.parentId~=marker.parentId or context.build~=build then return false,6 end
+	local captured,snapshot=pcall(self.AIProgressionPreservationSnapshot,build)
+	if not captured then return false,5 end
+	local compared,same,count,category=pcall(bridgeGemPreservationCompare,context.snapshot,snapshot)
+	if not compared then return false,7 end
+	if not same or count~=7 then return false,8,count,category end
+	return true
 end
 
 function TradeQueryClass:PollAIBuildAnalysis()
@@ -5846,7 +5857,10 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	state("Calculating: " .. request.id)
 	local report = { version = 1, kind = request.kind, id = request.id, league = request.league, generatedAt = now }
 	local success, calcError
-	if not self:AIWorkflowContextValid(dir,request,build,now,true) then
+	local contextOK,contextCode,contextCount,contextCategory=self:AIWorkflowContextValid(dir,request,build,now,true)
+	if not contextOK then
+		report.workflowDiagnostic={phase=1,code=contextCode,categories=contextCount or 0,
+			category=contextCategory or 0,errorLine=0}
 		success,calcError=false,"workflow context unavailable or changed"
 	elseif request.kind == "assessment" then
 		success, calcError = pcall(self.RunAIBuildAssessment,self,build,request,report)
@@ -9819,8 +9833,12 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		end
 		end)
 	end
-	if success and request.id:match("^wf%-") and not self:AIWorkflowContextValid(dir,request,build,os.time(),false) then
-		success,calcError=false,"workflow context changed during evaluation"
+	if success and request.id:match("^wf%-") then
+		local contextOK,code,count,category=self:AIWorkflowContextValid(dir,request,build,os.time(),false)
+		if not contextOK then
+			report.workflowDiagnostic={phase=3,code=code,categories=count or 0,category=category or 0,errorLine=0}
+			success,calcError=false,"workflow context changed during evaluation"
+		end
 	end
 	if success then
 		report.diagnostic = nil
@@ -9832,6 +9850,10 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		report.expectedLevel,report.expectedPointsUsed,report.targetLevel,report.states,report.roadmaps,report.preservation=nil,nil,nil,nil,nil,nil
 		report.evaluation = nil
 		report.status, report.reason = "error", "offline calculation unavailable"
+		if request.id:match("^wf%-") and not report.workflowDiagnostic then
+			report.workflowDiagnostic={phase=2,code=99,categories=0,category=0,
+				errorLine=tonumber(tostring(calcError):match(":(%d+):")) or 0}
+		end
 		if request.kind == "analysis" and (request.id == "jug-progression-passive-20261203-04"
 			or request.id == "jug-progression-gem-20261203-01"
 			or request.id == "jug-progression-equipment-20261203-01"
