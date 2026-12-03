@@ -400,10 +400,10 @@ def validate_budget_report(report, job):
     require(isinstance(report, dict) and type(report.get("version")) is int
             and all(report.get(k) == job[k] for k in ("version", "kind", "id", "league"))
             and type(report.get("generatedAt")) is int and report["generatedAt"] > 0)
-    if report["status"] == "error":
+    if report.get("status") == "error":
         require(set(report) == common | {"reason"} and report["reason"] == "offline calculation unavailable")
         return report
-    require(report["status"] == "ok" and set(report) == common | {
+    require(report.get("status") == "ok" and set(report) == common | {
         "baseline", "maxChaos", "best", "allocations", "marginal", "rawFrontier", "validatedFrontier"})
     require(type(report["maxChaos"]) is int and report["maxChaos"] == job["maxChaos"])
     baseline = report["baseline"]
@@ -450,8 +450,17 @@ def validate_budget_report(report, job):
             require(isinstance(stats, dict) and set(stats) <= BUDGET_STATS
                     and all(finite_number(v) for v in stats.values()))
             if "stats" in row:
-                require(stats.get("AIBudgetPreservationMet") == 1 and stats.get("AIBudgetAffordable") == 1
-                        and stats.get("AIBudgetReferenceMet") == reference)
+                flags = set(BUDGET_HARD) | {"AIGemResourceStatus", "AIBudgetPreservationMet",
+                    "AIBudgetAffordable", "AIBudgetReferenceMet", "AIBudgetScoreKnown",
+                    "AIBudgetValidationStatus", "AIBudgetCompatibilityMet", "AIBudgetResourceMet",
+                    "AIGemResourceActivationMet", "AIGemResourceReservationMet",
+                    "AIResourceManaComplete", "AIResourceLifeComplete"}
+                require(all(type(stats[k]) is int and stats[k] in (-1, 0, 1) for k in flags & set(stats))
+                        and all(type(stats[k]) is int and 0 <= stats[k] <= 24 for k in
+                                {"AIResourceSkillCount", "AIResourceCalculatedCount"} & set(stats))
+                        and stats.get("AIBudgetPreservationMet") == 1 and stats.get("AIBudgetAffordable") == 1
+                        and stats.get("AIBudgetReferenceMet") == reference
+                        and stats.get("AIBudgetScoreKnown") in (0, 1))
             gain = stats.get("AIBudgetWeightedGain") if stats.get("AIBudgetScoreKnown") == 1 else None
             require(("gain" in row) == (gain is not None) and ("perChaos" in row) == (gain is not None))
             if gain is not None:
@@ -461,7 +470,21 @@ def validate_budget_report(report, job):
                 expected = (sum(stats[k] / baseline[k] * w for k, w in weights.items()) / 2.5 - 1) * 100
                 require(budget_close(gain, expected))
             compat = budget_evidence([stats.get(k) for k in BUDGET_HARD])
-            resource = budget_evidence([stats.get("AIGemResourceStatus")])
+            # Independently reconstruct the existing conservative all-skill
+            # stress gate; an aggregate flag alone is not sufficient evidence.
+            margins = [stats.get(k) for k in ("AIManaFullPoolBurstMargin",
+                       "AIManaAllRatesCombatMargin", "AIRecoveryLifeAllRatesCombatMargin")]
+            stress = budget_evidence([(-1 if v is None else 0 if v < 0 else 1) for v in margins]
+                                     + [1 if stats.get(k) == 1 else -1 for k in
+                                        ("AIResourceManaComplete", "AIResourceLifeComplete")])
+            life_burst = stats.get("AIGemResourceLifeBurstMargin")
+            count = stats.get("AIResourceSkillCount")
+            resource = budget_evidence([stats.get("AIGemResourceActivationMet"),
+                stats.get("AIGemResourceReservationMet"), stress,
+                -1 if life_burst is None else 0 if life_burst <= 0 else 1,
+                1 if count is not None and count > 0 and count == stats.get("AIResourceCalculatedCount") else -1])
+            if "stats" in row:
+                require(stats.get("AIGemResourceStatus", -1) == resource)
             validation = budget_evidence([compat, resource, 1 if gain is not None else -1,
                                           stats.get("AIBudgetPreservationMet"), stats.get("AIBudgetAffordable"),
                                           stats.get("AIBudgetReferenceMet")])
