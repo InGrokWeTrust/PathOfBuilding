@@ -3140,8 +3140,9 @@ local function bridgeBudgetAllocation(build, baseline, maxChaos, offers, diagnos
 			end
 		elseif validate then statuses[scenario.id] = -1 end
 	end
+	local recommendations=validate and budget.recommend(plan,rows,referenceMet) or nil
 	return {plan=plan,gains=gains,rows=rows,statuses=statuses,referenceMet=referenceMet,leader=budget.leader(plan,gains),
-		recommendations=validate and budget.recommend(plan,rows,referenceMet) or nil}
+		recommendations=recommendations,marginal=budget.marginal(plan,gains,recommendations)}
 end
 
 -- Explicit bounded offline candidate batch. No tree edits or trade calls.
@@ -6423,6 +6424,159 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIGemResourceTest = -1
 				stats.AIGemResourceErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
+		end
+		if request.id == "jug-budget-marginal-20261203-01" then
+			local stats=report.baseline
+			stats.AIBudgetMarginalTest=-1
+			local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+				local budget=require("Modules.AIBudget")
+				local checked,passed=0,0
+				local function check(v)
+					checked=checked+1
+					if v then passed=passed+1 end
+				end
+				local function close(a,b)
+					return type(a)=="number" and type(b)=="number" and math.abs(a-b)<=1e-8*math.max(1,math.abs(a),math.abs(b))
+				end
+				local function offer(id,slot,amount)
+					return {id=id,slot=slot,amount=amount,currency="chaos"}
+				end
+				local function edge(result,from,to)
+					for _,row in ipairs(result.edges) do if row.from==from and row.to==to then return row end end
+				end
+				local function point(front,id)
+					for _,row in ipairs(front) do if row.id==id then return row end end
+				end
+				local a,b,c=offer("a","Amulet",2.5),offer("b","Ring 1",1.5),offer("c","Belt",1)
+				local plan=budget.plan(5,{a,b,c})
+				local gains={a=4,b=-1,c=-0.1,["a+b"]=3,["a+c"]=4.5,["b+c"]=-0.5,["a+b+c"]=4.2}
+				local function candidate(gain,cost,valid)
+					local v={AIBudgetScoreKnown=1,AIBudgetWeightedGain=gain,AIBudgetValidationStatus=valid}
+					for _,key in ipairs({"AttributeRequirementsMet","ElementalResistanceCapsMet","MainSkillManaAffordable",
+						"AISocketRequirementsMet","AICombinationMainSkillMet","AIBudgetItemsMet","AIBudgetSkillsMet",
+						"AIGemResourceStatus","AIBudgetPreservationMet","AIBudgetAffordable","AIBudgetReferenceMet"}) do v[key]=1 end
+					v.AISocketRequirementsMet=valid
+					return {amount=cost,stats=v}
+				end
+				local rows={}
+				for _,row in ipairs(plan.plans) do
+					local valid=(row.id=="a" or row.id=="c" or row.id=="a+c") and 1 or 0
+					rows[row.id]=candidate(gains[row.id],row.totalChaos,valid)
+				end
+				local m=budget.marginal(plan,gains,budget.recommend(plan,rows,1))
+				check(#m.edges==12 and m.known==12 and m.unknown==0 and m.validated==4)
+				check(#m.rawFrontier==3 and #m.validatedFrontier==3)
+				check(m.rawFrontier[1].id=="current" and m.rawFrontier[2].id=="a" and m.rawFrontier[3].id=="a+c")
+				check(m.validatedFrontier[1].id=="current" and m.validatedFrontier[3].id=="a+c")
+				local e=edge(m,"a","a+c")
+				check(e.added=="c" and e.cost==1 and e.remaining==1.5)
+				check(e.known==1 and e.validated==1 and close(e.gain,0.5) and close(e.perChaos,0.5))
+				check(close(e.interaction,0.6) and e.interactionStatus==1)
+				check(close(e.priorAverage,1.6) and close(e.efficiencyChange,-1.1) and e.efficiencyStatus==-1)
+				e=edge(m,"a+c","a+b+c")
+				check(close(e.gain,-0.3) and close(e.perChaos,-0.2) and e.returnStatus==-1 and e.validated==0)
+				check(m.rawDominated["a+b+c"]=="a+c" and m.rawDominated.b=="current")
+				check(m.validatedDominated.c=="current" and m.validatedDominated.b==nil)
+				check(edge(m,"a","b")==nil and edge(m,"a+c","a")==nil and edge(m,"current","a+c")==nil)
+				check(edge(m,"current","a").priorAverage==nil and edge(m,"current","a").interactionStatus==0)
+				local un=budget.marginal(plan,{a=4},nil)
+				check(un.known==1 and un.unknown==11 and un.validated==0 and #un.validatedFrontier==0)
+				check(edge(un,"a","a+c").known==0 and edge(un,"a","a+c").gain==nil)
+				local mismatch=budget.marginal(plan,{a=5},budget.recommend(plan,rows,1))
+				check(edge(mismatch,"current","a").validated==0)
+				local noRef=budget.marginal(plan,gains,budget.recommend(plan,rows,-1))
+				check(noRef.validated==0 and #noRef.validatedFrontier==0)
+				local fractional=budget.plan(1,{offer("x","Amulet",0.33),offer("y","Ring 1",0.56),offer("z","Belt",0.11)})
+				local fm=budget.marginal(fractional,{x=1,y=2,z=3,["x+y"]=3,["x+z"]=4,["y+z"]=5,["x+y+z"]=6})
+				check(edge(fm,"x+y","x+y+z").cost==0.11 and edge(fm,"x+y","x+y+z").remaining==0)
+				local limited=budget.plan(4,{a,b,c})
+				check(#budget.marginal(limited,gains).edges==9)
+				local conflict=budget.plan(5,{a,offer("d","Amulet",1),c})
+				check(edge(budget.marginal(conflict,gains),"a","a+d")==nil)
+				local bad=budget.marginal(plan,{a=0/0,b=math.huge,c=-math.huge})
+				check(bad.known==0 and bad.unknown==12 and #bad.rawFrontier==1)
+				-- New native marginal comparisons: one enhanced current amulet,
+				-- plus synthetic ring and belt. Every subset is independently
+				-- calculated on the same detached original character.
+				local tab=build.itemsTab
+				local control=tab.slots["Amulet"]
+				local original=control and tab.items[control.selItemId]
+				if not original or original.rarity~="RARE" then return nil,31 end
+				a.itemText=original:BuildRaw().."\n+100 to maximum Life"
+				b.itemText=table.concat({"Rarity: RARE","AI Budget Ring","Coral Ring","--------","Item Level: 75","--------","+100 to maximum Life","+80 to Strength"},"\n")
+				c.itemText=table.concat({"Rarity: RARE","AI Budget Belt","Leather Belt","--------","Item Level: 75","--------","+100 to maximum Life","+80 to Strength"},"\n")
+				local native,why=bridgeBudgetAllocation(build,output,5,{a,b,c},stats,true)
+				if not native then return nil,why end
+				local nm=native.marginal
+				stats.AIBudgetMarginalNativeEvaluated=native.leader.evaluated
+				stats.AIBudgetMarginalNativeReference=native.referenceMet
+				stats.AIBudgetMarginalNativeEdges=#nm.edges
+				stats.AIBudgetMarginalNativeKnown=nm.known
+				stats.AIBudgetMarginalNativeValidated=nm.validated
+				stats.AIBudgetMarginalNativeUnknown=nm.unknown
+				stats.AIBudgetMarginalRawFrontier=#nm.rawFrontier
+				stats.AIBudgetMarginalValidatedFrontier=#nm.validatedFrontier
+				check(native.leader.evaluated==7 and native.referenceMet==1)
+				check(#nm.edges==12 and nm.known==12 and nm.unknown==0)
+				local lookup={current={gain=0,validation=native.referenceMet}}
+				for _,row in ipairs(native.recommendations.rows) do lookup[row.id]=row end
+				local nativeGain={current=0}
+				for _,scenario in ipairs(native.plan.plans) do
+					local row=native.rows[scenario.id]
+					if not row then return nil,30 end
+					nativeGain[scenario.id]=bridgePassiveScore(output,row.nativeOutput)
+				end
+				local validCount=0
+				for _,row in ipairs(nm.edges) do
+					local expected=nativeGain[row.to]-nativeGain[row.from]
+					check(close(row.gain,expected) and close(row.perChaos,expected/row.cost))
+					check(close(row.interaction,expected-nativeGain[row.added]))
+					local valid=lookup[row.from].validation==1 and lookup[row.to].validation==1 and 1 or 0
+					check(row.validated==valid)
+					validCount=validCount+valid
+				end
+				check(validCount==nm.validated)
+				check(edge(nm,"current","a").validated==1 and native.gains.a>1e-6)
+				check(point(nm.validatedFrontier,"current")~=nil)
+				for _,row in ipairs(nm.validatedFrontier) do
+					check(lookup[row.id].validation==1 and close(row.gain,nativeGain[row.id]))
+				end
+				-- Publish only numeric summaries. No actual acquisition path
+				-- or market confirmation is inferred from these offline edges.
+				local ac=edge(nm,"a","a+c")
+				local abc=edge(nm,"a+c","a+b+c")
+				stats.AIBudgetMarginalAmuletGain=native.gains.a
+				stats.AIBudgetMarginalBeltGain=native.gains.c
+				stats.AIBudgetMarginalRingGain=native.gains.b
+				stats.AIBudgetMarginalAmuletBeltGain=native.gains["a+c"]
+				stats.AIBudgetMarginalTripleGain=native.gains["a+b+c"]
+				stats.AIBudgetMarginalBeltAfterAmulet=ac.gain
+				stats.AIBudgetMarginalBeltPerChaos=ac.perChaos
+				stats.AIBudgetMarginalBeltInteraction=ac.interaction
+				stats.AIBudgetMarginalBeltEfficiencyStatus=ac.efficiencyStatus
+				stats.AIBudgetMarginalBeltValidated=ac.validated
+				stats.AIBudgetMarginalRingAfterPair=abc.gain
+				stats.AIBudgetMarginalRingPerChaos=abc.perChaos
+				stats.AIBudgetMarginalRingValidated=abc.validated
+				stats.AIBudgetMarginalTripleDominated=nm.rawDominated["a+b+c"] and 1 or 0
+				return {checked=checked,passed=passed}
+			end)
+			stats.AIBudgetMarginalPreservationCategories=audit.categories
+			stats.AIBudgetMarginalPreservationMet=audit.unchanged
+			if audit.categories~=7 or audit.unchanged~=1 then
+				local log=io.open(dir.."budget-marginal-diagnostic.txt","w")
+				if log then
+					log:write(string.format("reason=%d category=%d categories=%d phase=%d innerReason=%d innerCategory=%d\n",
+						reason or 0,audit.category,audit.categories,stats.AIBudgetAllocationPhase or 0,
+						stats.AIBudgetAllocationInnerReason or 0,stats.AIBudgetAllocationInnerCategory or 0))
+					log:close()
+				end
+				error("budget marginal preservation unverified")
+			end
+			if result then
+				stats.AIBudgetMarginalChecks,stats.AIBudgetMarginalPassed=result.checked,result.passed
+				stats.AIBudgetMarginalTest=result.checked==result.passed and 1 or 0
+			else stats.AIBudgetMarginalReason=reason or 0 end
 		end
 		if request.id == "jug-budget-recommendation-20261203-01" then
 			local stats=report.baseline
