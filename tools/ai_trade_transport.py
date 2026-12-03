@@ -15,7 +15,7 @@ from ai_trade_approval import APPROVAL_SECONDS, approve_manual_plan, RECEIPT_FIE
 from ai_trade_evidence import ROW_FIELDS, validate_manual_listing_batch
 from ai_trade_intake import MAX_INTAKE_BYTES, manual_intake
 from ai_trade_mailbox import (BridgeError, ID, MAX_REQUEST, MAX_REPORT, REPO, api,
-                              atomic_write, chaos_units, finite_number, read_local,
+                              acquire_mailbox_lock, atomic_write, chaos_units, finite_number, read_local,
                               read_remote, verify_private)
 from ai_trade_search import validate_trade_search_plan
 
@@ -79,6 +79,8 @@ def collect(root, plan, league, level, budget, current_level, read_rows):
         raise BridgeError("Manual request already submitted or completed.")
     receipt = approve_manual_plan(root, plan, league, level, budget, current_level)
     with manual_intake(root, plan, league, level, budget, current_level) as session:
+        if (root / ("result-" + plan["id"] + ".json")).exists():
+            raise BridgeError("Manual request already completed.")
         rows = session.submit_listings(read_rows())
         batch = {"version": 1, "plan": plan, "issuedAt": receipt["issuedAt"],
                  "expiresAt": receipt["expiresAt"], "rows": rows}
@@ -97,6 +99,38 @@ def collect(root, plan, league, level, budget, current_level, read_rows):
             raise BridgeError("Manual batch already exists.")
         os.replace(temporary, path)
     return len(rows)
+
+
+def cancel(root, plan, league, level, budget):
+    """Explicit local cancellation before a batch is published; no native work."""
+    validate_plan(plan, league, level, budget)
+    folder = root / "trade-intake"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    if folder.is_symlink() or (folder / "mailbox.lock").is_symlink():
+        raise BridgeError("Invalid local intake storage.")
+    with acquire_mailbox_lock(folder):
+        if read_local(root / "request.json", MAX_REQUEST) != plan:
+            raise BridgeError("Local manual plan changed.")
+        path = root / ("result-" + plan["id"] + ".json")
+        if os.path.lexists(path) or os.path.lexists(batch_path(root, plan)):
+            raise BridgeError("Manual request already submitted or completed.")
+        report = {"version": 1, "kind": plan["kind"], "id": plan["id"],
+                  "league": plan["league"], "generatedAt": int(time.time()),
+                  "status": "error", "reason": "manual intake cancelled"}
+        temporary = path.with_suffix(".cancel-staging")
+        _write_once(temporary, report)
+        os.replace(temporary, path)
+
+
+def validate_cancelled(report, plan):
+    if (type(report) is not dict or set(report) != {"version", "kind", "id", "league",
+                                                    "generatedAt", "status", "reason"}
+            or type(report["version"]) is not int or report["version"] != 1
+            or any(report[k] != plan[k] for k in ("kind", "id", "league"))
+            or type(report["generatedAt"]) is not int or not 0 < report["generatedAt"] <= int(time.time())
+            or report["status"] != "error" or report["reason"] != "manual intake cancelled"):
+        raise BridgeError("Invalid local cancellation result.")
+    return report
 
 
 def _tri(v):
@@ -198,15 +232,18 @@ def trade_cycle(root, args, branch, plan):
         if (root / name).exists() or os.path.lexists(batch_path(root, plan)):
             raise BridgeError("Manual request ID already recorded locally.")
         atomic_write(request_path, plan)
-    if not os.path.lexists(batch_path(root, plan)):
-        return "Manual trade plan awaiting local approval and evidence."
-    batch = load_batch(root, plan)
     local_report = root / name
-    if not local_report.exists():
-        return "Offline analysis ready. PoB will process it automatically."
     if local_report.is_symlink():
         raise BridgeError("Invalid manual result storage.")
-    report = validate_result(read_local(local_report, MAX_REPORT), plan, batch)
+    if not os.path.lexists(batch_path(root, plan)):
+        if not local_report.exists():
+            return "Manual trade plan awaiting local approval and evidence."
+        report = validate_cancelled(read_local(local_report, MAX_REPORT), plan)
+    else:
+        batch = load_batch(root, plan)
+        if not local_report.exists():
+            return "Offline analysis ready. PoB will process it automatically."
+        report = validate_result(read_local(local_report, MAX_REPORT), plan, batch)
     if verify_private() != branch:
         raise BridgeError("Mailbox default branch changed.")
     encoded = json.dumps(report, indent=2, allow_nan=False).encode("utf-8")
@@ -224,7 +261,8 @@ def main():
     parser.add_argument("--league", required=True)
     parser.add_argument("--level", required=True, type=int)
     parser.add_argument("--max-chaos", required=True, type=int)
-    parser.add_argument("--current-level", required=True, type=int,
+    parser.add_argument("--cancel", action="store_true", help="Cancel a staged plan before submitting evidence.")
+    parser.add_argument("--current-level", type=int,
                         help="Current level shown by PoB; native evaluation rechecks it.")
     args = parser.parse_args()
     try:
@@ -233,6 +271,12 @@ def main():
             raise BridgeError("LOCALAPPDATA unavailable.")
         root = Path(local) / "PoBTradeBridge"
         plan = read_local(root / "request.json", MAX_REQUEST)
+        if args.cancel:
+            cancel(root, plan, args.league, args.level, args.max_chaos)
+            print("Local manual plan cancelled; mailbox will return cancellation.")
+            return 0
+        if args.current_level is None:
+            raise BridgeError("Current character level required for manual approval.")
         def read_rows():
             print("Manually observe listings now. Save the bounded JSON array locally.")
             print("No search or purchase is performed by this script.")
