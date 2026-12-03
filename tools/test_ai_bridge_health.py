@@ -29,7 +29,7 @@ class BridgeHealthTests(unittest.TestCase):
         return snapshot(self.root, "a" * 40, "returned" if result else "staged", 0)
 
     def test_offline_kinds_report_returned_result(self):
-        for kind in ("analysis", "combination", "passive", "gem", "reservation", "budget"):
+        for kind in ("analysis", "combination", "passive", "gem", "reservation", "budget", "progression"):
             with self.subTest(kind=kind):
                 report = self.report(kind, "Result exists: health-fixture", result=True)
                 self.assertEqual(report["pobState"], "result_exists")
@@ -50,6 +50,11 @@ class BridgeHealthTests(unittest.TestCase):
 
     def test_invalid_budget_request_is_bounded(self):
         report = self.report("budget", "Rejected: invalid budget request")
+        self.assertEqual(report["pobState"], "request_invalid")
+        self.assertFalse(report["localResultExists"])
+
+    def test_invalid_progression_request_is_bounded(self):
+        report = self.report("progression", "Rejected: invalid progression request")
         self.assertEqual(report["pobState"], "request_invalid")
         self.assertFalse(report["localResultExists"])
 
