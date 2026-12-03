@@ -2775,6 +2775,10 @@ local function bridgeEvaluateCombination(build, baseline, replacements, socketEv
 		{ label = "Life", stat = "Life", weightMult = 0.5 },
 	})
 	if type(score) ~= "number" or score ~= score or math.abs(score) >= math.huge then return nil end
+	-- Keep the legacy score and ordering. Budget value is separate evidence.
+	local value = require("Modules.AIBudget").value(bridgePassiveScore(baseline, output), amount)
+	stats.AIBudgetScoreKnown, stats.AIBudgetCostKnown, stats.AIBudgetValueKnown = value.scoreKnown, value.costKnown, value.valueKnown
+	stats.AIBudgetWeightedGain, stats.AIBudgetGainPerChaos = value.gain, value.perChaos
 	phase(7)
 	return { stats = stats, score = score, amount = amount, nativeOutput = output,
 		repItems = details.repItems }
@@ -6283,6 +6287,100 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIGemResourceTest = -1
 				stats.AIGemResourceErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
+		end
+		if request.id == "jug-budget-value-20261203-01" then
+			local stats = report.baseline
+			stats.AIBudgetValueTest = -1
+			local expected = bridgeGemPreservationSnapshot(build)
+			local result, reason, audit = bridgeGuardGemEvaluation(build,expected,function()
+				local budget = require("Modules.AIBudget")
+				local checked, passed = 0, 0
+				local function check(v)
+					checked = checked + 1
+					if v then passed = passed + 1 end
+				end
+				local function close(a,b)
+					return type(a) == "number" and type(b) == "number"
+						and math.abs(a-b) <= 1e-8 * math.max(1,math.abs(a),math.abs(b))
+				end
+				local function known(gain,cost,want)
+					local row = budget.value(gain,cost)
+					check(row.scoreKnown == 1 and row.costKnown == 1 and row.valueKnown == 1)
+					check(row.gain == gain and row.costChaos == cost and close(row.perChaos,want))
+				end
+				known(5,10,0.5)
+				known(8,40,0.2)
+				known(3,5,0.6)
+				known(-3,5,-0.6)
+				known(0,5,0)
+				known(1,0.000001,1000000)
+				known(1,10000,0.0001)
+				local free = budget.value(0,0)
+				check(free.scoreKnown == 1 and free.costKnown == 1 and free.valueKnown == 0 and free.perChaos == nil and free.costChaos == 0)
+				local freePositive = budget.value(5,0)
+				check(freePositive.gain == 5 and freePositive.valueKnown == 0 and freePositive.perChaos == nil)
+				for _,cost in ipairs({-1,0.0000001,10001,true,"1",0/0,math.huge,-math.huge}) do
+					local row = budget.value(5,cost)
+					check(row.scoreKnown == 1 and row.costKnown == 0 and row.valueKnown == 0 and row.perChaos == nil)
+				end
+				local absent = budget.value(5,nil)
+				check(absent.costKnown == 0 and absent.valueKnown == 0 and absent.perChaos == nil)
+				for _,gain in ipairs({true,"1",0/0,math.huge,-math.huge}) do
+					local row = budget.value(gain,5)
+					check(row.scoreKnown == 0 and row.costKnown == 1 and row.valueKnown == 0 and row.gain == nil and row.perChaos == nil)
+				end
+				local noGain = budget.value(nil,5)
+				check(noGain.scoreKnown == 0 and noGain.costKnown == 1 and noGain.valueKnown == 0 and noGain.perChaos == nil)
+				local overflow = budget.value(1e308,0.000001)
+				check(overflow.scoreKnown == 1 and overflow.costKnown == 1 and overflow.valueKnown == 0 and overflow.perChaos == nil)
+				check(bridgePassiveScore(output,{}) == nil)
+				check(bridgePassiveScore({},output) == nil)
+				check(bridgePassiveScore({CombinedDPS=0,TotalEHP=1,Life=1},output) == nil)
+				check(bridgePassiveScore(output,{CombinedDPS=-1,TotalEHP=1,Life=1}) == nil)
+				check(close(bridgePassiveScore(output,output),0))
+				local tab = build.itemsTab
+				local amuletSlot, ringSlot = tab.slots.Amulet, tab.slots["Ring 1"]
+				local amulet = amuletSlot and tab.items[amuletSlot.selItemId]
+				local ring = ringSlot and tab.items[ringSlot.selItemId]
+				assert(amulet and ring,"budget fixture reference unavailable")
+				local evidence = {Amulet=true,["Ring 1"]=true}
+				local ref = bridgeEvaluateCombination(build,output,{Amulet=amulet,["Ring 1"]=ring},evidence,0)
+				assert(ref,"budget fixture native reference unavailable")
+				check(ref.stats.AIBudgetScoreKnown == 1 and ref.stats.AIBudgetCostKnown == 1 and ref.stats.AIBudgetValueKnown == 0)
+				check(close(ref.stats.AIBudgetWeightedGain,0) and ref.stats.AIBudgetGainPerChaos == nil)
+				for _,key in ipairs({"CombinedDPS","TotalEHP","Life"}) do
+					check(close(ref.nativeOutput[key],output[key]))
+				end
+				local item = new("Item"):Item(table.concat({"Rarity: RARE","AI Budget Fixture","Amber Amulet",
+					"--------","Item Level: 75","--------","+100 to maximum Life","+100 to Strength"},"\n"))
+				local account = budget.account(10,{{amount=2.5},{amount=0,equipped=true}})
+				assert(account and account.affordable,"budget fixture accounting unavailable")
+				local candidate = bridgeEvaluateCombination(build,output,{Amulet=item,["Ring 1"]=ring},evidence,account.totalChaos)
+				assert(candidate,"budget fixture native candidate unavailable")
+				local native = candidate.nativeOutput
+				local base = weightedRatioOutputs(output,output,bridgePassiveWeights)
+				local raw = weightedRatioOutputs(output,native,bridgePassiveWeights)
+				local gain = (raw/base-1)*100
+				check(close(candidate.score,raw))
+				check(candidate.amount == 2.5 and candidate.stats.AIBudgetScoreKnown == 1 and candidate.stats.AIBudgetCostKnown == 1 and candidate.stats.AIBudgetValueKnown == 1)
+				check(close(candidate.stats.AIBudgetWeightedGain,gain))
+				check(close(candidate.stats.AIBudgetGainPerChaos,gain/2.5))
+				check(math.abs(gain) > 1e-6)
+				local higher = budget.value(gain,5)
+				check(higher.valueKnown == 1 and close(higher.perChaos,candidate.stats.AIBudgetGainPerChaos/2))
+				return {checked=checked,passed=passed,gain=gain,perChaos=candidate.stats.AIBudgetGainPerChaos,
+					amount=candidate.amount,dps=native.CombinedDPS,ehp=native.TotalEHP,life=native.Life}
+			end)
+			stats.AIBudgetValuePreservationCategories = audit.categories
+			stats.AIBudgetValuePreservationMet = audit.unchanged
+			assert(audit.categories == 7 and audit.unchanged == 1,"budget value preservation unverified")
+			if result then
+				stats.AIBudgetValueChecks,stats.AIBudgetValuePassed = result.checked,result.passed
+				stats.AIBudgetValueFixtureGain,stats.AIBudgetValueFixturePerChaos = result.gain,result.perChaos
+				stats.AIBudgetValueFixtureCost = result.amount
+				stats.AIBudgetValueFixtureDPS,stats.AIBudgetValueFixtureEHP,stats.AIBudgetValueFixtureLife = result.dps,result.ehp,result.life
+				stats.AIBudgetValueTest = result.checked == result.passed and 1 or 0
+			else stats.AIBudgetValueReason = reason or 0 end
 		end
 		if request.id == "jug-currency-budget-20261203-01" then
 			local stats = report.baseline
