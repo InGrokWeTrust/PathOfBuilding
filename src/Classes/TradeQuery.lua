@@ -3676,6 +3676,177 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			assert(processed and audit.categories==7 and audit.unchanged==1,"budget transaction unavailable: "..tostring(reason))
 			return
 		end
+		-- Compare a bounded sample of native shortest paths at future levels.
+		-- The unchanged build at each target level is the marginal reference.
+		if request.kind == "analysis" and request.id == "jug-progression-passive-20261203-01" then
+			local progression = require("Modules.AIProgression")
+			local stats, reason, audit = bridgeGuardGemEvaluation(build,nil,function()
+				local _, output = build.calcsTab:GetMiscCalculator()
+				if type(output) ~= "table" or type(output.Life) ~= "number" then return nil,2 end
+				local calcs, spec, level = build.calcsTab.calcs, build.spec, build.characterLevel
+				if level > 98 then return nil,12 end
+				local used,ceiling = spec:CountAllocNodes(),build:GetAIPassivePointCeiling()
+				if not ceiling or used > ceiling then return nil,12 end
+				local result = bridgeSnapshot(output)
+				result.CharacterLevel = level
+				result.AIProgressionPassiveUsed = used
+				result.AIProgressionPassiveCeiling = ceiling
+				local checks,failed = 0,0
+				local function check(value)
+					checks = checks+1
+					if not value then
+						failed = failed+1
+						if failed <= 16 then result["AIProgressionPassiveFailedCheck"..failed] = checks end
+					end
+				end
+				local expected = bridgeBudgetPreservationSnapshot(build)
+				-- Deterministic test sample, not a claim of exhaustive optimisation.
+				local ids = {}
+				for id,node in pairs(spec.nodes) do
+					if not node.alloc and (node.pathDist == 1 or node.pathDist == 2) then ids[#ids+1] = id end
+				end
+				table.sort(ids)
+				local paths = {{},{}}
+				for _,id in ipairs(ids) do
+					local distance = spec.nodes[id].pathDist
+					if #paths[distance] < 2 then
+						local add,details = calcs.getAIProgressionPassivePath(build,level+distance,id)
+						if add and #add == distance then
+							paths[distance][#paths[distance]+1] = {target=id,add=add}
+						end
+					end
+					if #paths[1] == 2 and #paths[2] == 2 then break end
+				end
+				if #paths[1] ~= 2 or #paths[2] ~= 2 then return nil,14 end
+				local function reject(target,add,code)
+					local out,why = calcs.getAIProgressionPassiveOverride(build,target,add)
+					check(not out and why == code)
+				end
+				local one,two = paths[1][1],paths[2][1]
+				reject(level,one.add,13)
+				reject(level+1,two.add,13)
+				reject(level+2,{two.target},14)
+				reject(level+2,{one.target,one.target},11)
+				reject(level+2,{},11)
+				reject(level+2,{[2]=one.target},11)
+				reject(level-1,one.add,10)
+				reject(101,one.add,10)
+				reject(level+0.5,one.add,10)
+				reject(level+2,{spec.curClass.startNodeId},11)
+				local evaluated = 0
+				for distance=1,2 do
+					local targetLevel = level+distance
+					local group = "AIProgressionPassiveGroup"..distance
+					result[group.."Level"] = targetLevel
+					local reference,why,refAudit = bridgeGuardGemEvaluation(build,expected,function()
+						local out,native,override = calcs.getAIProgressionLevelOutput(build,targetLevel)
+						if not out then return nil,native end
+						local evidence = bridgeGemRankSnapshot(build,out,native,override,native)
+						local score = bridgePassiveScore(out,out)
+						local gate = bridgeReservationAll({bridgeGemRankCompatibility(evidence.stats),
+							bridgeGemResourceStatus(evidence.stats), score == 0 and 1 or -1})
+						return {id="reference",level=targetLevel,points=0,score=score,
+							gate=gate,output=out,native=native,stats=evidence.stats}
+					end,bridgeBudgetPreservationSnapshot)
+					if not reference or refAudit.categories ~= 7 or refAudit.unchanged ~= 1 then return nil,why or 20 end
+					check(reference.gate == 1)
+					result[group.."ReferenceGate"] = reference.gate
+					result[group.."ReferenceDPS"] = reference.output.CombinedDPS
+					result[group.."ReferenceEHP"] = reference.output.TotalEHP
+					result[group.."ReferenceLife"] = reference.output.Life
+					local candidates = {}
+					for i,proposal in ipairs(paths[distance]) do
+						local prefix = group.."Candidate"..i
+						result[prefix.."TargetNode"] = proposal.target
+						for j,id in ipairs(proposal.add) do result[prefix.."Node"..j] = id end
+						local row,why,rowAudit = bridgeGuardGemEvaluation(build,expected,function()
+							local out,details,override = calcs.getAIProgressionPassiveOutput(build,targetLevel,proposal.add)
+							if not out then return nil,details end
+							local native = details.native
+							local evidence = bridgeGemRankSnapshot(build,out,native,override,reference.native)
+							local score = bridgePassiveScore(reference.output,out)
+							local main,old = native.mainSkill,reference.native.mainSkill
+							local sameMain = main and old and main.activeEffect.grantedEffect.id == old.activeEffect.grantedEffect.id
+							local structure = native.playerLevel == targetLevel and native.enemyLevel == reference.native.enemyLevel
+								and sameMain and evidence.changes == 0 and evidence.stats.AIGemItemsMet == 1
+							local gate = bridgeReservationAll({bridgeGemRankCompatibility(evidence.stats),
+								bridgeGemResourceStatus(evidence.stats),structure and 1 or 0})
+							return {id=tostring(proposal.target),level=targetLevel,points=details.pointsAdded,
+								score=score,gate=gate,output=out,details=details,stats=evidence.stats,
+								structure=structure,prefix=prefix}
+						end,bridgeBudgetPreservationSnapshot)
+						if rowAudit.categories ~= 7 or rowAudit.unchanged ~= 1 then return nil,20 end
+						result[prefix.."Preservation"] = rowAudit.categories
+						check(row ~= nil)
+						if not row then result[prefix.."Reason"] = why or 99
+						else
+							evaluated = evaluated+1
+							local d,s = row.details,row.stats
+							result[prefix.."Points"] = row.points
+							result[prefix.."PointsAfter"] = d.pointsAfter
+							result[prefix.."PointCeiling"] = d.pointCeiling
+							result[prefix.."LevelPointsRemaining"] = d.levelPointsRemaining
+							result[prefix.."Score"] = row.score
+							result[prefix.."Gate"] = row.gate
+							result[prefix.."Compatibility"] = bridgeGemRankCompatibility(s)
+							result[prefix.."Resources"] = bridgeGemResourceStatus(s)
+							result[prefix.."StructureMet"] = row.structure and 1 or 0
+							result[prefix.."SkillCount"] = s.AIResourceSkillCount
+							result[prefix.."CalculatedCount"] = s.AIResourceCalculatedCount
+							for _,key in ipairs({"CombinedDPS","TotalEHP","Life","ManaUnreserved"}) do
+								result[prefix..key] = bridgeRecoveryNumber(row.output[key])
+								check(result[prefix..key] ~= nil)
+							end
+							check(row.points == distance and d.pointsAfter == used+distance)
+							check(d.pointCeiling == ceiling+distance and d.levelPointsRemaining == 0 and d.refundsRequired == 0)
+							check(d.baselineNativeExtra == d.candidateNativeExtra)
+							check(row.structure)
+							check(s.AIResourceSkillCount == reference.stats.AIResourceSkillCount
+								and s.AIResourceCalculatedCount == s.AIResourceSkillCount)
+							check(row.score ~= nil)
+							candidates[#candidates+1] = row
+						end
+					end
+					local ranked = progression.rankPassives(reference,candidates)
+					check(ranked and #ranked == #candidates+1)
+					if ranked then
+						result[group.."ReferenceRank"] = reference.rank
+						for _,row in ipairs(candidates) do
+							result[row.prefix.."Rank"] = row.rank
+							result[row.prefix.."Eligible"] = row.eligible
+							result[row.prefix.."PerPoint"] = row.perPoint
+							check(row.eligible == ((row.gate == 1 and reference.gate == 1 and row.score and row.score > 1e-6) and 1 or 0))
+						end
+						for _,row in ipairs(ranked) do
+							if row.eligible == 1 then result[group.."BestNode"] = tonumber(row.id); break end
+						end
+					end
+				end
+				check(evaluated == 4)
+				-- Verify ranking rejects mixed target levels and duplicate identities;
+				-- missing/failed native evidence cannot beat a valid reference.
+				local ref = {id="reference",level=79,points=0,score=0,gate=1}
+				local good = {id="a",level=79,points=1,score=2,gate=1}
+				local bad = {id="b",level=79,points=1,score=100,gate=0}
+				local unknown = {id="c",level=79,points=1,gate=-1}
+				local ranked = progression.rankPassives(ref,{bad,good,unknown})
+				check(ranked and ranked[1] == good and ranked[2] == ref and good.eligible == 1 and bad.eligible == 0 and unknown.eligible == 0)
+				check(not progression.rankPassives(ref,{good,good}))
+				check(not progression.rankPassives(ref,{{id="d",level=80,points=1,score=1,gate=1}}))
+				result.AIProgressionPassiveEvaluated = evaluated
+				result.AIProgressionPassiveChecks = checks
+				result.AIProgressionPassiveFailed = failed
+				result.AIProgressionPassivePassed = checks-failed
+				result.AIProgressionPassiveTest = failed == 0 and 1 or 0
+				return result
+			end,bridgeBudgetPreservationSnapshot)
+			assert(stats and audit.categories == 7 and audit.unchanged == 1,
+				"progression passive fixture unavailable: "..tostring(reason))
+			stats.AIProgressionPassivePreservationCategories = audit.categories
+			stats.AIProgressionPassivePreservationMet = audit.unchanged
+			report.baseline = stats
+			return
+		end
 		-- Level-only progression fixture. All native passes use detached groups
 		-- and the same calculator-only player level; never update the saved build.
 		if request.kind == "analysis" and request.id == "jug-progression-level-20261203-01" then
