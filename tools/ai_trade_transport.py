@@ -115,11 +115,11 @@ def validate_result(report, plan, batch):
             or any(report.get(k) != plan[k] for k in ("kind", "id", "league"))
             or type(report.get("generatedAt")) is not int or report["generatedAt"] < batch["issuedAt"]):
         reject()
-    if report["status"] == "error":
+    if report.get("status") == "error":
         if set(report) != common | {"reason"} or report["reason"] != "offline calculation unavailable":
             reject()
         return report
-    if report["status"] != "ok" or set(report) != common | {"evaluation"} or report["generatedAt"] >= batch["expiresAt"]:
+    if report.get("status") != "ok" or set(report) != common | {"evaluation"} or report["generatedAt"] >= batch["expiresAt"]:
         reject()
     e = report["evaluation"]
     if (type(e) is not dict or set(e) != {"reference", "referenceGate", "preservation", "rows", "bestPerformance", "bestValue"}
@@ -150,7 +150,7 @@ def validate_result(report, plan, batch):
             expected_gate = 0 if 0 in gates else 1 if all(v == 1 for v in gates) else -1
             if row["gate"] != expected_gate or not math_close(row["perChaos"], row["score"] / row["cost"]):
                 reject()
-        elif set(row) != required or row["gate"] != -1:
+        elif set(row) != required or row["gate"] != (0 if e["referenceGate"] == 0 else -1):
             reject()
         gain = row.get("score")
         eligible = int(row["gate"] == 1 and gain is not None and gain > 1e-6)
