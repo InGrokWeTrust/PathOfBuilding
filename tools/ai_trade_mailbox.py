@@ -1520,6 +1520,9 @@ def cycle(root, args):
             summary = summarize(report)
             if summary is not None:
                 report["resourceSummary"] = summary
+        if job.get("kind") == "assessment" and report.get("status") == "ok":
+            from ai_build_orchestration import build_plan
+            report["orchestration"] = build_plan(report, args.league, args.level, args.max_chaos)
         # Recheck privacy before publishing; remote results are immutable per ID.
         if verify_private() != branch:
             raise BridgeError("Mailbox default branch changed.")
