@@ -3145,6 +3145,74 @@ local function bridgeBudgetAllocation(build, baseline, maxChaos, offers, diagnos
 		recommendations=recommendations,marginal=budget.marginal(plan,gains,recommendations)}
 end
 
+-- General offline budget protocol. Unknown prices must be explicit and
+-- omitted, not zero or converted from another currency.
+local function bridgeBudgetRequestValid(request)
+	local function integer(v,lo,hi)
+		return type(v)=="number" and v>=lo and v<=hi and v%1==0
+	end
+	if not bridgeExactFields(request,{version=true,kind=true,id=true,league=true,expectedLevel=true,maxChaos=true,offers=true})
+		or request.kind~="budget" or request.version~=1 or not integer(request.expectedLevel,1,100)
+		or not integer(request.maxChaos,1,10000) or not bridgeArraySize(request.offers,1,3)
+		or (getmetatable(request.offers) and getmetatable(request.offers).__jsontype=="object") then return false end
+	local budget=require("Modules.AIBudget")
+	for _,offer in ipairs(request.offers) do
+		if type(offer)~="table" then return false end
+		local fields={id=true,slot=true,currency=true,itemText=true}
+		if offer.currency=="chaos" then fields.amount=true
+		elseif offer.currency~="unknown" then return false end
+		if not bridgeExactFields(offer,fields) or type(offer.id)~="string" or not offer.id:match("^[A-Za-z0-9_-]+$")
+			or type(offer.itemText)~="string" or #offer.itemText<1 or #offer.itemText>4096 or offer.itemText:find("%z") then return false end
+		if offer.currency=="chaos" then
+			local units=budget.units(offer.amount)
+			if not units or units<=0 then return false end
+		end
+	end
+	return budget.plan(request.maxChaos,request.offers)~=nil
+end
+
+local function bridgeProcessBudgetRequest(build,output,request,report)
+	assert(build.characterLevel==request.expectedLevel,"budget request character level mismatch")
+	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+		return bridgeBudgetAllocation(build,output,request.maxChaos,request.offers,nil,true)
+	end)
+	assert(result and audit.categories==7 and audit.unchanged==1,"budget preservation or calculation unavailable")
+	local function array() return setmetatable({},{__jsontype="array"}) end
+	local baseline=bridgeSnapshot(output)
+	baseline.CharacterLevel=build.characterLevel
+	baseline.AIBudgetPreservationCategories=audit.categories
+	baseline.AIBudgetPreservationMet=audit.unchanged
+	baseline.AIBudgetReferenceMet=result.referenceMet
+	report.baseline=baseline
+	report.maxChaos=request.maxChaos
+	report.best=result.recommendations.best
+	report.allocations=array()
+	local keys={"CombinedDPS","TotalEHP","Life","Mana","LifeUnreserved","ManaUnreserved",
+		"AttributeRequirementsMet","ElementalResistanceCapsMet","MainSkillManaAffordable","AISocketRequirementsMet",
+		"AICombinationMainSkillMet","AIBudgetItemsMet","AIBudgetSkillsMet","AIGemResourceStatus",
+		"AIBudgetPreservationMet","AIBudgetAffordable","AIBudgetReferenceMet","AIBudgetScoreKnown",
+		"AIBudgetWeightedGain","AIBudgetValidationStatus","AIBudgetCompatibilityMet","AIBudgetResourceMet",
+		"AIGemResourceActivationMet","AIGemResourceReservationMet","AIGemResourceLifeBurstMargin",
+		"AIResourceManaComplete","AIResourceLifeComplete","AIResourceSkillCount","AIResourceCalculatedCount",
+		"AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin"}
+	for _,row in ipairs(result.recommendations.rows) do
+		local candidate=result.rows[row.id]
+		local entry={id=row.id,rank=row.rank,classification=row.classification,validation=row.validation,
+			eligible=row.eligible,marketConfirmed=0,cost=row.cost,remaining=row.remaining,gain=row.gain,perChaos=row.perChaos}
+		if candidate then
+			entry.stats={}
+			for _,key in ipairs(keys) do entry.stats[key]=bridgeRecoveryNumber(candidate.stats[key]) end
+		end
+		report.allocations[#report.allocations+1]=entry
+	end
+	report.marginal=array()
+	for _,edge in ipairs(result.marginal.edges) do report.marginal[#report.marginal+1]=edge end
+	report.rawFrontier=array()
+	for _,row in ipairs(result.marginal.rawFrontier) do report.rawFrontier[#report.rawFrontier+1]=row.id end
+	report.validatedFrontier=array()
+	for _,row in ipairs(result.marginal.validatedFrontier) do report.validatedFrontier[#report.validatedFrontier+1]=row.id end
+end
+
 -- Explicit bounded offline candidate batch. No tree edits or trade calls.
 local function bridgePassiveRequestValid(request)
 	local function array(rows, low, high)
@@ -3476,7 +3544,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	file:close()
 	if not raw or #raw > 16384 then state("Rejected: request size"); return end
 	local ok, request = pcall(dkjson.decode, raw)
-	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination" and request.kind ~= "passive" and request.kind ~= "gem" and request.kind ~= "reservation")
+	if not ok or type(request) ~= "table" or request.version ~= 1 or (request.kind ~= "analysis" and request.kind ~= "combination" and request.kind ~= "passive" and request.kind ~= "gem" and request.kind ~= "reservation" and request.kind ~= "budget")
 		or type(request.id) ~= "string" or #request.id < 1 or #request.id > 64
 		or not request.id:match("^[%w_-]+$") or type(request.league) ~= "string"
 		or #request.league < 1 or #request.league > 100 then state("Waiting: request is not a valid offline analysis"); return end
@@ -3488,6 +3556,8 @@ function TradeQueryClass:PollAIBuildAnalysis()
 		if not bridgeGemRequestValid(request) then state("Rejected: invalid gem request"); return end
 	elseif request.kind == "reservation" then
 		if not bridgeReservationRequestValid(request) then state("Rejected: invalid reservation request"); return end
+	elseif request.kind == "budget" then
+		if not bridgeBudgetRequestValid(request) then state("Rejected: invalid budget request"); return end
 	else
 		for key in pairs(request) do
 			if key ~= "version" and key ~= "kind" and key ~= "id" and key ~= "league" then state("Rejected: unexpected request field"); return end
@@ -3516,6 +3586,9 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			return
 		elseif request.kind == "reservation" then
 			bridgeProcessReservationRequest(build, output, request, report)
+			return
+		elseif request.kind == "budget" then
+			bridgeProcessBudgetRequest(build, output, request, report)
 			return
 		end
 		report.baseline = bridgeSnapshot(output)
@@ -7301,6 +7374,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	else
 		state("Calculation error: " .. tostring(calcError))
 		report.baseline, report.skills, report.skillCount, report.combinations, report.candidates = nil, nil, nil, nil, nil
+		report.maxChaos, report.best, report.allocations, report.marginal, report.rawFrontier, report.validatedFrontier = nil,nil,nil,nil,nil,nil
 		report.status, report.reason = "error", "offline calculation unavailable"
 	end
 	local encodedOk, encoded = pcall(dkjson.encode, report, { indent = true })
