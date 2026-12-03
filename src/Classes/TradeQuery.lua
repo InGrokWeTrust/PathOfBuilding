@@ -3154,6 +3154,8 @@ local function bridgeBudgetRequestValid(request)
 	end
 	if not bridgeExactFields(request,{version=true,kind=true,id=true,league=true,expectedLevel=true,maxChaos=true,offers=true})
 		or request.kind~="budget" or request.version~=1 or not integer(request.expectedLevel,1,100)
+		or type(request.id)~="string" or #request.id<1 or #request.id>64 or not request.id:match("^[A-Za-z0-9_-]+$")
+		or type(request.league)~="string" or #request.league<1 or #request.league>100
 		or not integer(request.maxChaos,1,10000) or not bridgeArraySize(request.offers,1,3)
 		or (getmetatable(request.offers) and getmetatable(request.offers).__jsontype=="object") then return false end
 	local budget=require("Modules.AIBudget")
@@ -6595,6 +6597,152 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIGemResourceTest = -1
 				stats.AIGemResourceErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
+		end
+		if request.id == "jug-budget-preservation-20261203-01" then
+			local stats=report.baseline
+			stats.AIBudgetPreservationTest=-1
+			local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+				local checked,passed=0,0
+				local function check(v)
+					checked=checked+1
+					if v then passed=passed+1
+					elseif checked<=100 then stats["AIBudgetPreservationFailedCheck"..checked]=1 end
+				end
+				local function preserved(a)
+					return a and a.categories==7 and a.unchanged==1 and a.category==0
+				end
+				local before=bridgeBudgetPreservationSnapshot(build)
+				local after=bridgeBudgetPreservationSnapshot(build)
+				local same,count,category=bridgeGemPreservationCompare(before,after)
+				check(same and count==7 and category==0)
+				-- Fault injection touches only the audit snapshots, never live
+				-- build objects. Verify each category independently detects drift.
+				local cats={"tree","paths","selections","equipment","skills","config","calculation"}
+				for index,name in ipairs(cats) do
+					after[name]["budgetFixture:sentinel"]=true
+					local ok,n,cat=bridgeGemPreservationCompare(before,after)
+					check(not ok and n==6 and cat==index)
+					after[name]["budgetFixture:sentinel"]=nil
+				end
+				local tab=build.itemsTab
+				local control=tab.slots["Amulet"]
+				local original=control and tab.items[control.selItemId]
+				if not original or original.rarity~="RARE" then return nil,31 end
+				local function objectCheck(name,object,index)
+					local fields=after.objects[name] and after.objects[name][object]
+					check(type(fields)=="table")
+					if fields then
+						fields["budgetFixture:sentinel"]=true
+						local ok,n,cat=bridgeGemPreservationCompare(before,after)
+						check(not ok and n==6 and cat==index)
+						fields["budgetFixture:sentinel"]=nil
+					else check(false) end
+				end
+				objectCheck("tree",build.treeTab.specList,1)
+				objectCheck("equipment",control,4)
+				objectCheck("equipment",original.explicitModLines,4)
+				objectCheck("skills",build.skillsTab.socketGroupList,5)
+				objectCheck("config",build.configTab.input,6)
+				objectCheck("calculation",build.calcsTab.input,7)
+				objectCheck("calculation",build.calcsTab.miscCalculator[2],7)
+				local function countMap(map)
+					local n=0
+					for _ in pairs(map or {}) do n=n+1 end
+					return n
+				end
+				stats.AIBudgetPreservationTreeSets=countMap(build.treeTab.specList)
+				stats.AIBudgetPreservationItemSets=countMap(tab.itemSets)
+				stats.AIBudgetPreservationSkillSets=countMap(build.skillsTab.skillSets)
+				stats.AIBudgetPreservationConfigSets=countMap(build.configTab.configSets)
+				local callbackCalled=false
+				after.calculation["budgetFixture:sentinel"]=true
+				local rejected,code,guard=bridgeGuardGemEvaluation(build,after,function()
+					callbackCalled=true
+					return true
+				end,bridgeBudgetPreservationSnapshot)
+				after.calculation["budgetFixture:sentinel"]=nil
+				check(not rejected and code==20 and guard.categories==6 and guard.category==7 and not callbackCalled)
+				local thrown,throwCode,throwAudit=bridgeGuardGemEvaluation(build,before,function()
+					error("budget preservation synthetic exception")
+				end,bridgeBudgetPreservationSnapshot)
+				check(not thrown and throwCode==21 and preserved(throwAudit))
+				local unavailable,unavailableCode,unavailableAudit=bridgeGuardGemEvaluation(build,before,function()
+					return nil,3
+				end,bridgeBudgetPreservationSnapshot)
+				check(not unavailable and unavailableCode==3 and preserved(unavailableAudit))
+				local function offer(id,slot,currency,amount,itemText)
+					return {id=id,slot=slot,currency=currency,amount=amount,itemText=itemText}
+				end
+				local function job(offers,level)
+					return {version=1,kind="budget",id="budget-preservation-internal",league=request.league,
+						expectedLevel=level or build.characterLevel,maxChaos=1,offers=offers}
+				end
+				local function lookup(result,id)
+					for _,row in ipairs(result.allocations or {}) do if row.id==id then return row end end
+				end
+				local good=offer("enhanced","Amulet","chaos",0.2,original:BuildRaw().."\n+100 to maximum Life")
+				local bad=offer("incompatible","Amulet","chaos",0.3,table.concat({"Rarity: RARE","AI Budget Amulet",
+					"Amber Amulet","--------","Item Level: 75","--------","+100 to maximum Life","+100 to Strength"},"\n"))
+				-- A ring is deliberately supplied for Helmet. Native slot
+				-- validation must reject it without equipping or calculating it.
+				local wrong=offer("unavailable","Helmet","chaos",0.4,table.concat({"Rarity: RARE","AI Budget Wrong Slot",
+					"Coral Ring","--------","Item Level: 75","--------","+100 to maximum Life"},"\n"))
+				local payload={}
+				local ok,why,whole=bridgeProcessBudgetRequest(build,job({good,bad,wrong}),payload)
+				check(ok and preserved(whole))
+				if not ok then return nil,why end
+				check(payload.baseline.AIBudgetPreservationCategories==7 and payload.baseline.AIBudgetPreservationMet==1)
+				local a,b,c=lookup(payload,"enhanced"),lookup(payload,"incompatible"),lookup(payload,"unavailable")
+				check(a and a.eligible==1 and a.validation==1 and a.stats.AIBudgetPreservationMet==1 and a.gain>1e-6)
+				check(b and b.eligible==0 and b.validation==0 and b.stats.AIBudgetPreservationMet==1)
+				check(c and c.classification=="unverified" and c.stats==nil and c.eligible==0)
+				check(lookup(payload,"enhanced+unavailable").classification=="unverified")
+				check(lookup(payload,"incompatible+unavailable").classification=="unverified")
+				check(lookup(payload,"enhanced+incompatible").classification=="slot_conflict")
+				check(lookup(payload,"enhanced+incompatible+unavailable").classification=="slot_conflict")
+				check(payload.best=="enhanced" and #payload.allocations==8 and #payload.marginal==7)
+				stats.AIBudgetPreservationNativePositive=a and a.eligible
+				stats.AIBudgetPreservationNativeIncompatible=b and b.validation==0 and 1 or 0
+				stats.AIBudgetPreservationNativeUnavailable=c and c.stats==nil and 1 or 0
+				stats.AIBudgetPreservationNativeRows=#payload.allocations
+				stats.AIBudgetPreservationNativeEdges=#payload.marginal
+				stats.AIBudgetPreservationNativeGain=a and a.gain
+				local exclusions={}
+				local over=offer("expensive","Amulet","chaos",2,good.itemText)
+				local unknown=offer("unknown","Ring 1","unknown",nil,wrong.itemText)
+				local excluded,exWhy,exAudit=bridgeProcessBudgetRequest(build,job({over,unknown}),exclusions)
+				check(excluded and preserved(exAudit))
+				if not excluded then return nil,exWhy end
+				check(exclusions.best=="current" and #exclusions.allocations==3 and #exclusions.marginal==0)
+				check(lookup(exclusions,"expensive").classification=="over_budget" and lookup(exclusions,"unknown").classification=="unknown_price")
+				stats.AIBudgetPreservationExcludedRows=#exclusions.allocations
+				local stale={}
+				local staleLevel=build.characterLevel==100 and 99 or build.characterLevel+1
+				local staleOk,staleCode,staleAudit=bridgeProcessBudgetRequest(build,job({good},staleLevel),stale)
+				check(not staleOk and staleCode==12 and preserved(staleAudit) and next(stale)==nil)
+				local invalid={}
+				local invalidJob=job({good})
+				invalidJob.offers={}
+				local invalidOk,invalidCode,invalidAudit=bridgeProcessBudgetRequest(build,invalidJob,invalid)
+				check(not invalidOk and invalidCode==1 and preserved(invalidAudit) and next(invalid)==nil)
+				local unchanged,categories,first=bridgeGemPreservationCompare(before,bridgeBudgetPreservationSnapshot(build))
+				check(unchanged and categories==7 and first==0)
+				return {checked=checked,passed=passed}
+			end,bridgeBudgetPreservationSnapshot)
+			stats.AIBudgetPreservationFixtureCategories=audit.categories
+			stats.AIBudgetPreservationFixtureMet=audit.unchanged
+			if audit.categories~=7 or audit.unchanged~=1 then
+				local log=io.open(dir.."budget-preservation-diagnostic.txt","w")
+				if log then
+					log:write(string.format("reason=%d category=%d categories=%d\n",reason or 0,audit.category,audit.categories))
+					log:close()
+				end
+				error("budget preservation fixture unverified")
+			end
+			if result then
+				stats.AIBudgetPreservationChecks,stats.AIBudgetPreservationPassed=result.checked,result.passed
+				stats.AIBudgetPreservationTest=result.checked==result.passed and 1 or 0
+			else stats.AIBudgetPreservationReason=reason or 0 end
 		end
 		if request.id == "jug-budget-marginal-20261203-01" then
 			local stats=report.baseline
