@@ -3676,6 +3676,97 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			assert(processed and audit.categories==7 and audit.unchanged==1,"budget transaction unavailable: "..tostring(reason))
 			return
 		end
+		-- First progression fixture: guarded native starting state only.
+		-- No legacy analysis fixtures, level changes, allocations or trade calls.
+		if request.kind == "analysis" and request.id == "jug-progression-baseline-20261203-01" then
+			local progression = require("Modules.AIProgression")
+			local stats, reason, audit = bridgeGuardGemEvaluation(build,nil,function()
+				local _, output = build.calcsTab:GetMiscCalculator()
+				if type(output) ~= "table" or type(output.Life) ~= "number" then return nil,2 end
+				local reference, why, refAudit = bridgeGemReference(build)
+				if not reference or refAudit.categories ~= 7 or refAudit.unchanged ~= 1 then return nil,why or 20 end
+				local result = bridgeSnapshot(output)
+				result.CharacterLevel = build.characterLevel
+				local used, ascUsed, secondaryUsed = build.spec:CountAllocNodes()
+				local mainOutput, mainEnv = build.calcsTab.mainOutput, build.calcsTab.mainEnv
+				if not mainOutput or not mainEnv or not mainEnv.modDB then return nil,2 end
+				local nativeExtra = mainEnv.modDB:Sum("BASE",nil,"ExtraPoints")
+				for key,value in pairs(progression.points(build.characterLevel,used,ascUsed,secondaryUsed,
+					build:GetAIPassivePointCeiling(),mainOutput.ExtraPoints or 0,nativeExtra)) do result[key] = value end
+				for key,value in pairs(progression.reference(output,reference.nativeOutput,
+					bridgePassiveScore(output,reference.nativeOutput))) do result[key] = value end
+				result.AIProgressionCompatibility = bridgeGemRankCompatibility(reference.stats)
+				result.AIProgressionResources = bridgeGemResourceStatus(reference.stats)
+				for _,key in ipairs({"LifeReserved","ManaReserved"}) do result[key] = bridgeRecoveryNumber(output[key]) end
+				for _,key in ipairs({"AIResourceSkillCount","AIResourceCalculatedCount","AIResourceManaComplete",
+					"AIResourceLifeComplete","AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin",
+					"AIRecoveryLifeAllRatesCombatMargin","AIGemResourceLifeBurstMargin","AIGemResourceActivationMet",
+					"AIGemResourceReservationMet"}) do result[key] = bridgeRecoveryNumber(reference.stats[key]) end
+				return result
+			end,bridgeBudgetPreservationSnapshot)
+			assert(stats and audit.categories == 7 and audit.unchanged == 1,
+				"progression baseline unavailable: "..tostring(reason))
+			stats.AIProgressionPreservationCategories = audit.categories
+			stats.AIProgressionPreservationMet = audit.unchanged
+			stats.AIProgressionBaselineGate = progression.gate(stats)
+			local checks, failed = 0, 0
+			local function check(value)
+				checks = checks + 1
+				if not value then
+					failed = failed + 1
+					if failed <= 16 then stats["AIProgressionFailedCheck"..failed] = checks end
+				end
+			end
+			check(stats.AIProgressionPointContextKnown == 1)
+			check(stats.AIProgressionLevel == stats.CharacterLevel)
+			check(stats.AIProgressionPointCeilingMet == 1)
+			check(stats.AIProgressionPointHeadroom == stats.AIProgressionPointCeiling - stats.AIProgressionPointsUsed)
+			check(stats.AIProgressionReferenceKnown == 1)
+			check(stats.AIProgressionReferenceCompared == 8 and stats.AIProgressionReferenceMatched == 8)
+			check(stats.AIProgressionReferenceMet == 1)
+			check(stats.AIProgressionPreservationMet == 1 and stats.AIProgressionPreservationCategories == 7)
+			check(stats.AIProgressionBaselineGate == 1)
+			-- Disposable evidence tables exercise the new accounting and gate,
+			-- not the previously completed native candidate calculators.
+			local function points(...) return progression.points(...) end
+			local exact = points(78,100,8,0,100,0,0)
+			check(exact.AIProgressionPointContextKnown == 1 and exact.AIProgressionPointHeadroom == 0 and exact.AIProgressionPointCeilingMet == 1)
+			local over = points(78,101,8,0,100,0,0)
+			check(over.AIProgressionPointContextKnown == 1 and over.AIProgressionPointHeadroom == -1 and over.AIProgressionPointCeilingMet == 0)
+			for _,row in ipairs({points(0,0,0,0,23,0,0),points(78,100,8,9,100,0,0),
+				points(78,100,8,0,100,1,0),points(78,100,8,0,76,0,0),
+				points(78,99.5,8,0,100,0,0),points(78,100,8,0,nil,0,0),
+				points(78,100,8,0,100,0,math.huge)}) do
+				check(row.AIProgressionPointContextKnown == 0 and row.AIProgressionPointCeilingMet == -1 and row.AIProgressionPointHeadroom == nil)
+			end
+			local a,b = {},{}
+			for _,key in ipairs({"CombinedDPS","TotalEHP","Life","Mana","LifeReserved","ManaReserved","LifeUnreserved","ManaUnreserved"}) do
+				a[key],b[key] = 100,100
+			end
+			check(progression.reference(a,b,0).AIProgressionReferenceMet == 1)
+			b.Life = 101
+			check(progression.reference(a,b,0).AIProgressionReferenceMet == 0)
+			b.Mana = nil
+			check(progression.reference(a,b,nil).AIProgressionReferenceMet == 0)
+			b.Life = 100
+			check(progression.reference(a,b,0).AIProgressionReferenceMet == -1)
+			b.Mana = 100
+			check(progression.reference(a,b,nil).AIProgressionReferenceMet == -1)
+			check(progression.reference(a,b,1).AIProgressionReferenceMet == 0)
+			local gates = {AIProgressionPointCeilingMet=1,AIProgressionReferenceMet=1,
+				AIProgressionCompatibility=1,AIProgressionResources=1,AIProgressionPreservationMet=1}
+			check(progression.gate(gates) == 1)
+			gates.AIProgressionResources = -1
+			check(progression.gate(gates) == -1)
+			gates.AIProgressionPreservationMet = 0
+			check(progression.gate(gates) == 0)
+			stats.AIProgressionChecks = checks
+			stats.AIProgressionFailed = failed
+			stats.AIProgressionPassed = checks - failed
+			stats.AIProgressionTest = failed == 0 and 1 or 0
+			report.baseline = stats
+			return
+		end
 		local _, output = build.calcsTab:GetMiscCalculator()
 		assert(type(output) == "table" and type(output.Life) == "number", "missing baseline")
 		if request.kind == "combination" then
