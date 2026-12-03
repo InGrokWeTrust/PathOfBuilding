@@ -739,7 +739,7 @@ end
 -- Prepare one ordinary gem in a detached view. No native calculation is
 -- performed here, so multiple changes can be applied before a single pass.
 -- IDs are canonical data.gems keys, not display names or gameId aliases.
-local function aiPrepareGemChange(build, groups, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
+local function aiPrepareGemChange(build, groups, groupIndex, gemIndex, expectedGemId, gemId, level, quality, characterLevel)
 	local function integer(value, low, high)
 		return type(value) == "number" and value >= low and value <= high and value % 1 == 0
 	end
@@ -766,7 +766,7 @@ local function aiPrepareGemChange(build, groups, groupIndex, gemIndex, expectedG
 		or not integer(level, 1, gemData.naturalMaxLevel + 1)
 		or not effect.levels[level] or not integer(quality, 0, 23) then return nil, 14 end
 	local reqLevel = effect.levels[level].levelRequirement
-	if type(reqLevel) ~= "number" or reqLevel > build.characterLevel
+	if type(reqLevel) ~= "number" or reqLevel > (characterLevel or build.characterLevel)
 		or type(gemData.reqStr) ~= "number" or type(gemData.reqDex) ~= "number"
 		or type(gemData.reqInt) ~= "number" then return nil, 14 end
 
@@ -805,7 +805,7 @@ local function aiPrepareGemChange(build, groups, groupIndex, gemIndex, expectedG
 end
 
 -- One native calculation for the complete detached skill view.
-local function aiGemOutput(build, groups, changedGems, captureReservation, efficiency)
+local function aiGemOutput(build, groups, changedGems, captureReservation, efficiency, characterLevel)
 	local originalGroups = build.skillsTab.socketGroupList
 	local main = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.mainSkill
 	if not main or not main.activeEffect or not main.socketGroup then return nil, 15 end
@@ -825,12 +825,16 @@ local function aiGemOutput(build, groups, changedGems, captureReservation, effic
 	for _, changed in ipairs(changedGems) do
 		if changed == candidateMain then expectedMain = changed.gemData.grantedEffect; break end
 	end
-	local override = { aiSkillGroups = groups, aiReservationEfficiency = efficiency }
+	local override = { aiSkillGroups = groups, aiReservationEfficiency = efficiency, aiCharacterLevel = characterLevel }
 	local output, reason, phase, native = aiPassiveOutput(build, override, captureReservation)
 	if not output then return nil, reason, phase, native end
 	if not native.mainSkill or native.mainSkill.socketGroup ~= groups[mainIndex]
 		or native.mainSkill.activeEffect.srcInstance ~= groups[mainIndex].gemList[mainGemIndex]
 		or native.mainSkill.activeEffect.grantedEffect ~= expectedMain then return nil, 15 end
+	if characterLevel ~= nil then
+		if native.playerLevel ~= characterLevel then return nil, 15 end
+		native.extraPoints = phase -- aiPassiveOutput returns native ExtraPoints on success
+	end
 	native.skillGroups, native.changedGems = groups, changedGems
 	-- Native effect lists and outputs are evidence, not a compatibility verdict.
 	-- Socket, requirement, resource and recommendation policy follow separately.
@@ -846,6 +850,46 @@ function calcs.getAIGemChangeOutput(build, groupIndex, gemIndex, expectedGemId, 
 	if not output then return nil, native, override, errorLine end
 	native.changedGem = changed
 	return output, native, override
+end
+
+-- Future-level progression of a single existing ordinary gem. No replacement,
+-- downgrade, new corruption, price, XP timing or acquisition assumptions.
+-- This detached plan is validated again by the same native preparation path.
+function calcs.getAIProgressionGemPlan(build, characterLevel, groupIndex, gemIndex, expectedGemId, level, quality)
+	local function integer(value, low, high)
+		return type(value) == "number" and value >= low and value <= high and value % 1 == 0
+	end
+	local current = build.characterLevel
+	if not integer(current,1,100) or not integer(characterLevel,current,100) then return nil,10 end
+	local originalGroups = build.skillsTab.socketGroupList
+	if not integer(groupIndex,1,#originalGroups) then return nil,11 end
+	local group = originalGroups[groupIndex]
+	if not group or not integer(gemIndex,1,#group.gemList) then return nil,11 end
+	local old = group.gemList[gemIndex]
+	if not old or type(expectedGemId) ~= "string" or old.gemId ~= expectedGemId then return nil,12 end
+	local data = old.gemData
+	local maximum = data and data.naturalMaxLevel
+	if not integer(maximum,1,100) or not integer(old.level,1,maximum)
+		or not integer(old.quality,0,20) or not integer(level,old.level,maximum)
+		or not integer(quality,old.quality,20) then return nil,14 end
+	if level == old.level and quality == old.quality then return nil,17 end
+	local groups = aiDetachedSkillGroups(build)
+	local changed,reason = aiPrepareGemChange(build,groups,groupIndex,gemIndex,
+		expectedGemId,expectedGemId,level,quality,characterLevel)
+	if not changed then return nil,reason end
+	return {groups=groups,changed=changed,characterLevel=characterLevel,
+		oldLevel=old.level,oldQuality=old.quality,naturalMaxLevel=maximum}
+end
+
+function calcs.getAIProgressionGemOutput(build, characterLevel, groupIndex, gemIndex, expectedGemId, level, quality)
+	local plan,reason = calcs.getAIProgressionGemPlan(build,characterLevel,groupIndex,gemIndex,expectedGemId,level,quality)
+	if not plan then return nil,reason end
+	local output,native,override,errorLine = aiGemOutput(build,plan.groups,{plan.changed},nil,nil,characterLevel)
+	if not output then return nil,native,override,errorLine end
+	native.changedGem = plan.changed
+	native.progressionGem = {oldLevel=plan.oldLevel,oldQuality=plan.oldQuality,
+		naturalMaxLevel=plan.naturalMaxLevel}
+	return output,native,override
 end
 
 -- Shared preparation for single and simultaneous ordinary reservation auras.
