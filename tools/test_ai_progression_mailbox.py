@@ -5,7 +5,7 @@ import unittest
 import ai_trade_mailbox as mailbox
 
 
-def fixture(request_id="jug-progression-passive-20261203-04"):
+def fixture(request_id="jug-progression-gem-20261203-01"):
     job = {"version": 1, "kind": "analysis",
            "id": request_id, "league": "Covens"}
     report = dict(job, generatedAt=1, status="error",
@@ -21,8 +21,11 @@ class ProgressionMailboxTests(unittest.TestCase):
         self.assertEqual(mailbox.validate_report(report, job), report)
 
     def test_previous_diagnostic_request_unchanged(self):
-        job, report = fixture("jug-progression-passive-20261203-03")
-        self.assertEqual(mailbox.validate_report(report, job), report)
+        for request_id in ("jug-progression-passive-20261203-03",
+                           "jug-progression-passive-20261203-04"):
+            job, report = fixture(request_id)
+            with self.subTest(request_id=request_id):
+                self.assertEqual(mailbox.validate_report(report, job), report)
 
     def test_old_error_unchanged(self):
         job, report = fixture()
