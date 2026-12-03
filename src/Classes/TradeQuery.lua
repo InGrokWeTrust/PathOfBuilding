@@ -2291,9 +2291,10 @@ end
 -- The callback is internal only. Never expose callbacks or arbitrary overrides
 -- to mailbox input. Check the saved build even when the calculation rejects or
 -- throws. A preservation failure invalidates the whole batch; do not repair it.
-local function bridgeGuardGemEvaluation(build, expected, evaluate)
+local function bridgeGuardGemEvaluation(build, expected, evaluate, snapshotFunction)
+	local snapshot = snapshotFunction or bridgeGemPreservationSnapshot
 	local audit = {categories=0,category=0,unchanged=0}
-	local beforeOK,before = pcall(bridgeGemPreservationSnapshot,build)
+	local beforeOK,before = pcall(snapshot,build)
 	if not beforeOK then return nil,22,audit end
 	if expected then
 		local same,count,category = bridgeGemPreservationCompare(expected,before)
@@ -2301,7 +2302,7 @@ local function bridgeGuardGemEvaluation(build, expected, evaluate)
 		if not same then return nil,20,audit end
 	end
 	local ok,result,reason = pcall(evaluate)
-	local afterOK,after = pcall(bridgeGemPreservationSnapshot,build)
+	local afterOK,after = pcall(snapshot,build)
 	if not afterOK then return nil,22,audit end
 	local same,count,category = bridgeGemPreservationCompare(before,after)
 	audit.categories,audit.category,audit.unchanged = count,category,same and 1 or 0
@@ -3171,7 +3172,83 @@ local function bridgeBudgetRequestValid(request)
 	return budget.plan(request.maxChaos,request.offers)~=nil
 end
 
-local function bridgeProcessBudgetRequest(build,output,request,report)
+-- Budget-only whole-request extension. Record selected saved-state objects
+-- and bounded shallow fields, not arbitrary engine graphs or immutable data.
+-- Nothing is serialized or written back to the character.
+local function bridgeBudgetPreservationSnapshot(build)
+	local snapshot=bridgeGemPreservationSnapshot(build)
+	local visited={}
+	local function capture(category,object,depth)
+		if type(object)~="table" then return end
+		local objects=snapshot.objects[category]
+		if not objects then objects={}; snapshot.objects[category]=objects end
+		visited[category]=visited[category] or {}
+		local seen=visited[category]
+		if seen[object] and seen[object]>=depth then return end
+		seen[object]=depth
+		local fields={}
+		objects[object]=fields
+		for key,value in pairs(object) do
+			fields[key]=value
+			if depth>0 and type(value)=="table" then capture(category,value,depth-1) end
+		end
+	end
+	local function root(category,owner,key,depth)
+		local value=owner[key]
+		snapshot[category]["budgetAudit:"..key]=value
+		capture(category,value,depth)
+	end
+	local tree=build.treeTab
+	root("tree",tree,"specList",0)
+	snapshot.tree["budgetAudit:activeSpec"]=tree.activeSpec
+	snapshot.tree["budgetAudit:activeCompareSpec"]=tree.activeCompareSpec
+	snapshot.tree["budgetAudit:isComparing"]=tree.isComparing
+	for _,spec in pairs(tree.specList or {}) do
+		capture("tree",spec,0)
+		for _,key in ipairs({"allocNodes","nodes","subGraphs","allocSubgraphNodes","allocExtendedNodes"}) do
+			capture("tree",spec[key],0)
+		end
+		for _,node in pairs(spec.nodes or {}) do
+			-- Shallow node fields and path containers; static mod databases
+			-- remain shared and are not traversed.
+			capture("tree",node,0)
+			for _,key in ipairs({"path","depends","linked","intuitiveLeapLikesAffecting"}) do
+				capture("paths",node[key],0)
+			end
+		end
+		for _,key in ipairs({"masterySelections","jewels","hashOverrides","allocatedMasteryTypes","allocatedTattooTypes","ignoredNodes"}) do
+			capture("selections",spec[key],0)
+		end
+	end
+	local items=build.itemsTab
+	root("equipment",items,"slots",0)
+	for _,control in pairs(items.slots or {}) do
+		-- Slot identity is captured by the map; do not traverse UI controls.
+		capture("equipment",control,0)
+	end
+	for _,item in pairs(items.items or {}) do
+		for _,key in ipairs({"requirements","weaponData","armourData","enchantModLines","implicitModLines",
+			"explicitModLines","scourgeModLines","crucibleModLines","classRequirementModLines"}) do
+			capture("equipment",item[key],1)
+		end
+	end
+	local tab=build.calcsTab
+	root("calculation",tab,"input",1)
+	root("calculation",tab,"miscCalculator",0)
+	local misc=tab.miscCalculator
+	if misc then capture("calculation",misc[2],1) end
+	for _,key in ipairs({"mainEnv","calcsEnv"}) do
+		local env=tab[key]
+		if env and env.player then
+			capture("calculation",env.player.output,1)
+			capture("calculation",env.player.itemList,0)
+		end
+	end
+	snapshot.calculation["budgetAudit:modFlag"]=build.modFlag
+	return snapshot
+end
+
+local function bridgeBuildBudgetReport(build,output,request,report)
 	assert(build.characterLevel==request.expectedLevel,"budget request character level mismatch")
 	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
 		return bridgeBudgetAllocation(build,output,request.maxChaos,request.offers,nil,true)
@@ -3211,6 +3288,25 @@ local function bridgeProcessBudgetRequest(build,output,request,report)
 	for _,row in ipairs(result.marginal.rawFrontier) do report.rawFrontier[#report.rawFrontier+1]=row.id end
 	report.validatedFrontier=array()
 	for _,row in ipairs(result.marginal.validatedFrontier) do report.validatedFrontier[#report.validatedFrontier+1]=row.id end
+end
+
+-- Guard baseline access, validation, native calculation and report assembly.
+-- Publish no partially assembled success payload on any failure.
+local function bridgeProcessBudgetRequest(build,request,report)
+	local payload,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+		if not bridgeBudgetRequestValid(request) then return nil,1 end
+		if build.characterLevel~=request.expectedLevel then return nil,12 end
+		local _,output=build.calcsTab:GetMiscCalculator()
+		if type(output)~="table" or type(output.Life)~="number" then return nil,2 end
+		local result={}
+		bridgeBuildBudgetReport(build,output,request,result)
+		return result
+	end,bridgeBudgetPreservationSnapshot)
+	if not payload or audit.categories~=7 or audit.unchanged~=1 then return nil,reason,audit end
+	payload.baseline.AIBudgetPreservationCategories=audit.categories
+	payload.baseline.AIBudgetPreservationMet=audit.unchanged
+	for key,value in pairs(payload) do report[key]=value end
+	return true,nil,audit
 end
 
 -- Explicit bounded offline candidate batch. No tree edits or trade calls.
@@ -3573,6 +3669,11 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	state("Calculating: " .. request.id)
 	local report = { version = 1, kind = request.kind, id = request.id, league = request.league, generatedAt = now }
 	local success, calcError = pcall(function()
+		if request.kind == "budget" then
+			local processed,reason,audit=bridgeProcessBudgetRequest(build,request,report)
+			assert(processed and audit.categories==7 and audit.unchanged==1,"budget transaction unavailable: "..tostring(reason))
+			return
+		end
 		local _, output = build.calcsTab:GetMiscCalculator()
 		assert(type(output) == "table" and type(output.Life) == "number", "missing baseline")
 		if request.kind == "combination" then
@@ -3586,9 +3687,6 @@ function TradeQueryClass:PollAIBuildAnalysis()
 			return
 		elseif request.kind == "reservation" then
 			bridgeProcessReservationRequest(build, output, request, report)
-			return
-		elseif request.kind == "budget" then
-			bridgeProcessBudgetRequest(build, output, request, report)
 			return
 		end
 		report.baseline = bridgeSnapshot(output)
