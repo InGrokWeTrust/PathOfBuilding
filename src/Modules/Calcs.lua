@@ -451,14 +451,9 @@ local function aiDetachedSkillGroups(build)
 	return groups
 end
 
--- Optional detached mode for the budget optimiser; legacy callers are unchanged.
-function calcs.getAICombinationOutput(build, replacements, detached, futureLevel)
-	-- Progression uses the same item/weapon/slot validation and native
-	-- calculator as ordinary combinations. Never allow a saved-group view.
-	if futureLevel ~= nil and (not detached or type(futureLevel) ~= "number"
-		or type(build.characterLevel) ~= "number" or futureLevel < build.characterLevel
-		or futureLevel > 100 or futureLevel % 1 ~= 0) then return nil,nil,9 end
-	if type(replacements) ~= "table" then return nil, nil, 1 end
+-- Shared native slot and weapon-pair preparation for detached equipment.
+local function aiPrepareCombinationItems(build,replacements)
+	if type(replacements) ~= "table" then return nil, 1 end
 	local count, items = 0, {}
 	local tab = build.itemsTab
 	local suffix = tab.activeItemSet.useSecondWeaponSet and " Swap" or ""
@@ -472,17 +467,29 @@ function calcs.getAICombinationOutput(build, replacements, detached, futureLevel
 	for slot, item in pairs(replacements) do
 		count = count + 1
 		if count > 3 or not aiCombinationSlots[slot] or not tab.slots[actualSlot(slot)]
-			or type(item) ~= "table" or not item.base then return nil, nil, 2 end
+			or type(item) ~= "table" or not item.base then return nil, 2 end
 		if slot ~= "Weapon 1" and slot ~= "Weapon 2"
-			and not tab:IsItemValidForSlot(item, slot) then return nil, nil, 3 end
+			and not tab:IsItemValidForSlot(item, slot) then return nil, 3 end
 		items[actualSlot(slot)] = item
 	end
-	if count < 1 then return nil, nil, 4 end
+	if count < 1 then return nil, 4 end
 	if replacements["Weapon 1"] or replacements["Weapon 2"] then
 		if not calcs.isAIWeaponPairValid(build.data.weaponTypeInfo,
 			replacements["Weapon 1"] or equipped("Weapon 1"),
-			replacements["Weapon 2"] or equipped("Weapon 2")) then return nil, nil, 5 end
+			replacements["Weapon 2"] or equipped("Weapon 2")) then return nil, 5 end
 	end
+	return items
+end
+
+-- Optional detached mode for the budget optimiser; legacy callers are unchanged.
+function calcs.getAICombinationOutput(build, replacements, detached, futureLevel)
+	-- Progression uses the same item/weapon/slot validation and native
+	-- calculator as ordinary combinations. Never allow a saved-group view.
+	if futureLevel ~= nil and (not detached or type(futureLevel) ~= "number"
+		or type(build.characterLevel) ~= "number" or futureLevel < build.characterLevel
+		or futureLevel > 100 or futureLevel % 1 ~= 0) then return nil,nil,9 end
+	local items,reason = aiPrepareCombinationItems(build,replacements)
+	if not items then return nil,nil,reason end
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
 	local phase = 10
 	local ok, output, details, rejected = pcall(function()
@@ -587,6 +594,10 @@ local function aiPassiveOutput(build, override, captureReservation)
 		local function applied()
 			for node in pairs(override.addNodes or {}) do
 				if not env.allocNodes[node.id] then return false end
+				if override.repItems and env.grantedPassives[node.id] then return false end
+			end
+			for slot,item in pairs(override.repItems or {}) do
+				if env.player.itemList[slot:gsub(" Swap$","")] ~= item then return false end
 			end
 			for node in pairs(override.removeNodes or {}) do
 				if env.allocNodes[node.id] then return false end
@@ -814,7 +825,7 @@ local function aiPrepareGemChange(build, groups, groupIndex, gemIndex, expectedG
 end
 
 -- One native calculation for the complete detached skill view.
-local function aiGemOutput(build, groups, changedGems, captureReservation, efficiency, characterLevel)
+local function aiGemOutput(build, groups, changedGems, captureReservation, efficiency, characterLevel, preparedOverride)
 	local originalGroups = build.skillsTab.socketGroupList
 	local main = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.mainSkill
 	if not main or not main.activeEffect or not main.socketGroup then return nil, 15 end
@@ -834,7 +845,7 @@ local function aiGemOutput(build, groups, changedGems, captureReservation, effic
 	for _, changed in ipairs(changedGems) do
 		if changed == candidateMain then expectedMain = changed.gemData.grantedEffect; break end
 	end
-	local override = { aiSkillGroups = groups, aiReservationEfficiency = efficiency, aiCharacterLevel = characterLevel }
+	local override = preparedOverride or { aiSkillGroups = groups, aiReservationEfficiency = efficiency, aiCharacterLevel = characterLevel }
 	local output, reason, phase, native = aiPassiveOutput(build, override, captureReservation)
 	if not output then return nil, reason, phase, native end
 	if not native.mainSkill or native.mainSkill.socketGroup ~= groups[mainIndex]
@@ -1301,6 +1312,59 @@ function calcs.getAIProgressionPassiveOutput(build,level,addIds)
 	result.native.skillGroups = override.aiSkillGroups
 	result.native.extraPoints = result.candidateNativeExtra
 	return output,result,usedOverride
+end
+
+-- Bounded joint progression: ordinary connected passive additions, one
+-- existing natural gem upgrade, and up to three ordinary equipment slots.
+-- A single detached override is used for native main, Full DPS and probes.
+-- Gem/socket rearrangements and granted-skill transitions are out of scope.
+function calcs.getAIProgressionCombinedOutput(build,level,addIds,gem,replacements)
+	local current = build.characterLevel
+	if type(current) ~= "number" or current < 1 or current > 100 or current % 1 ~= 0
+		or type(level) ~= "number" or level < current or level > 100 or level % 1 ~= 0
+		or type(addIds) ~= "table" or type(replacements) ~= "table" then return nil,10 end
+	local hasNodes,hasItems = next(addIds) ~= nil,next(replacements) ~= nil
+	if not hasNodes and not hasItems and gem == nil then return nil,11 end
+	local override,points
+	if hasNodes then
+		override,points = calcs.getAIProgressionPassiveOverride(build,level,addIds)
+		if not override then return nil,points end
+	else
+		override = {aiCharacterLevel=level,aiSkillGroups=aiDetachedSkillGroups(build)}
+	end
+	local changed = {}
+	if gem ~= nil then
+		if type(gem) ~= "table" then return nil,11 end
+		local plan,reason = calcs.getAIProgressionGemPlan(build,level,gem.groupIndex,gem.gemIndex,
+			gem.expectedGemId,gem.level,gem.quality)
+		if not plan then return nil,reason end
+		override.aiSkillGroups,changed = plan.groups,{plan.changed}
+	end
+	local count = 0
+	if hasItems then
+		local items,reason = aiPrepareCombinationItems(build,replacements)
+		if not items then return nil,30+reason end
+		-- No replacement of a configured socket group in this mixed API.
+		-- This avoids certifying stale socket-match or item-granted metadata.
+		for _,group in ipairs(build.skillsTab.socketGroupList) do
+			local slot = type(group.slot) == "string" and group.slot:gsub(" Swap$","")
+			if slot and replacements[slot] then return nil,38 end
+		end
+		for _ in pairs(replacements) do count = count+1 end
+		override.repItems = items
+	end
+	local output,native,usedOverride = aiGemOutput(build,override.aiSkillGroups,changed,nil,nil,level,override)
+	if not output then return nil,native end
+	-- Same extra-point invariant as ordinary passive progression: no
+	-- equipment-granted budget can fund an assumed future allocation.
+	local baseExtra = build.calcsTab.mainEnv.modDB:Sum("BASE",nil,"ExtraPoints")
+	if type(baseExtra) ~= "number" or baseExtra < 0 or baseExtra > 100 or baseExtra % 1 ~= 0
+		or baseExtra ~= (build.calcsTab.mainOutput.ExtraPoints or 0)
+		or native.extraPoints ~= baseExtra
+		or (output.ExtraPoints ~= nil and output.ExtraPoints ~= baseExtra) then return nil,15 end
+	native.points,native.itemCount,native.gemCount = points,count,#changed
+	native.override,native.repItems = usedOverride,usedOverride.repItems
+	return output,native,usedOverride
 end
 
 function calcs.getAIResourceProbe(build, override, expectedMain, gemEvidence)
