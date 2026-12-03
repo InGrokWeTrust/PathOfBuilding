@@ -2918,7 +2918,7 @@ local function bridgeCombinationRequestValid(request)
 			or #row.id < 1 or #row.id > 64 or not row.id:match("^[%w_-]+$")
 			or seen[row.id] or not bridgeArraySize(row.items, 2, 3) then return false end
 		seen[row.id] = true
-		local slots, total = {}, 0
+		local slots = {}
 		for _, item in ipairs(row.items) do
 			if type(item) ~= "table" then return false end
 			local equipped = item.equipped ~= nil
@@ -2933,9 +2933,9 @@ local function bridgeCombinationRequestValid(request)
 				if item.equipped ~= true or item.amount ~= 0 then return false end
 			elseif type(item.itemText) ~= "string" or #item.itemText < 1
 				or #item.itemText > 4096 or item.itemText:find("%z") or item.amount <= 0 then return false end
-			total = total + item.amount
 		end
-		if total > budget then return false end
+		local accounting = require("Modules.AIBudget").account(budget, row.items)
+		if not accounting or not accounting.affordable then return false end
 	end
 	return true
 end
@@ -2955,8 +2955,9 @@ local function bridgeProcessCombinationRequest(build, output, request, report)
 	bridgeRecoverySnapshot(output, baseline)
 	local evaluated, rejected = {}, {}
 	for _, row in ipairs(request.combinations) do
-		local total = 0
-		for _, input in ipairs(row.items) do total = total + input.amount end
+		local accounting = require("Modules.AIBudget").account(request.maxChaos, row.items)
+		assert(accounting and accounting.affordable, "combination budget mismatch")
+		local total = accounting.totalChaos
 		local ok, candidate = pcall(function()
 			local replacements, evidence = {}, {}
 			for _, input in ipairs(row.items) do
@@ -6282,6 +6283,68 @@ function TradeQueryClass:PollAIBuildAnalysis()
 				stats.AIGemResourceTest = -1
 				stats.AIGemResourceErrorLine = tonumber(tostring(fixtureError):match(":(%d+):")) or 0
 			end
+		end
+		if request.id == "jug-currency-budget-20261203-01" then
+			local stats = report.baseline
+			stats.AICurrencyBudgetTest = -1
+			local result, reason, audit = bridgeGuardGemEvaluation(build,nil,function()
+				local budget = require("Modules.AIBudget")
+				local checked, passed = 0, 0
+				local function check(value)
+					checked = checked + 1
+					if value then passed = passed + 1 end
+				end
+				local function account(limit, ...)
+					local items = {}
+					for _, value in ipairs({...}) do
+						items[#items+1] = {amount=value, equipped=value == 0 and true or nil}
+					end
+					return budget.account(limit,items)
+				end
+				local exact = account(1,0.1,0.2,0.7)
+				check(exact and exact.totalUnits == 1000000 and exact.remainingUnits == 0 and exact.affordable)
+				local reverse = account(1,0.7,0.2,0.1)
+				check(reverse and reverse.totalUnits == 1000000 and reverse.affordable)
+				local over = account(1,0.1,0.2,0.700001)
+				check(over and over.totalUnits == 1000001 and over.remainingUnits == -1 and not over.affordable)
+				local under = account(1,0.1,0.2,0.699999)
+				check(under and under.totalUnits == 999999 and under.remainingUnits == 1 and under.affordable)
+				local free = account(3,0,0)
+				check(free and free.totalChaos == 0 and free.remainingChaos == 3 and free.affordable)
+				local mixed = account(3,0,1.234567)
+				check(mixed and mixed.totalChaos == 1.234567 and mixed.remainingUnits == 1765433)
+				local max = account(10000,10000,10000,10000)
+				check(max and max.totalUnits == 30000000000 and not max.affordable)
+				for _, value in ipairs({-1,0.0000001,1.0000001,math.huge,-math.huge,0/0,true,"1"}) do
+					check(budget.units(value) == nil)
+				end
+				check(budget.units(nil) == nil)
+				check(budget.units(0.000001) == 1)
+				check(budget.account(1,{{amount=0}}) == nil)
+				check(budget.account(1,{{amount=1,equipped=true}}) == nil)
+				check(budget.account(1,{{amount=1,equipped=false}}) == nil)
+				check(budget.account(1,{{}}) == nil)
+				check(budget.account(0,{{amount=1}}) == nil)
+				check(budget.account(10001,{{amount=1}}) == nil)
+				check(budget.account(1.5,{{amount=1}}) == nil)
+				check(budget.account(1,{}) == nil)
+				check(budget.account(1,{{amount=1},extra=true}) == nil)
+				local function requestFor(last)
+					return {version=1,kind="combination",id="fixture",league="Covens",maxChaos=1,
+						combinations={{id="pair",items={{slot="Amulet",amount=0.1,itemText="fixture"},
+							{slot="Ring 1",amount=0.2,itemText="fixture"},{slot="Belt",amount=last,itemText="fixture"}}}}}
+				end
+				check(bridgeCombinationRequestValid(requestFor(0.7)))
+				check(not bridgeCombinationRequestValid(requestFor(0.700001)))
+				check(not bridgeCombinationRequestValid(requestFor(0.6999999)))
+				return {checked=checked,passed=passed}
+			end)
+			stats.AICurrencyBudgetPreservationCategories = audit.categories
+			stats.AICurrencyBudgetPreservationMet = audit.unchanged
+			if result then
+				stats.AICurrencyBudgetChecks,stats.AICurrencyBudgetPassed = result.checked,result.passed
+				stats.AICurrencyBudgetTest = result.checked == result.passed and audit.categories == 7 and audit.unchanged == 1 and 1 or 0
+			else stats.AICurrencyBudgetReason = reason or 0 end
 		end
 		if request.id == "jug-combination-ranking-20261201-01" or request.id == "jug-combination-ranking-20261201-02"
 			or request.id == "jug-combination-ranking-20261201-03" then
