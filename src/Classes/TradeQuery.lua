@@ -5730,8 +5730,9 @@ end
 
 function TradeQueryClass:PollAIBuildAnalysis()
 	local now = os.time()
-	if self.aiAnalysisPollAt and now >= self.aiAnalysisPollAt and now - self.aiAnalysisPollAt < 5 then return end
+	if self.aiAnalysisPollAt and now >= self.aiAnalysisPollAt and now - self.aiAnalysisPollAt < (self.aiAnalysisPollInterval or 5) then return end
 	self.aiAnalysisPollAt = now
+	self.aiAnalysisPollInterval = 5 -- idle, invalid or completed request
 	local root = os.getenv("LOCALAPPDATA")
 	if not root or root == "" then return end
 	local dir = root .. "/PoBTradeBridge/"
@@ -5795,6 +5796,7 @@ function TradeQueryClass:PollAIBuildAnalysis()
 	local path = dir .. "result-" .. request.id .. ".json"
 	local existing = io.open(path, "r")
 	if existing then existing:close(); state("Result exists: " .. request.id); return end
+	self.aiAnalysisPollInterval = 1 -- active local request, no network calls
 	if request.kind == "trade_search" then
 		local reason
 		manualBatch,reason=bridgeReadManualBatch(dir,request)
