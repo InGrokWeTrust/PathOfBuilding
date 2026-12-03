@@ -163,7 +163,7 @@ function progression.budgetSequence(maxChaos, startLevel, steps)
 	end
 	if count ~= #steps then return nil end
 	local result = {steps={},gate=1,marketConfirmed=0,recommendationEligible=0}
-	local costs,seen = {},{reference=true}
+	local costs,knownCosts,seen = {},{},{reference=true}
 	local lastLevel,lastId,slot = startLevel,"reference",nil
 	local allPrices = true
 	for i,step in ipairs(steps) do
@@ -175,13 +175,15 @@ function progression.budgetSequence(maxChaos, startLevel, steps)
 		seen[step.id] = true
 		slot,lastLevel,lastId = step.slot,step.level,step.id
 		local price = budget.individual(maxChaos,step.amount,step.currency)
-		if price.AIBudgetPriceKnown ~= 1 then allPrices = false end
+		if price.AIBudgetPriceKnown ~= 1 then allPrices = false
+		else knownCosts[#knownCosts+1] = {amount=price.AIBudgetPriceChaos} end
 		costs[i] = {amount=price.AIBudgetPriceChaos}
 		local account = allPrices and budget.account(maxChaos,costs) or nil
 		local affordable = account and (account.affordable and 1 or 0) or -1
-		-- Even with earlier unknown prices, a single known unaffordable
-		-- purchase proves failure; missing cost never establishes affordability.
-		if price.AIBudgetAffordable == 0 then affordable = 0 end
+		-- A known subtotal above the cap proves failure even when another
+		-- price is unknown; missing cost never establishes affordability.
+		local lowerBound = #knownCosts > 0 and budget.account(maxChaos,knownCosts) or nil
+		if lowerBound and not lowerBound.affordable then affordable = 0 end
 		local value = budget.value(step.marginalScore,price.AIBudgetPriceChaos)
 		local improvement = finite(step.marginalScore) and (step.marginalScore > 1e-6 and 1 or 0) or -1
 		local gate = budget.allEvidence({prior=result.gate,before=step.fromGate,after=step.toGate,
