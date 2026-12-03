@@ -305,7 +305,247 @@ def validate_reservation_request(job, league):
     return job
 
 
+def validate_budget_request(job, league, budget):
+    if (not isinstance(job, dict) or set(job) != {"version", "kind", "id", "league",
+            "expectedLevel", "maxChaos", "offers"} or type(job["version"]) is not int
+            or job["version"] != 1 or job["kind"] != "budget" or job["league"] != league
+            or not isinstance(job["id"], str) or not ID.fullmatch(job["id"])
+            or type(job["expectedLevel"]) is not int or not 1 <= job["expectedLevel"] <= 100
+            or type(job["maxChaos"]) is not int or not 1 <= job["maxChaos"] <= min(budget, 10000)):
+        raise BridgeError("Invalid budget request or local approval.")
+    offers = job["offers"]
+    if not isinstance(offers, list) or not 1 <= len(offers) <= 3:
+        raise BridgeError("Invalid budget offer count.")
+    seen = {"current"}
+    for offer in offers:
+        if not isinstance(offer, dict):
+            raise BridgeError("Invalid budget offer.")
+        currency = offer.get("currency")
+        fields = {"id", "slot", "currency", "itemText"}
+        if currency == "chaos":
+            fields.add("amount")
+        elif currency != "unknown":
+            raise BridgeError("Unsupported budget currency.")
+        if (set(offer) != fields or not isinstance(offer["id"], str)
+                or not ID.fullmatch(offer["id"]) or offer["id"] in seen
+                or not isinstance(offer["slot"], str) or offer["slot"] not in COMBINATION_SLOTS):
+            raise BridgeError("Invalid budget offer identity or slot.")
+        seen.add(offer["id"])
+        raw = offer["itemText"]
+        try:
+            valid_raw = isinstance(raw, str) and 1 <= len(raw.encode("utf-8")) <= 4096 and "\x00" not in raw
+        except UnicodeError:
+            valid_raw = False
+        if not valid_raw or (currency == "chaos" and chaos_units(offer["amount"]) <= 0):
+            raise BridgeError("Invalid budget item text or price.")
+    if len(json.dumps(job, indent=2, allow_nan=False).encode("utf-8")) > MAX_REQUEST:
+        raise BridgeError("Budget request exceeds local size limit.")
+    return job
+
+
+# Reconstruct the bounded plan independently of Lua. Excluded offers do not
+# enter subset enumeration, and every subset is accounted in integer units.
+def budget_expected(job):
+    offers, plans, excluded = [], {}, {}
+    cap = job["maxChaos"] * CHAOS_SCALE
+    for offer in job["offers"]:
+        key = offer["id"]
+        if offer["currency"] == "unknown":
+            excluded[key] = ("unknown_price", None)
+        elif chaos_units(offer["amount"]) > cap:
+            excluded[key] = ("over_budget", offer["amount"])
+        else:
+            offers.append(offer)
+    offers.sort(key=lambda v: v["id"])
+    for mask in range(1, 2 ** len(offers)):
+        items = [v for i, v in enumerate(offers) if mask & (1 << i)]
+        ids = tuple(v["id"] for v in items)
+        key = "+".join(ids)
+        units = sum(chaos_units(v["amount"]) for v in items)
+        if len({v["slot"] for v in items}) != len(items):
+            excluded[key] = ("slot_conflict", None)
+        elif units > cap:
+            excluded[key] = ("over_budget", units / CHAOS_SCALE)
+        else:
+            plans[key] = (ids, units)
+    return plans, excluded
+
+
+BUDGET_HARD = ("AttributeRequirementsMet", "ElementalResistanceCapsMet", "MainSkillManaAffordable",
+               "AISocketRequirementsMet", "AICombinationMainSkillMet", "AIBudgetItemsMet", "AIBudgetSkillsMet")
+BUDGET_STATS = set(BUDGET_HARD) | {
+    "CombinedDPS", "TotalEHP", "Life", "Mana", "LifeUnreserved", "ManaUnreserved",
+    "AIGemResourceStatus", "AIBudgetPreservationMet", "AIBudgetAffordable", "AIBudgetReferenceMet",
+    "AIBudgetScoreKnown", "AIBudgetWeightedGain", "AIBudgetValidationStatus",
+    "AIBudgetCompatibilityMet", "AIBudgetResourceMet", "AIGemResourceActivationMet",
+    "AIGemResourceReservationMet", "AIGemResourceLifeBurstMargin", "AIResourceManaComplete",
+    "AIResourceLifeComplete", "AIResourceSkillCount", "AIResourceCalculatedCount",
+    "AIManaFullPoolBurstMargin", "AIManaAllRatesCombatMargin", "AIRecoveryLifeAllRatesCombatMargin",
+}
+
+
+def budget_evidence(values):
+    return 0 if 0 in values else 1 if all(v == 1 for v in values) else -1
+
+
+def budget_close(a, b):
+    return finite_number(a) and finite_number(b) and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-8)
+
+
+def validate_budget_report(report, job):
+    def require(ok):
+        if not ok:
+            raise BridgeError("Invalid budget report evidence, identity, accounting or ranking.")
+    common = {"version", "kind", "id", "league", "generatedAt", "status"}
+    require(isinstance(report, dict) and type(report.get("version")) is int
+            and all(report.get(k) == job[k] for k in ("version", "kind", "id", "league"))
+            and type(report.get("generatedAt")) is int and report["generatedAt"] > 0)
+    if report["status"] == "error":
+        require(set(report) == common | {"reason"} and report["reason"] == "offline calculation unavailable")
+        return report
+    require(report["status"] == "ok" and set(report) == common | {
+        "baseline", "maxChaos", "best", "allocations", "marginal", "rawFrontier", "validatedFrontier"})
+    require(type(report["maxChaos"]) is int and report["maxChaos"] == job["maxChaos"])
+    baseline = report["baseline"]
+    require(isinstance(baseline, dict) and all(finite_number(v) for v in baseline.values())
+            and type(baseline.get("CharacterLevel")) is int and baseline["CharacterLevel"] == job["expectedLevel"]
+            and baseline.get("AIBudgetPreservationCategories") == 7 and baseline.get("AIBudgetPreservationMet") == 1
+            and baseline.get("AIBudgetReferenceMet") in (-1, 0, 1))
+    reference = baseline["AIBudgetReferenceMet"]
+    plans, excluded = budget_expected(job)
+    rows = report["allocations"]
+    require(isinstance(rows, list) and len(rows) == 1 + len(plans) + len(excluded))
+    seen, ranked, nodes = set(), [], {}
+    cap = job["maxChaos"] * CHAOS_SCALE
+    basic = {"id", "rank", "classification", "validation", "eligible", "marketConfirmed"}
+    for rank, row in enumerate(rows, 1):
+        require(isinstance(row, dict) and basic <= set(row)
+                and isinstance(row["id"], str) and row["id"] not in seen
+                and type(row["rank"]) is int and row["rank"] == rank
+                and type(row["marketConfirmed"]) is int and row["marketConfirmed"] == 0
+                and type(row["eligible"]) is int and row["eligible"] in (0, 1)
+                and type(row["validation"]) is int and row["validation"] in (-1, 0, 1))
+        key = row["id"]
+        seen.add(key)
+        if key == "current":
+            require(set(row) == basic | {"cost", "remaining", "gain"}
+                    and finite_number(row["gain"]) and row["gain"] == 0
+                    and chaos_units(row["cost"]) == 0 and chaos_units(row["remaining"]) == cap
+                    and row["validation"] == reference)
+            tier, cls, eligible = 4, "retain_current", 0
+            nodes[key] = ((), 0, 0, reference == 1)
+        elif key in excluded:
+            cls, cost = excluded[key]
+            require(set(row) == basic | ({"cost"} if cost is not None else set())
+                    and (cost is None or finite_number(row["cost"]) and row["cost"] == cost)
+                    and row["validation"] == -1)
+            tier, eligible = 0, 0
+        else:
+            require(key in plans)
+            ids, units = plans[key]
+            require(basic | {"cost", "remaining"} <= set(row)
+                    and set(row) <= basic | {"cost", "remaining", "gain", "perChaos", "stats"}
+                    and chaos_units(row["cost"]) == units and chaos_units(row["remaining"]) == cap - units)
+            stats = row.get("stats", {})
+            require(isinstance(stats, dict) and set(stats) <= BUDGET_STATS
+                    and all(finite_number(v) for v in stats.values()))
+            if "stats" in row:
+                require(stats.get("AIBudgetPreservationMet") == 1 and stats.get("AIBudgetAffordable") == 1
+                        and stats.get("AIBudgetReferenceMet") == reference)
+            gain = stats.get("AIBudgetWeightedGain") if stats.get("AIBudgetScoreKnown") == 1 else None
+            require(("gain" in row) == (gain is not None) and ("perChaos" in row) == (gain is not None))
+            if gain is not None:
+                require(budget_close(row["gain"], gain) and budget_close(row["perChaos"], gain / row["cost"]))
+                weights = {"CombinedDPS": 1, "TotalEHP": 1, "Life": 0.5}
+                require(all(baseline.get(k, 0) > 0 and k in stats and stats[k] >= 0 for k in weights))
+                expected = (sum(stats[k] / baseline[k] * w for k, w in weights.items()) / 2.5 - 1) * 100
+                require(budget_close(gain, expected))
+            compat = budget_evidence([stats.get(k) for k in BUDGET_HARD])
+            resource = budget_evidence([stats.get("AIGemResourceStatus")])
+            validation = budget_evidence([compat, resource, 1 if gain is not None else -1,
+                                          stats.get("AIBudgetPreservationMet"), stats.get("AIBudgetAffordable"),
+                                          stats.get("AIBudgetReferenceMet")])
+            if "stats" in row:
+                require(stats.get("AIBudgetCompatibilityMet") == compat and stats.get("AIBudgetResourceMet") == resource
+                        and stats.get("AIBudgetValidationStatus") == validation)
+            if validation != 0 and reference != 1:
+                validation = -1
+            require(row["validation"] == validation)
+            if validation == 0:
+                tier, cls, eligible = 1, "incompatible", 0
+            elif validation != 1:
+                tier, cls, eligible = 3, "unverified", 0
+            elif gain <= 1e-6:
+                tier, cls, eligible = 2, "no_improvement", 0
+            else:
+                tier, cls, eligible = 5, "validated_scenario", 1
+            nodes[key] = (ids, units, gain, validation == 1)
+        require(row["classification"] == cls and row["eligible"] == eligible)
+        ranked.append((-tier, row.get("gain") is None, -row.get("gain", 0),
+                       row.get("cost") is None, row.get("cost", 0), key))
+    require(seen == {"current"} | set(plans) | set(excluded)
+            and ranked == sorted(ranked) and report["best"] == rows[0]["id"])
+
+    def sign(value):
+        return 1 if value > 1e-6 else -1 if value < -1e-6 else 0
+
+    expected_edges = {}
+    for src, (ids, units, gain, valid) in nodes.items():
+        for dst, (ids2, units2, gain2, valid2) in nodes.items():
+            added = set(ids2) - set(ids)
+            if len(ids2) != len(ids) + 1 or not set(ids) <= set(ids2):
+                continue
+            item = next(iter(added))
+            cost = (units2 - units) / CHAOS_SCALE
+            edge = {"from": src, "to": dst, "added": item, "cost": cost,
+                    "remaining": (cap - units2) / CHAOS_SCALE, "known": 0, "validated": 0}
+            if gain is not None and gain2 is not None:
+                delta = gain2 - gain
+                rate = delta / cost
+                if finite_number(delta) and finite_number(rate):
+                    edge.update(known=1, validated=int(valid and valid2), gain=delta,
+                                perChaos=rate, returnStatus=sign(delta))
+                    single = nodes[item][2]
+                    if single is not None and finite_number(delta - single):
+                        edge.update(standaloneGain=single, interaction=delta - single,
+                                    interactionStatus=sign(delta - single))
+                    if units:
+                        prior = gain / (units / CHAOS_SCALE)
+                        if finite_number(prior) and finite_number(rate - prior):
+                            edge.update(priorAverage=prior, efficiencyChange=rate-prior,
+                                        efficiencyStatus=sign(rate-prior))
+            expected_edges[src, dst] = edge
+    edges = report["marginal"]
+    require(isinstance(edges, list) and len(edges) == len(expected_edges))
+    edge_seen = set()
+    for edge in edges:
+        require(isinstance(edge, dict) and isinstance(edge.get("from"), str) and isinstance(edge.get("to"), str))
+        key = (edge["from"], edge["to"])
+        require(key in expected_edges and key not in edge_seen)
+        edge_seen.add(key)
+        expected = expected_edges[key]
+        require(set(edge) == set(expected))
+        for k, v in expected.items():
+            if isinstance(v, str):
+                require(edge[k] == v)
+            elif k in {"cost", "remaining"}:
+                require(chaos_units(edge[k]) == chaos_units(v))
+            elif type(v) is int and k in {"known", "validated", "returnStatus", "interactionStatus", "efficiencyStatus"}:
+                require(type(edge[k]) is int and edge[k] == v)
+            else:
+                require(budget_close(edge[k], v))
+    def frontier(validated):
+        available = [(key, units, gain) for key, (_, units, gain, valid) in nodes.items()
+                     if gain is not None and (not validated or valid)]
+        return [key for key, units, gain in sorted(available, key=lambda x: (x[1], -x[2], x[0]))
+                if not any(u <= units and g >= gain and (u < units or g > gain) for _, u, g in available)]
+    require(report["rawFrontier"] == frontier(False) and report["validatedFrontier"] == frontier(True))
+    return report
+
+
 def validate_request(job, league, level, budget):
+    if isinstance(job, dict) and job.get("kind") == "budget":
+        return validate_budget_request(job, league, budget)
     if isinstance(job, dict) and job.get("kind") == "reservation":
         return validate_reservation_request(job, league)
     if isinstance(job, dict) and job.get("kind") == "gem":
@@ -889,6 +1129,8 @@ def validate_reservation_report(report, job):
 
 
 def validate_report(report, job):
+    if job.get("kind") == "budget":
+        return validate_budget_report(report, job)
     if job.get("kind") == "reservation":
         return validate_reservation_report(report, job)
     if job.get("kind") == "gem":
@@ -959,7 +1201,7 @@ def cycle(root, args):
     if job is None:
         return "No request in private mailbox."
     job = validate_request(job, args.league, args.level, args.max_chaos)
-    analysis = job.get("kind") in {"analysis", "combination", "passive", "gem", "reservation"}
+    analysis = job.get("kind") in {"analysis", "combination", "passive", "gem", "reservation", "budget"}
     filename = "result-" + job["id"] + ".json"
     remote_path = "results/" + filename
     if read_remote(remote_path, branch, MAX_REPORT) is not None:
