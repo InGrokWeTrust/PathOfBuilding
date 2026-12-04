@@ -68,8 +68,8 @@ class ReferenceDependencyTests(unittest.TestCase):
         g = args[0]["graph"]
         g["items"].extend([{"slot": "Boots", "itemId": 8}, {"slot": "Ring 1", "itemId": 9},
                            {"slot": "Ring 2", "itemId": 10}])
-        expansion = {"version": 1, "status": "partial", "uptime": "unverified", "fixturePassed": 24,
-                     "fixtureTotal": 24, "strength": 2000,
+        expansion = {"version": 1, "status": "partial", "uptime": "unverified", "fixturePassed": 36,
+                     "fixtureTotal": 36, "strength": 2000, "issues": [],
                      "rows": [{"kind": "chaos_max_per_str", "scope": "hand1", "value": 2250, "divisor": 80,
                                "slot": "Boots", "itemId": 8},
                               {"kind": "convert_physical", "scope": "main", "value": 50, "divisor": 0,
@@ -91,12 +91,27 @@ class ReferenceDependencyTests(unittest.TestCase):
             lambda v: v["resources"][0].update(row=0),
             lambda v: v["resources"][0].update(role="replaceable"),
             lambda v: v["resources"][0].update(key="private"),
+            lambda v: v.update(issues=["private"]),
+            lambda v: v.update(issues=["chaos_scaling"]),
+            lambda v: v.update(issues=["ring_copy"]),
+            lambda v: v.update(issues=["skill_identity"]),
+            lambda v: v.update(issues=["resource_identity"]),
+            lambda v: v.update(issues=["attack_transfer", "attack_transfer"]),
         ]
         for i, change in enumerate(changes):
             broken = copy.deepcopy(args)
             change(broken[0]["expansion"])
             with self.subTest(case=i), self.assertRaises(ProbeError):
                 validate_dependencies(*broken)
+
+        partial = copy.deepcopy(args)
+        e = partial[0]["expansion"]
+        e["issues"] = ["attack_transfer", "skill_identity", "resource_identity"]
+        e["resources"][0].update(row=0, state="unresolved", slot="", itemId=0, role="unknown")
+        self.assertEqual(validate_dependencies(*partial), partial[0])
+        e["issues"].remove("resource_identity")
+        with self.assertRaises(ProbeError):
+            validate_dependencies(*partial)
 
     def test_socket_quality_attributed_to_effect(self):
         args = self.fixture()

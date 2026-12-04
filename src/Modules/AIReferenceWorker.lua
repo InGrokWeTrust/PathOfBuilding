@@ -118,14 +118,14 @@ local function run()
 	local dependencies=dep.unavailable(ready and "not_captured" or "fixture")
 	local scaling=require("Modules.AIReferenceScaling")
 	local sx,sp,st=pcall(scaling.fixture)
-	local scalingReady=sx and sp==24 and st==24
-	local capturedScaling
-	local function capture(build,env)
+	local scalingReady=sx and sp==36 and st==36
+	local capturedScaling,captureReason
+	local function capture(build,env,uuid)
 		local value=ctx.capture(build,env)
 		dependencies=dep.capture(env,ready)
 		if dependencies.status=="captured" and scalingReady then
-			local ok,result=pcall(scaling.capture,env,dependencies.graph)
-			if ok then capturedScaling=result end
+			local ok,result,reason=pcall(scaling.capture,env,dependencies.graph,uuid)
+			if ok then capturedScaling=result;captureReason=reason else captureReason="capture" end
 		end
 		return value
 	end
@@ -155,12 +155,12 @@ local function run()
 	local identities=mechanics.identities
 	mechanics.identities=nil -- Never encode native UUIDs or their underlying strings.
 	if dependencies.status=="captured" then
-		local expansion=scaling.unavailable(scalingReady and "capture" or "fixture")
+		local expansion=scaling.unavailable(scalingReady and (captureReason or "capture") or "fixture")
 		if capturedScaling then
 			local ok,value=pcall(scaling.finish,capturedScaling,identities,dependencies.graph,mechanics)
 			if ok then
 				local checked,valid=pcall(scaling.validate,value,dependencies.graph,mechanics)
-				if checked and valid then expansion=value else expansion=scaling.unavailable("reconciliation") end
+				if checked and valid then expansion=value else expansion=scaling.unavailable("validation") end
 			else expansion=scaling.unavailable("reconciliation") end
 		end
 		dependencies.expansion=expansion

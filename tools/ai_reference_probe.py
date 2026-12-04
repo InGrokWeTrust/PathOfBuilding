@@ -254,15 +254,29 @@ def validate_scaling(value, graph, mechanics):
     require(isinstance(value, dict) and integer(value.get("version"), 1, 1))
     if value.get("status") == "unavailable":
         require(fields(value, "version status reason") and value["reason"] in
-                ("fixture", "capture", "reconciliation", "not_captured"))
+                ("fixture", "capture", "capture_context", "reconciliation", "validation", "not_captured"))
         return
-    require(fields(value, "version status uptime fixturePassed fixtureTotal strength rows links resources")
+    require(fields(value, "version status uptime fixturePassed fixtureTotal strength rows links resources issues")
             and value["status"] == "partial" and value["uptime"] == "unverified"
-            and integer(value["fixturePassed"], 24, 24) and integer(value["fixtureTotal"], 24, 24)
+            and integer(value["fixturePassed"], 36, 36) and integer(value["fixtureTotal"], 36, 36)
             and num(value["strength"]) and value["strength"] >= 0
             and array(value["rows"], 256) and array(value["links"], 1)
             and array(value["resources"], 24) and len(value["resources"]) == len(graph["skills"])
             and mechanics["complete"] == 1)
+    sections = ("strength_modifiers", "attack_transfer", "damage_restrictions", "chaos_scaling",
+                "ring_copy", "skill_identity", "resource_identity")
+    require(array(value["issues"], 7) and all(isinstance(i, str) and i in sections for i in value["issues"])
+            and len(set(value["issues"])) == len(value["issues"]))
+    failed = set(value["issues"])
+    require("ring_copy" not in failed or not value["links"])
+    def row_section(kind):
+        if kind.startswith("deny_"):
+            return "damage_restrictions"
+        if kind.startswith(("chaos_", "convert_", "gain_")):
+            return "chaos_scaling"
+        if kind in ("iron_will", "strength_attack_transfer") or kind.startswith("spell_to_attack"):
+            return "attack_transfer"
+        return "strength_modifiers"
     groups = {"actor": ("strength_flat", "strength_inc", "strength_more", "strength_ratio"),
               "per": ("strength_damage", "strength_block", "chaos_min_per_str", "chaos_max_per_str"),
               "flag": ("iron_will", "spell_to_attack", "deny_physical", "deny_fire", "deny_cold",
@@ -274,7 +288,8 @@ def validate_scaling(value, graph, mechanics):
     items = {item["slot"]: item["itemId"] for item in graph["items"]}
     for e in value["rows"]:
         require(fields(e, "kind scope value divisor slot itemId") and isinstance(e["kind"], str)
-                and e["kind"] in kinds and e["scope"] in ("actor", "main", "hand1", "hand2")
+                and e["kind"] in kinds and row_section(e["kind"]) not in failed
+                and e["scope"] in ("actor", "main", "hand1", "hand2")
                 and num(e["value"]) and e["value"] != 0 and num(e["divisor"])
                 and isinstance(e["slot"], str) and integer(e["itemId"], 0, 1000000)
                 and ((e["slot"] == "" and e["itemId"] == 0)
@@ -298,12 +313,14 @@ def validate_scaling(value, graph, mechanics):
                 and e["itemId"] != e["partnerId"] and items.get(e["slot"]) == e["itemId"]
                 and items.get(e["partnerSlot"]) == e["partnerId"] and integer(e["copyCount"], 1, 256))
     seen = set()
+    unmatched = False
     for i, e in enumerate(value["resources"], 1):
         require(fields(e, "skill row state slot itemId role") and integer(e["skill"], i, i)
                 and integer(e["row"], 0, len(mechanics["rows"])) and integer(e["itemId"], 0, 1000000)
                 and (e["row"] == 0 or e["row"] not in seen))
         expected = dict(skill=i, row=e["row"], state="unresolved", slot="", itemId=0, role="unknown")
         if e["row"]:
+            require("skill_identity" not in failed)
             seen.add(e["row"])
             row = mechanics["rows"][e["row"] - 1]
             skill = graph["skills"][i - 1]
@@ -320,7 +337,10 @@ def validate_scaling(value, graph, mechanics):
                     expected.update(state="applied", slot=slot, itemId=items[slot])
                     if row["manaReason"] == 2 and row["ManaCost"] > row["ManaCostPayablePool"]:
                         expected["role"] = "build_enabling_provisional"
+        else:
+            unmatched = True
         require(e == expected)
+    require(unmatched == ("resource_identity" in failed))
 
 
 def validate_dependencies(value, metrics, context, mechanics, resources):

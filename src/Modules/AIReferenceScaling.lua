@@ -1,6 +1,7 @@
 -- Partial, reference-only native evidence. Values are native evaluated modifiers,
 -- not additive DPS/EHP deltas, replacement locks or proof of uptime.
 local M={}
+local band=require("bit").band
 local kinds={
     strength_flat="actor",strength_inc="actor",strength_more="actor",strength_ratio="actor",
     strength_damage="per",strength_block="per",chaos_min_per_str="per",chaos_max_per_str="per",
@@ -9,7 +10,14 @@ local kinds={
     convert_physical="conversion",convert_fire="conversion",convert_cold="conversion",convert_lightning="conversion",
     gain_physical="gain",gain_fire="gain",gain_cold="gain",gain_lightning="gain"
 }
-local reasons={fixture=true,capture=true,reconciliation=true,not_captured=true}
+local reasons={fixture=true,capture=true,capture_context=true,reconciliation=true,validation=true,not_captured=true}
+local sections={strength_modifiers=true,attack_transfer=true,damage_restrictions=true,chaos_scaling=true,ring_copy=true,skill_identity=true,resource_identity=true}
+local function rowSection(kind)
+    if kind:match("^deny_") then return "damage_restrictions" end
+    if kind:match("^chaos_") or kind:match("^convert_") or kind:match("^gain_") then return "chaos_scaling" end
+    if kind=="iron_will" or kind=="strength_attack_transfer" or kind:match("^spell_to_attack") then return "attack_transfer" end
+    return "strength_modifiers"
+end
 local scopes={actor=true,main=true,hand1=true,hand2=true}
 local function fields(t,k)
     if type(t)~="table" then return false end
@@ -55,16 +63,28 @@ local function identity(skill,env,uuid)
         main=skill==env.player.mainSkill and 1 or 0}
 end
 M.identity=identity
-function M.capture(env,graph,uuid)
-    assert(env.mode=="CALCULATOR" and env.mode_effective)
-    local actor=assert(env.player)
-    local main=assert(actor.mainSkill)
-    assert(not main.skillFlags.disable)
-    local output=assert(actor.output)
-    local strength=assert(output.Str)
-    assert(num(strength) and strength>=0)
-    local rows,ids,links={}, {}, {}
+function M.capture(env,graph,uuid,fixtureAttackFlag)
+    local actor=type(env)=="table" and env.player
+    local main=actor and actor.mainSkill
+    local strength=actor and actor.output and actor.output.Str
+    if not actor or env.mode~="CALCULATOR" or not env.mode_effective or not main
+        or type(main.skillFlags)~="table" or main.skillFlags.disable or not num(strength) or strength<0 then
+        return nil,"capture_context"
+    end
+    local rows,ids,links,issues={}, {}, {}, {}
     local sources=sourceMap(graph,actor)
+    -- A failed query cannot leak raw error text or leave a half-captured section.
+    -- Keep other verified evidence and the configured target independent.
+    local function section(name,fn)
+        local before=#rows
+        local ok=pcall(fn)
+        if not ok then
+            for i=#rows,before+1,-1 do rows[i]=nil end
+            if name=="ring_copy" then links={} end
+            if name=="skill_identity" then ids={} end
+            issues[#issues+1]=name
+        end
+    end
     local function add(kind,scope,value,div,src)
         assert(kinds[kind] and scopes[scope] and num(value) and value~=0 and #rows<256)
         rows[#rows+1]={kind=kind,scope=scope,value=value,divisor=div or 0,
@@ -78,34 +98,42 @@ function M.capture(env,graph,uuid)
             if per then d=strDiv(mod) end
             local src=sources[mod.source]
             if num(v) and v~=0 and (not per or d) and (not derived or mod.source=="Strength")
-                and (not derived or band(mod.flags,ModFlag.Attack)~=0) then
+                and (not derived or band(mod.flags,fixtureAttackFlag or ModFlag.Attack)~=0) then
                 -- Attribute totals include other sources; only exact ordinary
                 -- item sources are attributed here. Others stay unattributed.
                 add(kind,scope,v,d,src)
             end
         end
     end
-    local db=assert(actor.modDB)
-    scan(db,nil,"actor","BASE","Str","strength_flat")
-    scan(db,nil,"actor","INC","Str","strength_inc")
-    scan(db,nil,"actor","MORE","Str","strength_more")
-    scan(db,nil,"actor","BASE","StrDmgBonusRatioOverride","strength_ratio")
-    scan(db,nil,"actor","BASE","BlockChance","strength_block",true)
-    local list,cfg=assert(main.skillModList),assert(main.skillCfg)
-    scan(list,cfg,"main","INC","Damage","strength_damage",true)
-    scan(list,nil,"main","FLAG","IronWill","iron_will")
-    if list:Flag(nil,"SpellDamageAppliesToAttacks") then
-        scan(list,nil,"main","FLAG","SpellDamageAppliesToAttacks","spell_to_attack")
-    else
-        scan(list,cfg,"main","FLAG","SpellDamageAppliesToAttacks","spell_to_attack")
-    end
-    if list:Flag(nil,"SpellDamageAppliesToAttacks") or list:Flag(cfg,"SpellDamageAppliesToAttacks") then
-        scan(list,cfg,"main","MAX","ImprovedSpellDamageAppliesToAttacks","spell_to_attack_ratio")
-        scan(list,cfg,"main","INC","Damage","strength_attack_transfer",false,true)
-    end
-    for _,d in ipairs({"Physical","Fire","Cold","Lightning","Chaos","Damage"}) do
-        scan(list,cfg,"main","FLAG","DealNo"..d,d=="Damage" and "deny_all" or "deny_"..d:lower())
-    end
+    local db,list,cfg=actor.modDB,main.skillModList,main.skillCfg
+    section("strength_modifiers",function()
+        scan(db,nil,"actor","BASE","Str","strength_flat")
+        scan(db,nil,"actor","INC","Str","strength_inc")
+        scan(db,nil,"actor","MORE","Str","strength_more")
+        scan(db,nil,"actor","BASE","StrDmgBonusRatioOverride","strength_ratio")
+        scan(db,nil,"actor","BASE","BlockChance","strength_block",true)
+        assert(type(cfg)=="table")
+        scan(list,cfg,"main","INC","Damage","strength_damage",true)
+    end)
+    section("attack_transfer",function()
+        assert(type(cfg)=="table")
+        scan(list,nil,"main","FLAG","IronWill","iron_will")
+        if list:Flag(nil,"SpellDamageAppliesToAttacks") then
+            scan(list,nil,"main","FLAG","SpellDamageAppliesToAttacks","spell_to_attack")
+        else
+            scan(list,cfg,"main","FLAG","SpellDamageAppliesToAttacks","spell_to_attack")
+        end
+        if list:Flag(nil,"SpellDamageAppliesToAttacks") or list:Flag(cfg,"SpellDamageAppliesToAttacks") then
+            scan(list,cfg,"main","MAX","ImprovedSpellDamageAppliesToAttacks","spell_to_attack_ratio")
+            scan(list,cfg,"main","INC","Damage","strength_attack_transfer",false,true)
+        end
+    end)
+    section("damage_restrictions",function()
+        assert(type(cfg)=="table")
+        for _,d in ipairs({"Physical","Fire","Cold","Lightning","Chaos","Damage"}) do
+            scan(list,cfg,"main","FLAG","DealNo"..d,d=="Damage" and "deny_all" or "deny_"..d:lower())
+        end
+    end)
     local function damagePass(c,scope,conversion)
         if not c then return end
         scan(list,c,scope,"BASE","ChaosMin","chaos_min_per_str",true)
@@ -120,26 +148,34 @@ function M.capture(env,graph,uuid)
             end
         end
     end
-    damagePass(cfg,"main",main.conversionTable)
-    damagePass(main.weapon1Cfg,"hand1",main.weapon1Cfg and main.weapon1Cfg.conversionTable)
-    damagePass(main.weapon2Cfg,"hand2",main.weapon2Cfg and main.weapon2Cfg.conversionTable)
-    local copy=env.aiReferenceRingCopy
-    if copy then
-        local src=sources[copy.reflector.modSource]
-        local partner=sources[copy.partner.modSource]
-        if src and partner and src.item==copy.reflector and partner.item==copy.partner
-            and src.slot==copy.slot and int(copy.count,1,256) then
+    section("chaos_scaling",function()
+        assert(type(cfg)=="table")
+        damagePass(cfg,"main",main.conversionTable)
+        damagePass(main.weapon1Cfg,"hand1",main.weapon1Cfg and main.weapon1Cfg.conversionTable)
+        damagePass(main.weapon2Cfg,"hand2",main.weapon2Cfg and main.weapon2Cfg.conversionTable)
+    end)
+    section("ring_copy",function()
+        local copy=env.aiReferenceRingCopy
+        if copy then
+            local src=sources[copy.reflector.modSource]
+            local partner=sources[copy.partner.modSource]
+            assert(src and partner and src.item==copy.reflector and partner.item==copy.partner
+                and src.slot==copy.slot and int(copy.count,1,256))
             links[1]={kind="ring_reflection",slot=src.slot,itemId=src.id,
                 partnerSlot=partner.slot,partnerId=partner.id,copyCount=copy.count}
         end
-    end
-    for i,s in ipairs(actor.activeSkillList) do
-        ids[i]=identity(s,env,uuid or cacheSkillUUID)
-        assert(graph.skills[i] and ids[i].id==graph.skills[i].id and ids[i].part==graph.skills[i].part
-            and ids[i].main==graph.skills[i].main)
-    end
-    assert(#ids==#graph.skills)
-    return {strength=strength,rows=rows,links=links,ids=ids}
+    end)
+    section("skill_identity",function()
+        assert(type(uuid)=="function")
+        for i,s in ipairs(actor.activeSkillList) do
+            ids[i]=identity(s,env,uuid)
+            assert(type(ids[i].key)=="string" and #ids[i].key>0
+                and graph.skills[i] and ids[i].id==graph.skills[i].id and ids[i].part==graph.skills[i].part
+                and ids[i].main==graph.skills[i].main)
+        end
+        assert(#ids==#graph.skills)
+    end)
+    return {strength=strength,rows=rows,links=links,ids=ids,issues=issues}
 end
 local function same(a,b)
     return type(a)=="table" and type(b)=="table" and type(a.key)=="string" and #a.key>0
@@ -164,24 +200,28 @@ local function resource(i,j,g,mechanics,items)
     return result
 end
 function M.finish(captured,identities,g,mechanics)
-    if type(captured)~="table" or type(identities)~="table" or mechanics.complete~=1
-        or #identities~=#mechanics.rows or #captured.ids~=#g.skills then return M.unavailable("reconciliation") end
-    local items,counts={},{}
+    if type(captured)~="table" or mechanics.complete~=1 then return M.unavailable("reconciliation") end
+    local items,counts,issues={}, {}, {}
+    for _,issue in ipairs(captured.issues) do issues[#issues+1]=issue end
     for _,entry in ipairs(g.items) do items[entry.slot]=entry.itemId end
     local matches={}
-    for i,id in ipairs(captured.ids) do
-        local found,n=0,0
-        for j,other in ipairs(identities) do if same(id,other) then found=j;n=n+1 end end
-        if n==1 then matches[i]=found;counts[found]=(counts[found] or 0)+1 end
+    if type(identities)=="table" and #identities==#mechanics.rows and #captured.ids==#g.skills then
+        for i,id in ipairs(captured.ids) do
+            local found,n=0,0
+            for j,other in ipairs(identities) do if same(id,other) then found=j;n=n+1 end end
+            if n==1 then matches[i]=found;counts[found]=(counts[found] or 0)+1 end
+        end
     end
-    local resources={}
+    local resources,unmatched={},false
     for i=1,#g.skills do
         local j=matches[i] or 0
         if j~=0 and counts[j]~=1 then j=0 end
+        if j==0 then unmatched=true end
         resources[i]=assert(resource(i,j,g,mechanics,items))
     end
-    return {version=1,status="partial",uptime="unverified",fixturePassed=24,fixtureTotal=24,
-        strength=captured.strength,rows=captured.rows,links=captured.links,resources=resources}
+    if unmatched then issues[#issues+1]="resource_identity" end
+    return {version=1,status="partial",uptime="unverified",fixturePassed=36,fixtureTotal=36,
+        strength=captured.strength,rows=captured.rows,links=captured.links,resources=resources,issues=issues}
 end
 function M.validate(v,g,m)
     if type(v)~="table" or v.version~=1 then return false end
@@ -189,16 +229,22 @@ function M.validate(v,g,m)
         return fields(v,{version=true,status=true,reason=true}) and reasons[v.reason]==true
     end
     if not fields(v,{version=true,status=true,uptime=true,fixturePassed=true,fixtureTotal=true,
-        strength=true,rows=true,links=true,resources=true}) or v.status~="partial" or v.uptime~="unverified"
-        or v.fixturePassed~=24 or v.fixtureTotal~=24 or not num(v.strength) or v.strength<0
+        strength=true,rows=true,links=true,resources=true,issues=true}) or v.status~="partial" or v.uptime~="unverified"
+        or v.fixturePassed~=36 or v.fixtureTotal~=36 or not num(v.strength) or v.strength<0
         or not array(v.rows,256) or not array(v.links,1) or not array(v.resources,24) or #v.resources~=#g.skills
         or m.complete~=1 then return false end
-    local items,seen={},{}
+    local items,seen,failed={}, {}, {}
+    if not array(v.issues,7) then return false end
+    for _,issue in ipairs(v.issues) do
+        if not sections[issue] or failed[issue] then return false end
+        failed[issue]=true
+    end
+    if failed.ring_copy and #v.links~=0 then return false end
     for _,e in ipairs(g.items) do items[e.slot]=e.itemId end
     for _,e in ipairs(v.rows) do
         if not fields(e,{kind=true,scope=true,value=true,divisor=true,slot=true,itemId=true}) then return false end
         local k=kinds[e.kind]
-        if not k or not scopes[e.scope] or not num(e.value) or e.value==0 or not num(e.divisor)
+        if not k or failed[rowSection(e.kind)] or not scopes[e.scope] or not num(e.value) or e.value==0 or not num(e.divisor)
             or not int(e.itemId,0,1000000)
             or (e.slot=="" and e.itemId~=0) or (e.slot~="" and (e.itemId==0 or items[e.slot]~=e.itemId))
             or (k=="per" and e.divisor<=0) or (k~="per" and e.divisor~=0)
@@ -218,19 +264,24 @@ function M.validate(v,g,m)
             or not int(e.itemId,1,1000000) or not int(e.partnerId,1,1000000) or e.itemId==e.partnerId
             or items[e.slot]~=e.itemId or items[e.partnerSlot]~=e.partnerId or not int(e.copyCount,1,256) then return false end
     end
+    local unmatched=false
     for i,e in ipairs(v.resources) do
         if not fields(e,{skill=true,row=true,state=true,slot=true,itemId=true,role=true})
             or e.skill~=i or not int(e.row,0,#m.rows) or (e.row~=0 and seen[e.row]) then return false end
-        if e.row~=0 then seen[e.row]=true end
+        if e.row~=0 then
+            if failed.skill_identity then return false end
+            seen[e.row]=true
+        else unmatched=true end
         local wanted=resource(i,e.row,g,m,items)
         if not wanted then return false end
         for k,x in pairs(wanted) do if e[k]~=x then return false end end
     end
-    return true
+    return unmatched==(failed.resource_identity==true)
 end
 function M.summary(v)
-    if not v or v.status~="partial" then return {status="unavailable"} end
-    local s={status="partial",strength=v.strength,scaling=#v.rows,links=#v.links,resolved=0,skills=#v.resources,mana=0,unresolved=0}
+    if not v or v.status~="partial" then return {status="unavailable",reason=v and reasons[v.reason] and v.reason or "not_captured"} end
+    local s={status="partial",strength=v.strength,scaling=#v.rows,links=#v.links,resolved=0,skills=#v.resources,mana=0,unresolved=0,
+        issues=table.concat(v.issues,", ")}
     for _,e in ipairs(v.resources) do
         if e.row>0 then s.resolved=s.resolved+1 end
         if e.state=="applied" then s.mana=s.mana+1 end
@@ -247,7 +298,7 @@ function M.fixture()
     local b={key="privateB",id="B",part=2,main=0}
     local c={strength=2000,rows={{kind="chaos_max_per_str",scope="hand1",value=2250,divisor=80,slot="Boots",itemId=8},
         {kind="deny_physical",scope="main",value=1,divisor=0,slot="Boots",itemId=8}},
-        links={{kind="ring_reflection",slot="Ring 2",itemId=10,partnerSlot="Ring 1",partnerId=9,copyCount=3}},ids={a,b}}
+        links={{kind="ring_reflection",slot="Ring 2",itemId=10,partnerSlot="Ring 1",partnerId=9,copyCount=3}},ids={a,b},issues={}}
     local m={complete=1,rows={{main=0,manaException=1,sourceSlot=2,triggered=0,ManaCost=55,ManaCostPayablePool=46,manaReason=2},
         {main=1,manaException=0,sourceSlot=0,triggered=0,ManaCost=10,ManaCostPayablePool=46,manaReason=1}}}
     local function build(ids) return M.finish(c,ids or {b,a},g,m) end
@@ -304,6 +355,46 @@ function M.fixture()
     check(native.rows[4].kind=="convert_physical" and native.rows[4].value==50 and native.rows[5].kind=="gain_physical" and native.rows[5].value==25)
     check(#native.links==1 and native.links[1].itemId==10 and native.links[1].partnerId==9)
     check(M.validate(M.finish(native,{b,a},g,m),g,m))
+    -- Exercise exactly the previously untested native flag-filter path.
+    local oldTabulate=list.Tabulate
+    function list:Flag(_,name) return name=="SpellDamageAppliesToAttacks" end
+    function list:Tabulate(typ,cfg,name)
+        if typ=="FLAG" and name=="IronWill" then return {{value=true,mod={source="Tree"}}}
+        elseif typ=="FLAG" and name=="SpellDamageAppliesToAttacks" then return {{value=true,mod={source="Helmet"}}}
+        elseif typ=="MAX" and name=="ImprovedSpellDamageAppliesToAttacks" then return {{value=150,mod={source="Helmet"}}}
+        elseif typ=="INC" and name=="Damage" then
+            return {{value=900,mod={source="Strength",flags=4}},{value=600,mod={source="Strength",flags=8}},
+                {value=100,mod={source="Other",flags=4}}}
+        end
+        return oldTabulate(self,typ,cfg,name)
+    end
+    local function capture(uuid) return M.capture(env,g,uuid or function(s) return s==sa and a.key or b.key end,4) end
+    local full=capture()
+    check(#full.issues==0)
+    local transfer=0
+    for _,e in ipairs(full.rows) do if e.kind=="strength_attack_transfer" then transfer=transfer+1;assert(e.value==900 and e.itemId==0) end end
+    check(transfer==1)
+    check(M.validate(M.finish(full,{b,a},g,m),g,m))
+    local transferTabulate=list.Tabulate
+    function list:Tabulate(typ,cfg,name)
+        if typ=="MAX" then error("private error must never enter receipt") end
+        return transferTabulate(self,typ,cfg,name)
+    end
+    local isolated=M.finish(capture(),{b,a},g,m)
+    check(M.validate(isolated,g,m) and #isolated.issues==1 and isolated.issues[1]=="attack_transfer")
+    check(#isolated.rows==5 and #isolated.links==1 and M.summary(isolated).resolved==2)
+    check(M.summary(isolated).issues=="attack_transfer")
+    isolated.issues[2]="private";check(not M.validate(isolated,g,m));isolated.issues[2]=nil
+    isolated.rows[#isolated.rows+1]={kind="iron_will",scope="main",value=1,divisor=0,slot="",itemId=0}
+    check(not M.validate(isolated,g,m));isolated.rows[#isolated.rows]=nil
+    list.Tabulate=transferTabulate
+    local noIdentity=M.finish(capture(function() error("private identity") end),{b,a},g,m)
+    check(M.validate(noIdentity,g,m) and noIdentity.issues[1]=="skill_identity" and noIdentity.issues[2]=="resource_identity"
+        and M.summary(noIdentity).resolved==0 and #noIdentity.rows>5)
+    local noRows=M.finish(full,nil,g,m)
+    check(M.validate(noRows,g,m) and noRows.issues[1]=="resource_identity" and #noRows.links==1)
+    noRows.issues={};check(not M.validate(noRows,g,m))
+    check(M.summary(M.unavailable("validation")).reason=="validation" and M.validate(M.unavailable("capture_context"),g,m))
     return n,n
 end
 return M

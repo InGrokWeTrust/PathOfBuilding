@@ -627,7 +627,7 @@ local function aiPassiveOutput(build, override, captureReservation, captureRefer
 		phase = 57
 		local referenceContext
 		if captureReferenceContext then
-			local captured,value=pcall(captureReferenceContext,build,env)
+			local captured,value=pcall(captureReferenceContext,build,env,cacheSkillUUID)
 			if captured then referenceContext=value end
 		end
 		return env.player.output, extra, {
