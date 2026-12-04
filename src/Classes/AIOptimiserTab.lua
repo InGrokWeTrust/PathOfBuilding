@@ -14,6 +14,7 @@ local panels = {
 	{id="progression",label="Progression",description="Future-level milestones."},
 	{id="budget",label="Budget and ranking",description="Weighted gain, cost and value comparisons."},
 	{id="workflow",label="Workflow",description="Read-only execution status and diagnostics."},
+	{id="reference",label="Reference build",description="Read-only reference intake and native target requirements."},
 }
 
 -- These are UI planning preferences, never launcher authorisation.
@@ -239,6 +240,19 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	end
 	self.controls.copy_verify=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{382,140,176,26},"Verify recovery copy",function() self:RecoveryCopyAction("verify") end)
+	local reference=require("Modules.AIReferenceReplication")
+	local rok,rp,rn=pcall(reference.fixture)
+	self.referenceFixture={passed=rok and rp or 0,total=27,ok=rok and rp==27 and rn==27}
+	self.controls.reference_path=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
+		{196,152,420,workspaceFieldHeight},"",nil,"%c",4096)
+	self.controls.reference_capture=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{196,185,132,26},"Import XML",function() self:ReferenceAction("capture") end)
+	self.controls.reference_capture.enabled=function() return self.referenceFixture.ok and self.controls.reference_path.buf~="" end
+	self.controls.reference_verify=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{336,185,132,26},"Verify XML",function() self:ReferenceAction("verify") end)
+	self.controls.reference_verify.enabled=function() return self.referenceFixture.ok and self:GetReferenceView().level~=nil end
+	self.controls.reference_clear=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{476,185,132,26},"Clear",function() self:ReferenceAction("clear") end)
 	local copy=require("Modules.AIRecoveryCopy")
 	local copyOK,cp,cn=pcall(copy.fixture)
 	self.copyFixture={passed=copyOK and cp or 0,total=16,ok=copyOK and cp==16 and cn==16}
@@ -980,6 +994,43 @@ function AIOptimiserTabClass:DrawBudget(x,y,width)
 	DrawString(x,offset+18,"LEFT",14,"VAR","^8"..(historical and "Previous preservation " or "Preservation ")..number(result.preservation).."/7 | No currency spent")
 end
 
+function AIOptimiserTabClass:GetReferenceView()
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	if trade then
+		local ok,v=pcall(trade.AIGetReferenceView,trade,self.build)
+		if ok and type(v)=="table" then return v end
+	end
+	return {state="unavailable"}
+end
+function AIOptimiserTabClass:ReferenceAction(action)
+	if not self.referenceFixture.ok and action~="clear" then return end
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	if not trade then self.referenceNotice="unavailable"; return end
+	local ok,result=pcall(trade.AIReferenceAction,trade,self.build,action,self.controls.reference_path.buf)
+	self.referenceNotice=ok and result or "unavailable"
+	if action=="clear" then self.controls.reference_path:SetText("") end
+end
+function AIOptimiserTabClass:DrawReference(x,y,width)
+	local v=self:GetReferenceView()
+	local f=self.referenceFixture
+	drawWrapped(x,y,width,"Enter the full path of a separate saved PoB XML file. Import reads only.")
+	local messages={not_captured="No reference captured.",captured="Reference captured (session only).",
+		verified="Reference bytes matched at last check.",changed="Reference changed; import again.",
+		active_build="Select a separate reference file, not the active build.",path="Use an absolute local XML path.",
+		game_version="Unsupported game version; no conversion performed.",tree_version="Unknown passive tree version.",
+		selection="Unsupported or invalid saved selections.",format="Invalid saved XML.",sections="Missing or duplicate sections.",
+		read="Cannot read reference file.",size="Reference exceeds file size limit or is empty.",level="Invalid saved character level.",
+		preservation="Preservation failed; reference discarded.",identity="No matching reference.",unavailable="Reference action unavailable."}
+	local state=self.referenceNotice or v.state
+	drawWrapped(x,y+108,width,messages[state] or "Reference action unavailable.")
+	drawRow(x,y+152,width,"Reference checks",number(f.passed).."/"..number(f.total))
+	drawRow(x,y+172,width,"Level / XML bytes",v.level and (number(v.level).." / "..number(v.bytes)) or "Unknown")
+	drawRow(x,y+192,width,"Preservation (last action)",v.categories and "7/7" or "Not established")
+	drawRow(x,y+212,width,"Damage target","Awaiting native evaluation")
+	drawRow(x,y+232,width,"EHP target","Awaiting native evaluation")
+	drawRow(x,y+252,width,"Target budget / league","Not supplied")
+	drawWrapped(x,y+278,width,"Isolated native evaluator not connected. Saved XML stats are not performance evidence. No trade, export or optimisation dispatched.")
+end
 function AIOptimiserTabClass:GetRecoveryView()
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 	if trade then
@@ -1228,6 +1279,9 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 			return wide and self.panelId=="workflow" and self.workflowPage=="copy"
 		end
 	end
+	for _,id in ipairs({"path","capture","verify","clear"}) do
+		self.controls["reference_"..id].shown=function() return wide and self.panelId=="reference" end
+	end
 	self:ProcessControlsInput(inputEvents,viewPort)
 	SetDrawColor(1,1,1)
 	if not wide then
@@ -1242,6 +1296,11 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	SetDrawColor(1,1,1)
 	local panel = self.panels[self.panelId] or self.panels.dashboard
 	DrawString(self.x+196,self.y+84,"LEFT",18,"VAR",panel.label)
+	if panel.id=="reference" then
+		self:DrawReference(self.x+196,self.y+110,self.width-220)
+		self:DrawControls(viewPort)
+		return
+	end
 	if panel.id=="workflow" then
 		if self.height<560 or self.width<660 then drawWrapped(self.x+196,self.y+116,self.width-220,"Enlarge the window to view workflow status.")
 		elseif self.workflowPage=="copy" then self:DrawRecoveryCopy(self.x+196,self.y+180,self.width-220)

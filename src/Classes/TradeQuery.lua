@@ -6025,6 +6025,51 @@ local function bridgeRecoveryDirty(build)
 	end
 	return not not build.treeTab.searchFlag
 end
+-- Explicit local read only. Every import/verify attempt revokes old evidence.
+function TradeQueryClass:AIReferenceAction(build,action,path)
+	local old=self.aiReplicationReference
+	self.aiReplicationReference=nil
+	self.aiReplicationReferenceState="unavailable"
+	if self.itemsTab.build~=build or build.buildFlag or self.aiBridgeBusy
+		or not build.calcsTab or not build.calcsTab.mainOutput
+		or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext
+			and self.tradeQueryGenerator.calcContext.co) then return "unavailable" end
+	if action=="clear" then self.aiReplicationReferenceState="not_captured"; return "not_captured" end
+	if action~="capture" and action~="verify" then return "unavailable" end
+	local reference=require("Modules.AIReferenceReplication")
+	local failure
+	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+		local value,why
+		if action=="capture" then
+			value,why=reference.capture(path,build.dbFileName,liveTargetVersion,treeVersions)
+		else
+			value,why=reference.verify(old,build.dbFileName,liveTargetVersion,treeVersions)
+		end
+		if not value then failure=why; return nil,99 end
+		return value
+	end,self.AIProgressionPreservationSnapshot)
+	if not audit or audit.categories~=7 or audit.unchanged~=1 then
+		self.aiReplicationReferenceState="preservation"; return "preservation"
+	end
+	if not result then
+		self.aiReplicationReferenceState=failure or "unavailable"
+		return self.aiReplicationReferenceState
+	end
+	self.aiReplicationReference=result
+	self.aiReplicationReferenceState=action=="capture" and "captured" or "verified"
+	return self.aiReplicationReferenceState
+end
+function TradeQueryClass:AIGetReferenceView(build)
+	if self.itemsTab.build~=build then return {state="unavailable"} end
+	local saved=self.aiReplicationReference
+	local v={state=self.aiReplicationReferenceState or "not_captured",targets="native_evaluator_required"}
+	if saved then
+		v.level=saved.meta.level; v.bytes=saved.meta.bytes; v.categories=7
+		v.treeVersion=saved.meta.treeVersion; v.targetVersion=saved.meta.targetVersion
+		v.mainGroup=saved.meta.mainGroup; v.activeSpec=saved.meta.activeSpec
+	end
+	return v
+end
 function TradeQueryClass:AIRecoveryCopyAction(build,action)
 	local approval=self.aiRecoveryPreview
 	-- Consume approval on every copy action, including rejected attempts.
