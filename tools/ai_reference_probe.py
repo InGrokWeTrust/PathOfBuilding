@@ -257,7 +257,8 @@ def validate_conditions(value, graph, tree, context):
                 ("fixture", "context", "capture", "validation", "not_captured"))
         return
     caps = {"auras": 24, "reservation": 48, "pools": 2, "flasks": 5, "conditions": 18, "stats": 14, "relationships": 512}
-    require(fields(value, "version status uptime fixturePassed fixtureTotal auras reservation pools flasks conditions stats relationships issues")
+    require((fields(value, "version status uptime fixturePassed fixtureTotal auras reservation pools flasks conditions stats relationships issues")
+             or fields(value, "version status uptime fixturePassed fixtureTotal auras reservation pools flasks conditions stats relationships issues sourceLinks"))
             and value["status"] == "partial" and value["uptime"] == "unverified"
             and integer(value["fixturePassed"], 25, 25) and integer(value["fixtureTotal"], 25, 25)
             and all(array(value[k], cap) for k, cap in caps.items()) and array(value["issues"], 5))
@@ -335,6 +336,37 @@ def validate_conditions(value, graph, tree, context):
         key = (e["kind"], e["node"])
         require(key not in seen)
         seen.add(key)
+    if "sourceLinks" in value:
+        links = value["sourceLinks"]
+        require(array(links, 128))
+        paired = {e["node"] for e in value["relationships"] if e["kind"] == "forbidden_pair"}
+        expected = {("grant", n["id"], "") for n in nodes.values() if n["granted"] == 1 and n["id"] not in paired}
+        expected.update(("aura", e["skill"], flag) for e in value["auras"]
+                        for field, flag in (("disableFlag", "DisableSkill"), ("enableFlag", "EnableSkill")) if e[field] == 1)
+        items = {e["slot"]: e["itemId"] for e in graph["items"]}
+        seen = set()
+        total = 0
+        for row in links:
+            require(fields(row, "kind target flag sources unmatched") and row["kind"] in ("grant", "aura")
+                    and integer(row["target"], 1, 1000000000) and isinstance(row["flag"], str)
+                    and array(row["sources"], 64) and integer(row["unmatched"], 0, 256)
+                    and (row["sources"] or row["unmatched"] > 0))
+            total += len(row["sources"])
+            require(total <= 512)
+            key = (row["kind"], row["target"], row["flag"])
+            require(key in expected and key not in seen)
+            seen.add(key)
+            unique = set()
+            for e in row["sources"]:
+                require(fields(e, "kind id slot") and integer(e["id"], 1, 1000000000) and isinstance(e["slot"], str))
+                require((e["kind"] == "equipment" and items.get(e["slot"]) == e["id"])
+                        or (e["kind"] == "tree" and not e["slot"] and e["id"] in nodes
+                            and not (row["kind"] == "grant" and e["id"] == row["target"]))
+                        or (e["kind"] == "jewel" and not e["slot"] and e["id"] in jewels))
+                k = (e["kind"], e["id"], e["slot"])
+                require(k not in unique)
+                unique.add(k)
+        require(seen == expected)
 
 
 def validate_tree_defence(value, graph):
@@ -425,7 +457,10 @@ def validate_tree_defence(value, graph):
         require((src == "equipment" and e["id"] > 0 and items.get(e["slot"]) == e["id"])
                 or (src == "tree" and not e["slot"] and e["id"] in nodes)
                 or (src == "jewel" and not e["slot"] and e["id"] in jewels)
-                or (src in ("base", "unattributed") and not e["slot"] and e["id"] == 0))
+                or (src in ("base", "unattributed") and not e["slot"] and e["id"] == 0)
+                or (not e["slot"] and e["id"] == 0 and (src, e["kind"], e["type"]) in
+                    (("derived_strength", "Life", "BASE"), ("configured_fortification", "DamageTakenWhenHit", "MORE"),
+                     ("configured_ground", "LifeRegenPercent", "BASE"))))
 
 
 def validate_scaling(value, graph, mechanics, tree_defence=None):

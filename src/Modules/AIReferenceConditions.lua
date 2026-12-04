@@ -159,14 +159,22 @@ function M.capture(build,env,g,td,context,auraType)
             return a.kind<b.kind
         end)
     end)
+    local ok,links=pcall(function()
+        local residual=require("Modules.AIReferenceResidual")
+        local rows=residual.capture(build,env,g,td,v)
+        if residual.validate(rows,g,td,v) then return rows end
+    end)
+    if ok and links then v.sourceLinks=links end
     if M.validate(v,g,td,context) then return v end
     return M.unavailable("validation")
 end
 function M.validate(v,g,td,ctx)
     if type(v)~="table" or v.version~=1 then return false end
     if v.status=="unavailable" then return fields(v,{version=true,status=true,reason=true}) and reasons[v.reason]==true end
-    if not fields(v,{version=true,status=true,uptime=true,fixturePassed=true,fixtureTotal=true,auras=true,reservation=true,pools=true,flasks=true,conditions=true,stats=true,relationships=true,issues=true})
-        or v.status~="partial" or v.uptime~="unverified" or v.fixturePassed~=25 or v.fixtureTotal~=25
+    local basic=fields(v,{version=true,status=true,uptime=true,fixturePassed=true,fixtureTotal=true,auras=true,reservation=true,pools=true,flasks=true,conditions=true,stats=true,relationships=true,issues=true})
+    local extended=fields(v,{version=true,status=true,uptime=true,fixturePassed=true,fixtureTotal=true,auras=true,reservation=true,pools=true,flasks=true,conditions=true,stats=true,relationships=true,issues=true,sourceLinks=true})
+    if not basic and not extended then return false end
+    if v.status~="partial" or v.uptime~="unverified" or v.fixturePassed~=25 or v.fixtureTotal~=25
         or not array(v.auras,24) or not array(v.reservation,48) or not array(v.pools,2) or not array(v.flasks,5)
         or not array(v.conditions,#conditionNames+#enemyNames) or not array(v.stats,#statsNames) or not array(v.relationships,512) or not array(v.issues,5) then return false end
     local failed,seen={},{}
@@ -234,7 +242,7 @@ function M.validate(v,g,td,ctx)
         else return false end
         local key=e.kind..":"..e.node;if seen[key] then return false end;seen[key]=true
     end
-    return true
+    return not extended or require("Modules.AIReferenceResidual").validate(v.sourceLinks,g,td,v)
 end
 function M.summary(v,td)
     if not v or v.status~="partial" then return {status="unavailable",reason=v and reasons[v.reason] and v.reason or "not_captured"} end

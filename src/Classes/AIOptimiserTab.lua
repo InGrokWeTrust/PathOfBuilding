@@ -1370,14 +1370,15 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 			if q and q.status=="partial" then
 				rows[#rows+1]={label="Unresolved links / conflicts / gaps",detail=number(q.unknown).." / "..number(q.conflicts).." / "..number(q.gaps)}
 				rows[#rows+1]={label="Reconciled / applied mana / provisional",detail=number(q.reconciledMana).." / "..number(q.appliedMana).." / "..number(q.provisional)}
-				rows[#rows+1]={label="Attributed / base / aggregate / unknown rows",detail=number(q.attributedRows).." / "..number(q.baseRows).." / "..number(q.aggregateRows).." / "..number(q.unattributedRows)}
+				rows[#rows+1]={label="Source / base / derived / conditional / unknown",detail=number(q.attributedRows).." / "..number(q.baseRows).." / "..number(q.aggregateRows).." / "..number(q.conditionalRows).." / "..number(q.unattributedRows)}
 				local reasons={}
 				for reason,count in pairs(q.socketReasons or {}) do reasons[#reasons+1]=reason..":"..number(count) end
 				table.sort(reasons)
 				local description=table.concat(reasons,", ",1,math.min(2,#reasons))
 				if #reasons>2 then description=description.." +"..number(#reasons-2).." kinds" end
-				rows[#rows+1]={label="Unresolved socket evidence",detail=number(q.socketUnknowns)..(#reasons>0 and (" ("..description..")") or "")}
-				rows[#rows+1]={label="Grant / aura source gaps",detail=number(q.grantGaps).." / "..number(q.auraGaps)}
+				rows[#rows+1]={label="Non-gem zero / unresolved sockets",detail=number(q.socketNonGemZero).." / "..number(q.socketUnknowns)..(#reasons>0 and (" ("..description..")") or "")}
+				rows[#rows+1]={label="Grant / aura links | remaining gaps",detail=number(q.grantLinks).." / "..number(q.auraLinks).." | "..number(q.grantGaps).." / "..number(q.auraGaps)}
+				rows[#rows+1]={label="Functional analysis readiness",detail=q.readiness=="configured_analysis" and "Configured evidence only" or q.readiness=="conditional_analysis" and "Conditional; unknown sources" or q.readiness=="review_required" and "Dependency review required" or "Unavailable"}
 			end
 			for _,row in ipairs(rows) do
 				if self.height<680+extra*20 then break end

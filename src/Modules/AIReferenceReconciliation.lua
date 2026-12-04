@@ -13,6 +13,8 @@ local function project(v)
     local g,x,t,c=v.graph,v.expansion,v.treeDefence,v.conditions
     local out={version=1,coverage="partial",uptime="unverified",entities={},edges={},gaps={},socketDiagnostics={}}
     local known,seen,items,skills,jewels,clusters,conquests,grants={},{},{},{},{},{},{},{}
+    local auraFlags={}
+    out.socketNonGemZero=0
     local function entity(id,kind)
         if known[id] then assert(known[id]==kind);return id end
         assert(#out.entities<4096)
@@ -35,6 +37,7 @@ local function project(v)
         return true
     end
     local sx,st,sc=section("scaling",x),section("treeDefence",t),section("conditions",c)
+    out.sectionsComplete=not not (sx and st and sc and #x.issues==0 and #t.issues==0 and #c.issues==0 and type(c.sourceLinks)=="table")
     local function subsystem(id) return entity(key("subsystem",id),"subsystem") end
     local manaPool=subsystem("Mana")
     for _,e in ipairs(g.items) do
@@ -113,9 +116,17 @@ local function project(v)
                     edge(membership,"socket_membership",{assert(items[e.slot])},id,"observed","native_inventory",refs,{"membership"})
                 end
             end
-            edge(key("socket_quality",e.skill,e.effect),"socket_quality",src,target,e.state,"native_inventory",refs,
-                e.state=="applied" and {"observed_application"} or {})
-            if e.state=="unresolved" then
+            local state=e.state
+            -- Native registry observed zero quality on an effect with no gem
+            -- data/config. This resolves socket-quality applicability only in
+            -- this configured pass, not the importance of the granted effect.
+            if state=="unresolved" and e.reason=="non_gem_zero" then
+                state="not_applicable"
+                out.socketNonGemZero=out.socketNonGemZero+1
+            end
+            edge(key("socket_quality",e.skill,e.effect),"socket_quality",src,target,state,"native_inventory",refs,
+                state=="applied" and {"observed_application"} or {})
+            if state=="unresolved" then
                 out.socketDiagnostics[#out.socketDiagnostics+1]={skill=e.skill,effect=e.effect,reason=e.reason or "not_recorded"}
             end
         end
@@ -150,7 +161,10 @@ local function project(v)
             if e.source=="equipment" then src=source(e.slot)
             elseif e.source=="tree" then src={node(e.id)}
             elseif e.source=="jewel" then src={assert(jewels[e.id])}
-            elseif e.source=="base" then assert(e.id==0);src={subsystem("native_base")};level="native_base" end
+            elseif e.source=="base" then assert(e.id==0);src={subsystem("native_base")};level="native_base"
+            elseif e.source=="derived_strength" then assert(e.id==0);src={subsystem("Strength")};level="derived_aggregate"
+            elseif e.source=="configured_fortification" then assert(e.id==0);src={subsystem("Fortification")};level="configured_observation"
+            elseif e.source=="configured_ground" then assert(e.id==0);src={subsystem("ConsecratedGround")};level="configured_observation" end
             edge(evidence("defence_modifier",i),"defence_evidence",src,subsystem(key("defence",e.kind,e.type)),
                 "observed",level,{evidence("treeDefence.modifiers",i)},{"defensive_scaling"})
         end
@@ -175,11 +189,30 @@ local function project(v)
             edge(evidence("relationship",i),e.kind,src,node(e.node),"observed","native_relationship",
                 {evidence("conditions.relationships",i)},roles)
         end
+        for i,e in ipairs(c.sourceLinks or {}) do
+            local src={}
+            for _,v in ipairs(e.sources) do
+                if v.kind=="equipment" then src[#src+1]=assert(items[v.slot])
+                elseif v.kind=="tree" then src[#src+1]=node(v.id)
+                elseif v.kind=="jewel" then src[#src+1]=assert(jewels[v.id])
+                else error("invalid residual source") end
+            end
+            if #src>0 then
+                local target=e.kind=="grant" and node(e.target) or assert(skills[e.target])
+                edge(evidence("source_link",i),e.kind=="grant" and "ordinary_grant" or "aura_flag",
+                    src,target,"observed","native_relationship",{evidence("conditions.sourceLinks",i)},{"observed_source"})
+                if e.unmatched==0 then
+                    if e.kind=="grant" then grants[e.target]=true
+                    else auraFlags[key(e.target,e.flag)]=true end
+                end
+            end
+        end
         for i,e in ipairs(c.auras) do
             edge(evidence("aura",i),"aura_self_merge",{skills[e.skill]},subsystem("self_aura"),
                 e.disabled==1 and "disabled" or e.selfMerged==1 and "observed" or "unresolved",
                 "native_evaluated",{evidence("conditions.auras",i)},e.selfMerged==1 and {"observed_application"} or {})
-            if e.disableFlag==1 or e.enableFlag==1 then gap(key("aura_flag_source",e.skill)) end
+            if (e.disableFlag==1 and not auraFlags[key(e.skill,"DisableSkill")])
+                or (e.enableFlag==1 and not auraFlags[key(e.skill,"EnableSkill")]) then gap(key("aura_flag_source",e.skill)) end
         end
         for i,e in ipairs(c.reservation) do
             edge(evidence("reservation",i),"reservation",{skills[e.skill]},subsystem(e.pool),
@@ -221,7 +254,8 @@ function M.summary(v)
     if not v then return {status="unavailable"} end
     local s={status="partial",entities=#v.entities,edges=#v.edges,gaps=#v.gaps,unknown=0,conflicts=0,
         reconciledMana=0,appliedMana=0,provisional=0,unattributedRows=0,observedRows=0,
-        attributedRows=0,baseRows=0,aggregateRows=0,socketUnknowns=#v.socketDiagnostics,grantGaps=0,auraGaps=0,socketReasons={}}
+        attributedRows=0,baseRows=0,aggregateRows=0,conditionalRows=0,socketUnknowns=#v.socketDiagnostics,
+        socketNonGemZero=v.socketNonGemZero,grantGaps=0,auraGaps=0,socketReasons={},grantLinks=0,auraLinks=0}
     for _,d in ipairs(v.socketDiagnostics) do s.socketReasons[d.reason]=(s.socketReasons[d.reason] or 0)+1 end
     for _,id in ipairs(v.gaps) do
         if id:match("^grant_source:") then s.grantGaps=s.grantGaps+1 end
@@ -238,11 +272,15 @@ function M.summary(v)
             s.observedRows=s.observedRows+1
             if e.evidenceLevel=="derived_aggregate" then s.aggregateRows=s.aggregateRows+1
             elseif e.evidenceLevel=="native_base" then s.baseRows=s.baseRows+1
+            elseif e.evidenceLevel=="configured_observation" then s.conditionalRows=s.conditionalRows+1
             elseif #e.sources==0 then s.unattributedRows=s.unattributedRows+1
             else s.attributedRows=s.attributedRows+1 end
         end
+        if e.kind=="ordinary_grant" then s.grantLinks=s.grantLinks+1
+        elseif e.kind=="aura_flag" then s.auraLinks=s.auraLinks+1 end
         for _,role in ipairs(e.roles) do if role=="build_enabling_provisional" then s.provisional=s.provisional+1 end end
     end
+    s.readiness=require("Modules.AIReferenceResidual").readiness(s,v.sectionsComplete)
     return s
 end
 -- Synthetic projection fixture; real receipts are validated before association.
@@ -291,6 +329,25 @@ function M.fixture()
     v.expansion.rows[1].sourceId=99;check(M.build(v)==nil);v.expansion.rows[1].sourceId=3
     v.expansion.rows[2].sourceId=99;check(M.build(v)==nil);v.expansion.rows[2].sourceId=3
     v.expansion.rows[4].sourceKind="base";v.expansion.rows[4].sourceId=0;check(M.build(v)==nil)
+    v=scenario()
+    v.graph.edges[3].reason="non_gem_zero"
+    v.treeDefence={status="partial",issues={},nodes={{id=3,mastery=0,tattoo=0,runegraft=0,clusterSocket=0,conquered=0,granted=1}},
+        jewels={{socket=3,itemId=9}},modifiers={
+            {source="derived_strength",id=0,slot="",kind="Life",type="BASE"},
+            {source="configured_ground",id=0,slot="",kind="LifeRegenPercent",type="BASE"}},defence={},shifts={}}
+    v.conditions={status="partial",issues={},relationships={},auras={{skill=1,disabled=0,selfMerged=1,enableFlag=1,disableFlag=0}},
+        reservation={},pools={},flasks={},conditions={},stats={},sourceLinks={
+            {kind="grant",target=3,flag="",sources={{kind="equipment",id=7,slot="Weapon 2"}},unmatched=0},
+            {kind="aura",target=1,flag="EnableSkill",sources={{kind="jewel",id=3,slot=""}},unmatched=0}}}
+    p=M.build(v);s=M.summary(p)
+    check(s.socketNonGemZero==1 and s.socketUnknowns==0 and s.unknown==0)
+    check(s.grantLinks==1 and s.auraLinks==1 and s.gaps==0)
+    check(s.aggregateRows==1 and s.conditionalRows==1 and s.unattributedRows==0 and s.observedRows==2)
+    check(s.readiness=="configured_analysis")
+    v.conditions.sourceLinks[2].unmatched=1;s=M.summary(M.build(v))
+    check(s.auraGaps==1 and s.readiness=="review_required")
+    v.conditions.sourceLinks=nil;s=M.summary(M.build(v))
+    check(s.grantGaps==1 and s.auraGaps==1 and s.readiness=="unavailable")
     return count,count
 end
 return M

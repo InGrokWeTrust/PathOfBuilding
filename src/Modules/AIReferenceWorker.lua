@@ -126,7 +126,8 @@ local function run()
 	local treeReady=tx and tp==24 and tt==24
 	local conditions=require("Modules.AIReferenceConditions")
 	local cx,cp,ct=pcall(conditions.fixture)
-	local conditionsReady=cx and cp==25 and ct==25
+	local rx,rp2,rt2=pcall(function() return require("Modules.AIReferenceResidual").fixture() end)
+	local conditionsReady=cx and cp==25 and ct==25 and rx and rp2==18 and rt2==18
 	local function capture(build,env,uuid)
 		local value=ctx.capture(build,env)
 		dependencies=dep.capture(env,ready)

@@ -228,6 +228,58 @@ class ReferenceDependencyTests(unittest.TestCase):
             with self.assertRaises(ProbeError):
                 validate_dependencies(*broken)
 
+    def test_residual_native_source_links(self):
+        args = self.fixture()
+        args[2].update(flasks=0, power=0, frenzy=0, endurance=0, rage=0)
+        types = ("Physical", "Fire", "Cold", "Lightning", "Chaos")
+        args[0]["treeDefence"] = {
+            "version": 1, "status": "partial", "uptime": "unverified", "fixturePassed": 24, "fixtureTotal": 24,
+            "nodes": [{"id": 2, "kind": "Notable", "ascendancy": "none", "granted": 1, "clusterSocket": 0,
+                       "mastery": 0, "tattoo": 0, "runegraft": 0, "conquered": 0},
+                      {"id": 3, "kind": "Socket", "ascendancy": "none", "granted": 0, "clusterSocket": 0,
+                       "mastery": 0, "tattoo": 0, "runegraft": 0, "conquered": 0}],
+            "jewels": [{"socket": 3, "itemId": 9, "kind": "unique"}],
+            "defence": [{"kind": "Life", "value": 100}],
+            "shifts": [{"mode": mode, "from": a, "to": b, "value": 100 if a == b else 0}
+                       for mode in ("hit", "dot") for a in types for b in types],
+            "modifiers": [
+                {"kind": "Life", "type": "BASE", "value": 10, "source": "derived_strength", "id": 0, "slot": ""},
+                {"kind": "DamageTakenWhenHit", "type": "MORE", "value": -20, "source": "configured_fortification", "id": 0, "slot": ""},
+                {"kind": "LifeRegenPercent", "type": "BASE", "value": 5, "source": "configured_ground", "id": 0, "slot": ""}],
+            "issues": []}
+        args[0]["conditions"] = {
+            "version": 1, "status": "partial", "uptime": "unverified", "fixturePassed": 25, "fixtureTotal": 25,
+            "auras": [{"skill": 1, "disabled": 0, "selfMerged": 1, "effect": 1.5, "disableFlag": 0, "enableFlag": 1}],
+            "reservation": [], "pools": [], "flasks": [], "conditions": [], "stats": [], "relationships": [],
+            "issues": ["reservation", "conditions"],
+            "sourceLinks": [
+                {"kind": "grant", "target": 2, "flag": "", "sources": [{"kind": "equipment", "id": 7, "slot": "Weapon 2"}], "unmatched": 0},
+                {"kind": "aura", "target": 1, "flag": "EnableSkill", "sources": [{"kind": "jewel", "id": 3, "slot": ""}], "unmatched": 0}]}
+        self.assertEqual(validate_dependencies(*args), args[0])
+        changes = (
+            lambda v: v["conditions"]["sourceLinks"].pop(),
+            lambda v: v["conditions"]["sourceLinks"][0].update(target=3),
+            lambda v: v["conditions"]["sourceLinks"][0].update(sources=[{"kind": "tree", "id": 2, "slot": ""}]),
+            lambda v: v["conditions"]["sourceLinks"][1].update(flag="DisableSkill"),
+            lambda v: v["conditions"]["sourceLinks"][1]["sources"][0].update(id=9),
+            lambda v: v["conditions"]["sourceLinks"][1].update(sources=[], unmatched=0),
+            lambda v: v["conditions"]["sourceLinks"][1].update(unmatched=True),
+            lambda v: v["conditions"]["sourceLinks"].append(v["conditions"]["sourceLinks"][0]),
+            lambda v: v["conditions"]["sourceLinks"][0]["sources"].append(v["conditions"]["sourceLinks"][0]["sources"][0]),
+            lambda v: v["conditions"]["sourceLinks"][1].update(raw="private"),
+            lambda v: v["treeDefence"]["modifiers"][0].update(kind="Armour"),
+            lambda v: v["treeDefence"]["modifiers"][1].update(type="INC"),
+            lambda v: v["treeDefence"]["modifiers"][2].update(id=3))
+        for i, change in enumerate(changes):
+            broken = copy.deepcopy(args)
+            change(broken[0])
+            with self.subTest(case=i), self.assertRaises(ProbeError):
+                validate_dependencies(*broken)
+        args[0]["conditions"]["sourceLinks"][1].update(sources=[], unmatched=1)
+        self.assertEqual(validate_dependencies(*args), args[0])
+        args[0]["conditions"].pop("sourceLinks")
+        self.assertEqual(validate_dependencies(*args), args[0])
+
     def test_socket_quality_attributed_to_effect(self):
         args = self.fixture()
         graph = args[0]["graph"]

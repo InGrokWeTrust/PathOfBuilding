@@ -165,7 +165,10 @@ function M.capture(build,env,graph)
                     local src=sources[source]
                     local id=type(source)=="string" and tonumber(source:match("^Tree:(%d+)$"))
                     if not src and id and treeIds[id] then src={source="tree",id=id,slot=""} end
-                    if source=="Base" then src={source="base",id=0,slot=""} end
+                    if source=="Base" then src={source="base",id=0,slot=""}
+                    elseif source=="Strength" and q.name=="Life" and q.type=="BASE" then src={source="derived_strength",id=0,slot=""}
+                    elseif source=="Fortification" and q.name=="DamageTakenWhenHit" and q.type=="MORE" then src={source="configured_fortification",id=0,slot=""}
+                    elseif source=="Consecrated Ground" and q.name=="LifeRegenPercent" and q.type=="BASE" then src={source="configured_ground",id=0,slot=""} end
                     src=src or {source="unattributed",id=0,slot=""}
                     assert(#v.modifiers<512)
                     v.modifiers[#v.modifiers+1]={kind=q.name,type=q.type,value=value,source=src.source,id=src.id,slot=src.slot}
@@ -224,6 +227,11 @@ function M.validate(v,g)
         elseif e.source=="tree" then if e.slot~="" or not nodes[e.id] then return false end
         elseif e.source=="jewel" then if e.slot~="" or not jewels[e.id] then return false end
         elseif e.source=="unattributed" or e.source=="base" then if e.slot~="" or e.id~=0 then return false end
+        elseif e.source=="derived_strength" or e.source=="configured_fortification" or e.source=="configured_ground" then
+            if e.slot~="" or e.id~=0 or not (
+                e.source=="derived_strength" and e.kind=="Life" and e.type=="BASE"
+                or e.source=="configured_fortification" and e.kind=="DamageTakenWhenHit" and e.type=="MORE"
+                or e.source=="configured_ground" and e.kind=="LifeRegenPercent" and e.type=="BASE") then return false end
         else return false end
     end
     return true

@@ -1483,6 +1483,11 @@ function calcs.initEnv(build, mode, override, specEnv)
 	mergeDB(env.modDB, env.itemModDB)
 
 	-- Add granted passives (e.g., amulet anoints or Putrid Seed passives)
+	local referenceOrdinaryNames
+	if override.aiReferenceDependencyCapture then
+		env.aiReferenceOrdinaryGrants=nil
+		referenceOrdinaryNames={}
+	end
 	if not accelerate.nodeAlloc then
 		for _, passive in pairs(tableConcat(env.modDB:List(nil, "GrantedPassive"), env.initialNodeModDB:List(nil, "GrantedPassive"))) do
 			local node = env.spec.tree.notableMap[passive] or env.spec.tree.ascendancyMap[passive]
@@ -1492,8 +1497,38 @@ function calcs.initEnv(build, mode, override, specEnv)
 				env.allocNodes[node.id] = specNode or node
 				env.grantedPassives[node.id] = true
 				env.extraRadiusNodeList[node.id] = nil
+				if referenceOrdinaryNames then
+					local names=referenceOrdinaryNames[node.id] or {}
+					names[passive]=true
+					referenceOrdinaryNames[node.id]=names
+				end
 			end
 		end
+	end
+	-- Observe the exact native LIST sources at the grant site, before merging
+	-- granted nodes. Diagnostic failure never changes the original grant.
+	if referenceOrdinaryNames then
+		local ok,rows=pcall(function()
+			local result={}
+			local mods={}
+			for _,db in ipairs({env.modDB,env.initialNodeModDB}) do
+				for _,entry in ipairs(db:Tabulate("LIST",nil,"GrantedPassive")) do
+					mods[#mods+1]=entry
+				end
+			end
+			for id,names in pairs(referenceOrdinaryNames) do
+				local sources={}
+				for _,entry in ipairs(mods) do
+					if names[entry.value] then
+						assert(#sources<256)
+						sources[#sources+1]=entry.mod and entry.mod.source or false
+					end
+				end
+				result[id]=sources
+			end
+			return result
+		end)
+		if ok then env.aiReferenceOrdinaryGrants=rows end
 	end
 
 	-- Add granted ascendancy node (e.g., Forbidden Flame/Flesh combo)
