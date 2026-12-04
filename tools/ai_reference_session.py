@@ -1,0 +1,111 @@
+"""Session-local reference calculation channel. Never uses the GitHub mailbox."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+
+from ai_reference_probe import MAX_REPORT, git, probe, read_xml, validate_report
+
+MAX_JOBS = 128
+
+
+def receipt(job, path, commit, calculate=probe):
+    """Bind the receipt to the exact local input; no path or XML in the result."""
+    failure = {"version": 1, "job": job, "status": "failed"}
+    try:
+        raw = read_xml(path)
+        result = calculate(path, commit)
+        if not isinstance(result, dict) or result.get("status") != "probe_ok":
+            return failure
+        if (result.get("sourceCommit") != commit or result.get("inputBytes") != len(raw)
+                or result.get("inputSHA256") != hashlib.sha256(raw).hexdigest()
+                or result.get("authoritativeTargets") is not False
+                or read_xml(path) != raw):
+            return failure
+        fields = {"version", "status", "mode", "level", "metrics"}
+        report = validate_report({key: result[key] for key in fields})
+        return {**report, "job": job, "sourceCommit": commit,
+                "inputBytes": len(raw), "inputSHA256": result["inputSHA256"],
+                "authoritativeTargets": False}
+    except Exception:
+        return failure
+
+
+class ReferenceSession:
+    """At most one sequential job at a time; a dedicated thread does not delay
+    normal mailbox polling. On normal close finish bounded work before updating.
+    """
+    def __init__(self, root, checkout):
+        self.root = Path(root)
+        self.checkout = Path(checkout)
+        self.temp = None
+        self.directory = None
+        self.commit = None
+        self.thread = None
+        self.stop = threading.Event()
+
+    def __enter__(self):
+        try:
+            commit = git(self.checkout, "rev-parse", "HEAD").decode("ascii").strip()
+            if not re.fullmatch(r"[0-9a-f]{40}", commit):
+                return self
+            self.temp = tempfile.TemporaryDirectory(prefix="reference-session-", dir=self.root)
+            self.directory = Path(self.temp.name)
+            self.commit = commit
+            self.thread = threading.Thread(target=self.run, name="reference-calculator", daemon=False)
+            self.thread.start()
+        except Exception:
+            self.close()
+        return self
+
+    def environment(self):
+        env = dict(os.environ)
+        for name in ("POB_AI_REFERENCE_DIR", "POB_AI_REFERENCE_COMMIT"):
+            env.pop(name, None)
+        if self.directory is not None and self.commit:
+            env["POB_AI_REFERENCE_DIR"] = self.directory.as_posix()
+            env["POB_AI_REFERENCE_COMMIT"] = self.commit
+        return env
+
+    def run(self):
+        for job in range(1, MAX_JOBS + 1):
+            path = self.directory / f"job-{job}.xml"
+            while not self.stop.is_set() and not path.is_file():
+                self.stop.wait(0.25)
+            if self.stop.is_set():
+                return
+            result = receipt(job, path, self.commit)
+            try:
+                encoded = json.dumps(result, allow_nan=False, separators=(",", ":"))
+                if len(encoded.encode("utf-8")) > MAX_REPORT:
+                    raise ValueError("receipt_size")
+                draft = self.directory / f"result-{job}.tmp"
+                final = self.directory / f"result-{job}.json"
+                with draft.open("x", encoding="utf-8") as handle:
+                    handle.write(encoded)
+                if final.exists():
+                    raise ValueError("duplicate_receipt")
+                draft.rename(final)
+                path.unlink()
+            except (OSError, ValueError):
+                return
+
+    def close(self):
+        self.stop.set()
+        if self.thread is not None and self.thread.is_alive():
+            self.thread.join()
+        self.thread = None
+        self.directory = None
+        self.commit = None
+        if self.temp is not None:
+            try:
+                self.temp.cleanup()
+            except OSError:
+                pass
+            self.temp = None
+
+    def __exit__(self, *_):
+        self.close()

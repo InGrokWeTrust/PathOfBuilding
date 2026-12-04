@@ -12,15 +12,16 @@ from ai_trade_mailbox import BridgeError, acquire_mailbox_lock, cycle
 from ai_bridge_health import HealthReporter, mailbox_state, error_state
 from ai_pob_update import update_after_close
 from ai_polling import AdaptivePolling, wait_for_cycle
+from ai_reference_session import ReferenceSession
 
 
 def run_session(root, pob_root, args, logger):
     exe = pob_root / "runtime" / "Path{space}of{space}Building.exe"
     if not exe.is_file():
         raise BridgeError("Custom Path of Building executable not found.")
-    with acquire_mailbox_lock(root):
+    with acquire_mailbox_lock(root), ReferenceSession(root, pob_root) as reference:
         process = subprocess.Popen(
-            [str(exe)], cwd=str(pob_root),
+            [str(exe)], cwd=str(pob_root), env=reference.environment(),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         logger.info("PoB and quiet mailbox started.")
@@ -61,6 +62,7 @@ def run_session(root, pob_root, args, logger):
                     delay = polling.delay(state, failures, time.monotonic())
                 wait_for_cycle(process, root, state, failures, delay)
         finally:
+            reference.close()  # Finish any bounded local job before source updates.
             logger.info("Quiet mailbox session ended.")
             # Apply source updates only after a normal exit, under the mailbox lock.
             # The next launch imports the new modules; no in-place hot reload.

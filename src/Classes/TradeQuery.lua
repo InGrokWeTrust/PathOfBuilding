@@ -6029,6 +6029,9 @@ end
 function TradeQueryClass:AIReferenceAction(build,action,path)
 	local old=self.aiReplicationReference
 	self.aiReplicationReference=nil
+	self.aiReplicationReferenceJob=nil
+	self.aiReplicationProbeState=nil
+	self.aiReplicationProbeMetrics=nil
 	self.aiReplicationReferenceState="unavailable"
 	if self.itemsTab.build~=build or build.buildFlag or self.aiBridgeBusy
 		or not build.calcsTab or not build.calcsTab.mainOutput
@@ -6059,10 +6062,53 @@ function TradeQueryClass:AIReferenceAction(build,action,path)
 	self.aiReplicationReferenceState=action=="capture" and "captured" or "verified"
 	return self.aiReplicationReferenceState
 end
+-- The import action already performed guarded exact-byte verification.
+-- Recheck after the isolated calculation before displaying diagnostic metrics.
+function TradeQueryClass:AIStartReferenceCalculation(build)
+	if self.itemsTab.build~=build or self.aiReplicationReferenceState~="verified"
+		or not self.aiReplicationReference then return "unavailable" end
+	local channel=require("Modules.AIReferenceChannel")
+	local ok,job,state=pcall(channel.submit,self.aiReplicationReference)
+	self.aiReplicationReferenceJob=ok and job or nil
+	self.aiReplicationProbeState=ok and state or "failed"
+	self.aiReplicationProbeMetrics=nil
+	return self.aiReplicationProbeState
+end
+function TradeQueryClass:AIReferenceCalculationView(build)
+	local job=self.aiReplicationReferenceJob
+	if job then
+		local ok,state,metrics=pcall(require("Modules.AIReferenceChannel").poll,job)
+		if not ok then state="failed" end
+		if state=="calculated" then
+			if build.buildFlag or self.aiBridgeBusy or not build.calcsTab or not build.calcsTab.mainOutput
+				or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext
+					and self.tradeQueryGenerator.calcContext.co) then return "calculating" end
+			local ref=require("Modules.AIReferenceReplication")
+			local saved=self.aiReplicationReference
+			local current,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+				return ref.verify(saved,build.dbFileName,liveTargetVersion,treeVersions)
+			end,self.AIProgressionPreservationSnapshot)
+			if current and audit and audit.categories==7 and audit.unchanged==1 and ref.identity(saved,current) then
+				self.aiReplicationProbeMetrics=metrics
+			else
+				state="changed"
+				self.aiReplicationReference=nil
+				self.aiReplicationReferenceState="changed"
+			end
+			self.aiReplicationReferenceJob=nil
+		elseif state~="calculating" and state~="timeout" then
+			self.aiReplicationReferenceJob=nil
+		end
+		self.aiReplicationProbeState=state
+	end
+	return self.aiReplicationProbeState or "not_started",self.aiReplicationProbeMetrics
+end
 function TradeQueryClass:AIGetReferenceView(build)
 	if self.itemsTab.build~=build then return {state="unavailable"} end
+	local probeState,probeMetrics=self:AIReferenceCalculationView(build)
 	local saved=self.aiReplicationReference
-	local v={state=self.aiReplicationReferenceState or "not_captured",targets="native_evaluator_required"}
+	local v={state=self.aiReplicationReferenceState or "not_captured",targets="context_required",
+		probeState=probeState,probeMetrics=probeMetrics}
 	if saved then
 		v.level=saved.meta.level; v.bytes=saved.meta.bytes; v.categories=7
 		v.treeVersion=saved.meta.treeVersion; v.targetVersion=saved.meta.targetVersion

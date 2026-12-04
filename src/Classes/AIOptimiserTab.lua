@@ -1120,7 +1120,10 @@ function AIOptimiserTabClass:ReferenceAction(action)
 			-- Future native evaluators must repeat this immediately before use.
 			local verified,why=pcall(trade.AIReferenceAction,trade,self.build,"verify",self.controls.reference_path.buf)
 			self.referenceNotice=verified and why or "unavailable"
-			if verified and why=="verified" then self.referenceImportedPath=self.controls.reference_path.buf end
+			if verified and why=="verified" then
+				self.referenceImportedPath=self.controls.reference_path.buf
+				pcall(trade.AIStartReferenceCalculation,trade,self.build)
+			end
 		end
 	elseif action=="verify" and (not ok or result~="verified") then
 		self.referenceImportedPath=nil
@@ -1142,6 +1145,7 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 		preservation="Preservation failed; reference discarded.",identity="No matching reference.",unavailable="Reference action unavailable."}
 	local draft=self.controls.reference_path.buf
 	local state=referenceLoadState(v,draft,self.referenceImportedPath,self.referenceNotice)
+	if v.state=="changed" and self.referenceImportedPath==draft then state="failed" end
 	local loaded=state=="loaded" or state=="verified"
 	local labels={loaded="XML file loaded",verified="XML file loaded",selected="XML file selected - not loaded",
 		empty="No XML file loaded",failed="XML file not loaded - import failed",unavailable="XML file not loaded - unavailable"}
@@ -1177,16 +1181,23 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 		detail=state=="verified" and "Automatically verified at import; session only." or "Reference captured in this session; not the active build."
 	elseif state=="selected" then detail="Click Import XML to load the selected reference."
 	elseif state=="empty" then detail="Browse or enter an XML path to begin."
-	else detail=messages[self.referenceNotice or v.state] or "Reference action unavailable." end
+	else detail=messages[v.state=="changed" and v.state or self.referenceNotice or v.state] or "Reference action unavailable." end
 	drawWrapped(x,y+170,width,detail)
 	drawRow(x,y+218,width,"Windows / fallback checks",number(self.referenceWindowsFixture.passed).."/10 | "..number(self.referenceBrowserFixture.passed).."/16")
 	drawRow(x,y+238,width,"Reference checks",number(f.passed).."/"..number(f.total))
 	drawRow(x,y+258,width,"Level / XML bytes",loaded and (number(v.level).." / "..number(v.bytes)) or "Unknown")
 	drawRow(x,y+278,width,"Preservation (last action)",loaded and "7/7" or "Not established")
-	drawRow(x,y+298,width,"Damage target","Awaiting native evaluation")
-	drawRow(x,y+318,width,"EHP target","Awaiting native evaluation")
-	drawRow(x,y+338,width,"Target budget / league","Not supplied")
-	drawWrapped(x,y+366,width,"Isolated native evaluator not connected. Saved XML stats are not performance evidence. No trade, export or optimisation dispatched.")
+	local calc=loaded and v.probeState or "not_started"
+	local metrics=loaded and calc=="calculated" and v.probeMetrics
+	local calcLabels={not_started="Awaiting import",calculating="Calculating (isolated)",calculated="Completed - diagnostic",
+		busy="Previous job busy; re-import later",unavailable="Calculator unavailable; use PoB AI Quiet",
+		failed="Failed; re-import to retry",changed="Source changed; re-import",timeout="Timed out; restart if unresolved"}
+	drawRow(x,y+298,width,"Native calculation",calcLabels[calc] or "Unavailable")
+	drawRow(x,y+318,width,"Reference DPS (diagnostic)",metrics and string.format("%.2f",metrics.dps) or "Pending")
+	drawRow(x,y+338,width,"Reference EHP (diagnostic)",metrics and string.format("%.2f",metrics.ehp) or "Pending")
+	drawRow(x,y+358,width,"Physical / chaos max hit",metrics and (string.format("%.0f / %.0f",metrics.physical,metrics.chaos)) or "Pending")
+	drawRow(x,y+378,width,"Target budget / league","Not supplied")
+	drawWrapped(x,y+402,width,"Native diagnostics only. Matched calculation context required before setting targets.")
 end
 function AIOptimiserTabClass:GetRecoveryView()
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery

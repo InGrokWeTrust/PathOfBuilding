@@ -1,0 +1,96 @@
+-- Session-local exact-byte handoff to the quiet launcher's isolated calculator.
+-- No remote mailbox, trade API, source path, or authoritative target publication.
+local M={}
+local maxJobs,maxXML,maxReport=128,8*1024*1024,16384
+local pending,sequence=nil,0
+local function finite(v) return type(v)=="number" and v==v and math.abs(v)<math.huge end
+local function digest(v,n) return type(v)=="string" and #v==n and not v:find("[^0-9a-f]") end
+local function session()
+	local root=os.getenv("LOCALAPPDATA")
+	local dir=os.getenv("POB_AI_REFERENCE_DIR")
+	local commit=os.getenv("POB_AI_REFERENCE_COMMIT")
+	if not root or not dir or not digest(commit,40) then return nil end
+	root=root:gsub("\\","/"):gsub("/+$","").."/PoBTradeBridge/"
+	dir=dir:gsub("\\","/")
+	if dir:sub(1,#root):lower()~=root:lower() or not dir:sub(#root+1):match("^reference%-session%-[%w_%-]+$") then return nil end
+	return dir.."/",commit
+end
+local keys={"CombinedDPS","TotalEHP","PhysicalMaximumHitTaken","ChaosMaximumHitTaken",
+	"Life","LifeUnreserved","Mana","ManaUnreserved","AIAssessmentPreservation","AIAssessmentReferenceMet",
+	"AIResourceSkillCount","AIResourceCalculatedCount","AttributeRequirementsMet","MainSkillManaAffordable",
+	"AIGemRequirementsMet","AIGemSocketsMet","AIGemSupportsMet","AIGemActiveSkillsMet","AIGemTriggersMet",
+	"AIGemMainSkillMet","AIGemItemsMet","AIGemResourceActivationMet","AIGemResourceReservationMet",
+	"AIGemResourceStatus","AIProgressionPointCeilingMet"}
+function M.validate(value,job)
+	if type(value)~="table" or value.version~=1 or value.job~=job.id or value.status~="probe_ok"
+		or value.sourceCommit~=job.commit or value.inputBytes~=job.bytes or value.inputSHA256~=job.hash
+		or value.level~=job.level or value.mode~="EFFECTIVE" or value.authoritativeTargets~=false then return nil end
+	local stats=value.metrics
+	if type(stats)~="table" then return nil end
+	local count=0
+	for _ in pairs(stats) do count=count+1 end
+	if count~=#keys then return nil end
+	for _,key in ipairs(keys) do if not finite(stats[key]) then return nil end end
+	if stats.CombinedDPS<=0 or stats.TotalEHP<=0 or stats.AIAssessmentPreservation~=7
+		or stats.AIAssessmentReferenceMet~=1 then return nil end
+	for _,key in ipairs({"PhysicalMaximumHitTaken","ChaosMaximumHitTaken","Life","LifeUnreserved","Mana","ManaUnreserved"}) do
+		if stats[key]<0 then return nil end
+	end
+	-- Diagnostic only. Do not promote to the reference target contract.
+	return {dps=stats.CombinedDPS,ehp=stats.TotalEHP,physical=stats.PhysicalMaximumHitTaken,
+		chaos=stats.ChaosMaximumHitTaken,mode=value.mode}
+end
+local function reap()
+	if not pending then return end
+	local job=pending
+	local now=GetTime()
+	if job.nextPoll and now<job.nextPoll then return end
+	job.nextPoll=now+1000
+	local f=io.open(job.dir.."result-"..job.id..".json","rb")
+	if not f then return end
+	local ok,raw=pcall(f.read,f,maxReport+1)
+	f:close()
+	pending=nil
+	job.state="failed"
+	if not ok or type(raw)~="string" or #raw>maxReport then return end
+	local decoded,value,pos,err=pcall(require("dkjson").decode,raw)
+	if not decoded or err or type(value)~="table" or (pos and raw:sub(pos):find("%S")) then return end
+	job.metrics=M.validate(value,job)
+	if job.metrics then job.state="calculated" end
+end
+function M.submit(snapshot)
+	reap()
+	if pending then return nil,"busy" end
+	local dir,commit=session()
+	if not dir or sequence>=maxJobs then return nil,"unavailable" end
+	if type(snapshot)~="table" or type(snapshot.raw)~="string" or #snapshot.raw<1 or #snapshot.raw>maxXML
+		or type(snapshot.meta)~="table" or snapshot.meta.bytes~=#snapshot.raw then return nil,"failed" end
+	local ok,hash=pcall(function() return require("sha2").sha256(snapshot.raw) end)
+	if not ok or not digest(hash,64) then return nil,"failed" end
+	local id=sequence+1
+	local draft,final=dir.."job-"..id..".tmp",dir.."job-"..id..".xml"
+	-- Fixed names in a fresh private session directory. Only publish complete bytes.
+	local check=io.open(final,"rb")
+	if check then check:close();return nil,"failed" end
+	local f=io.open(draft,"wb")
+	if not f then return nil,"failed" end
+	local wrote,res=pcall(f.write,f,snapshot.raw)
+	local closed,closeResult=pcall(f.close,f)
+	if not wrote or not res or not closed or not closeResult or not os.rename(draft,final) then
+		os.remove(draft)
+		return nil,"failed"
+	end
+	sequence=id
+	pending={id=id,dir=dir,commit=commit,bytes=#snapshot.raw,hash=hash,level=snapshot.meta.level,state="calculating",
+		started=GetTime()}
+	return pending,"calculating"
+end
+function M.poll(job)
+	if type(job)~="table" then return "unavailable" end
+	reap()
+	if job.state=="calculating" and GetTime()-job.started>900000 then
+		return "timeout"
+	end
+	return job.state,job.metrics
+end
+return M
