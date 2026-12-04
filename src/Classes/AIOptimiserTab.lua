@@ -1039,23 +1039,23 @@ function AIOptimiserTabClass:ReferenceBrowse()
 		local row=controls.entries:GetSelValue()
 		return row and row.path and row or nil
 	end
-	controls.directory=new("EditControl"):EditControl({"TOPLEFT"},{20,48,446,workspaceFieldHeight},"",nil,"%c",4096)
-	controls.go=workspaceButton({"TOPLEFT"},{476,45,96,26},"Go",function() reload(controls.directory.buf) end)
-	controls.up=workspaceButton({"TOPLEFT"},{20,86,110,26},"Up",function()
+	controls.directory=new("EditControl"):EditControl({"TOPLEFT",nil,"TOPLEFT"},{20,48,446,workspaceFieldHeight},"",nil,"%c",4096)
+	controls.go=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{476,45,96,26},"Go",function() reload(controls.directory.buf) end)
+	controls.up=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{20,86,110,26},"Up",function()
 		local parent=browser.parent(controls.directory.buf)
 		if parent then reload(parent) end
 	end)
 	controls.up.enabled=function() return browser.parent(controls.directory.buf)~=nil end
-	controls.builds=workspaceButton({"TOPLEFT"},{140,86,140,26},"PoB Builds",function() reload(main.buildPath) end)
-	controls.entries=new("DropDownControl"):DropDownControl({"TOPLEFT"},{20,126,552,workspaceFieldHeight},
+	controls.builds=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{140,86,140,26},"PoB Builds",function() reload(main.buildPath) end)
+	controls.entries=new("DropDownControl"):DropDownControl({"TOPLEFT",nil,"TOPLEFT"},{20,126,552,workspaceFieldHeight},
 		{{label="No entries"}},function() end)
 	controls.entries.enabled=function() return current~=nil and browser.directory(controls.directory.buf)==current.directory end
-	controls.notice=new("LabelControl"):LabelControl({"TOPLEFT"},{20,164,0,16},function()
+	controls.notice=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,164,0,16},function()
 		if current and browser.directory(controls.directory.buf)~=current.directory then return "Click Go to list the entered folder." end
 		return notice or "Folder listing unavailable."
 	end)
-	controls.help=new("LabelControl"):LabelControl({"TOPLEFT"},{20,22,0,16},"Choose a saved XML file; selection does not import it.")
-	controls.choose=workspaceButton({"TOPLEFT"},{20,202,164,26},function()
+	controls.help=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,22,0,16},"Choose a saved XML file; selection does not import it.")
+	controls.choose=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{20,202,164,26},function()
 		local row=selected()
 		return row and row.folder and "Open folder" or "Select XML"
 	end,function()
@@ -1066,7 +1066,7 @@ function AIOptimiserTabClass:ReferenceBrowse()
 		main:ClosePopup()
 	end)
 	controls.choose.enabled=function() return selected()~=nil end
-	controls.cancel=workspaceButton({"TOPLEFT"},{194,202,112,26},"Cancel",function() main:ClosePopup() end)
+	controls.cancel=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{194,202,112,26},"Cancel",function() main:ClosePopup() end)
 	-- Start at the configured Builds directory, never load or inspect a file.
 	controls.directory:SetText(type(main.buildPath)=="string" and main.buildPath or "")
 	reload(controls.directory.buf)
