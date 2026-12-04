@@ -6021,13 +6021,35 @@ function TradeQueryClass:AIRecoveryAction(build,action)
 		or not build.calcsTab or not build.calcsTab.mainOutput
 		or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext
 			and self.tradeQueryGenerator.calcContext.co) then return "unavailable" end
-	if action~="capture" and action~="compare" then return "unavailable" end
+	if action~="capture" and action~="compare" and action~="backup" and action~="verify_backup" then return "unavailable" end
 	local recovery=require("Modules.AIRecoverySnapshot")
 	local old=self.aiRecoverySnapshot
 	if action=="capture" and old then return "already_captured" end
-	if action=="compare" and (not old or old.path~=build.dbFileName) then return "identity" end
+	if (action=="compare" or action=="backup") and (not old or old.path~=build.dbFileName) then return "identity" end
+	local backupAction=action=="backup" or action=="verify_backup"
+	if backupAction then self.aiRecoveryBackupCheck=nil end
 	local failure
 	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+		if backupAction then
+			local root=os.getenv("LOCALAPPDATA")
+			if not root or root=="" then failure="backup_io"; return nil,99 end
+			local backup=require("Modules.AIRecoveryBackup")
+			local dir=root.."/PoBTradeBridge/"
+			local verified,why
+			if action=="backup" then
+				local saved,readWhy=recovery.read(build.dbFileName)
+				if not saved then failure=readWhy; return nil,99 end
+				if recovery.compare(old,build.dbFileName,saved)~="identical" then failure="source_changed"; return nil,99 end
+				verified,why=backup.store(dir,old)
+			else
+				verified,why=backup.load(dir,build.dbFileName)
+			end
+			if not verified then failure=why; return nil,99 end
+			local current=recovery.read(build.dbFileName)
+			local match=current and recovery.compare(verified,build.dbFileName,current) or "unknown"
+			return {path=verified.path,level=verified.meta.level,bytes=verified.meta.bytes,
+				capturedAt=verified.capturedAt,match=match}
+		end
 		local saved,why=recovery.read(build.dbFileName)
 		if not saved then failure=why; return nil,99 end
 		if action=="capture" then return saved end
@@ -6037,10 +6059,15 @@ function TradeQueryClass:AIRecoveryAction(build,action)
 	end,self.AIProgressionPreservationSnapshot)
 	if not result or not audit or audit.categories~=7 or audit.unchanged~=1 then
 		if not audit or audit.categories~=7 or audit.unchanged~=1 then
-			self.aiRecoverySnapshot=nil; self.aiRecoveryCheck=nil
+			self.aiRecoverySnapshot=nil; self.aiRecoveryCheck=nil; self.aiRecoveryBackupCheck=nil
 			return "preservation"
 		end
 		return failure or "unavailable"
+	end
+	if backupAction then
+		self.aiRecoveryBackupCheck={state="backup_verified",path=result.path,level=result.level,bytes=result.bytes,
+			capturedAt=result.capturedAt,match=result.match,at=os.time(),categories=7}
+		return "backup_verified"
 	end
 	if action=="capture" then
 		self.aiRecoverySnapshot=result
@@ -6054,11 +6081,21 @@ end
 function TradeQueryClass:AIGetRecoveryView(build)
 	if self.itemsTab.build~=build then return {state="unavailable"} end
 	local snapshot=self.aiRecoverySnapshot
-	if not snapshot then return {state="not_captured"} end
-	if snapshot.path~=build.dbFileName then return {state="identity"} end
-	local check=self.aiRecoveryCheck
-	return {state=check.state,level=snapshot.meta.level,bytes=snapshot.meta.bytes,
-		sections=snapshot.meta.sections,at=check.at,categories=check.categories}
+	local view={state="not_captured"}
+	if snapshot then
+		if snapshot.path~=build.dbFileName then view.state="identity"
+		else
+			local check=self.aiRecoveryCheck
+			view={state=check.state,level=snapshot.meta.level,bytes=snapshot.meta.bytes,
+				sections=snapshot.meta.sections,at=check.at,categories=check.categories}
+		end
+	end
+	local backup=self.aiRecoveryBackupCheck
+	if backup and backup.path==build.dbFileName then
+		view.backup={state=backup.state,level=backup.level,bytes=backup.bytes,match=backup.match,
+			at=backup.at,capturedAt=backup.capturedAt,categories=backup.categories}
+	end
+	return view
 end
 
 function TradeQueryClass:AIGetWorkflowView(build)

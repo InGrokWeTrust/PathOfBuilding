@@ -1,4 +1,4 @@
--- Local, session-only saved-file evidence. Never serialise the live build,
+-- Local saved-file evidence; captured snapshots remain session-only. Never serialise the live build,
 -- invoke loaders, save, export, dispatch, or restore from this module.
 local M={}
 local limit=8*1024*1024
