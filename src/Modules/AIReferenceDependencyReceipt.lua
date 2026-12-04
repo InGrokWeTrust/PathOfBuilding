@@ -80,7 +80,8 @@ function M.associate(target,evidence)
     if not hash(original,64) then return nil end
     local value=M.finish(evidence.dependencies,evidence.stats,evidence.context,evidence.mechanics,evidence.resources)
     return {version=1,sourceCommit=target.sourceCommit,inputSHA256=target.inputSHA256,
-        referenceInputSHA256=original,inventory=clone(value)}
+        referenceInputSHA256=original,inventory=clone(value),
+        reconciliation=value.status=="captured" and require("Modules.AIReferenceReconciliation").build(value) or nil}
 end
 function M.summary(target)
     local a=target and target.dependencyEvidence
@@ -98,6 +99,7 @@ function M.summary(target)
     s.expansion=require("Modules.AIReferenceScaling").summary(v.expansion)
     s.treeDefence=require("Modules.AIReferenceTreeDefence").summary(v.treeDefence)
     s.conditions=require("Modules.AIReferenceConditions").summary(v.conditions,v.treeDefence)
+    s.reconciliation=require("Modules.AIReferenceReconciliation").summary(a.reconciliation)
     return s
 end
 function M.fixture()

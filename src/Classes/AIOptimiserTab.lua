@@ -1365,6 +1365,20 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 			end
 		end
 		if v.targets=="approved" and v.dependencies and v.dependencies.status=="partial" then
+			local q=v.dependencies.reconciliation
+			local rows={{label="Unified graph (configured only)",detail=q and q.status=="partial" and (number(q.entities).." entities / "..number(q.edges).." evidence links") or "Unavailable"}}
+			if q and q.status=="partial" then
+				rows[#rows+1]={label="Unresolved links / conflicts / gaps",detail=number(q.unknown).." / "..number(q.conflicts).." / "..number(q.gaps)}
+				rows[#rows+1]={label="Reconciled / applied mana / provisional",detail=number(q.reconciledMana).." / "..number(q.appliedMana).." / "..number(q.provisional)}
+				rows[#rows+1]={label="Unattributed / evaluated modifier rows",detail=number(q.unattributedRows).." / "..number(q.observedRows)}
+			end
+			for _,row in ipairs(rows) do
+				if self.height<680+extra*20 then break end
+				drawRow(x,y+538+extra*20,width,row.label,row.detail)
+				extra=extra+1
+			end
+		end
+		if v.targets=="approved" and v.dependencies and v.dependencies.status=="partial" then
 			local s=v.dependencies.expansion
 			if self.height>=680+extra*20 then
 				drawRow(x,y+538+extra*20,width,"Strength / native modifier evidence",s and s.status=="partial" and (number(s.strength).." / "..number(s.scaling)) or ("Unavailable ("..(s and s.reason or "not_captured")..")"))
