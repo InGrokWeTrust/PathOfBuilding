@@ -6025,6 +6025,65 @@ local function bridgeRecoveryDirty(build)
 	end
 	return not not build.treeTab.searchFlag
 end
+function TradeQueryClass:AIRecoveryCopyAction(build,action)
+	local approval=self.aiRecoveryPreview
+	-- Consume approval on every copy action, including rejected attempts.
+	self.aiRecoveryPreview=nil
+	self.aiRecoveryCopyCheck=nil
+	if action~="publish" and action~="verify" then return "unavailable" end
+	if self.itemsTab.build~=build or build.buildFlag or self.aiBridgeBusy
+		or not build.calcsTab or not build.calcsTab.mainOutput
+		or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext
+			and self.tradeQueryGenerator.calcContext.co) then return "unavailable" end
+	local copy=require("Modules.AIRecoveryCopy")
+	local snapshot=require("Modules.AIRecoverySnapshot")
+	local backup=require("Modules.AIRecoveryBackup")
+	local root=os.getenv("LOCALAPPDATA")
+	if not root or root=="" then return "backup_io" end
+	local dir=root.."/PoBTradeBridge/"
+	local failure
+	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+		local current,why=snapshot.read(build.dbFileName)
+		if not current then failure=why; return nil,99 end
+		local saved,bwhy=backup.load(dir,build.dbFileName)
+		if not saved then failure=bwhy; return nil,99 end
+		local verified,err
+		if action=="publish" then
+			local plan,planWhy=copy.authorize(approval,current,saved,build.outputRevision,os.time(),bridgeRecoveryDirty(build))
+			if not plan then failure=planWhy; return nil,99 end
+			verified,err=copy.publish(dir,plan,function()
+				local c=snapshot.read(build.dbFileName)
+				local b=backup.load(dir,build.dbFileName)
+				return copy.authorize(approval,c,b,build.outputRevision,os.time(),bridgeRecoveryDirty(build))~=nil
+			end)
+		else
+			verified,err=copy.verify(dir,saved)
+		end
+		if not verified then failure=err; return nil,99 end
+		local after=snapshot.read(build.dbFileName)
+		local afterBackup=backup.load(dir,build.dbFileName)
+		if not after or not afterBackup or after.raw~=current.raw or after.path~=current.path
+			or afterBackup.raw~=saved.raw or afterBackup.capturedAt~=saved.capturedAt then
+			failure="copy_source_changed"; return nil,99
+		end
+		verified.path=current.path
+		verified.level=saved.meta.level
+		verified.sourceMatch=current.raw==saved.raw
+		return verified
+	end,self.AIProgressionPreservationSnapshot)
+	if not audit or audit.categories~=7 or audit.unchanged~=1 then return "preservation" end
+	if not result then return failure or "unavailable" end
+	self.aiRecoveryCopyCheck={path=result.path,name=result.name,bytes=result.bytes,level=result.level,
+		sourceMatch=result.sourceMatch,at=os.time(),categories=7}
+	return "copy_verified"
+end
+function TradeQueryClass:AIGetRecoveryCopyView(build)
+	local c=self.aiRecoveryCopyCheck
+	if self.itemsTab.build~=build or not c or c.path~=build.dbFileName then return {state="not_verified"} end
+	return {state="copy_verified",name=c.name,bytes=c.bytes,level=c.level,sourceMatch=c.sourceMatch,
+		age=math.max(0,os.time()-c.at),categories=c.categories}
+end
+
 function TradeQueryClass:AIRecoveryPreviewAction(build,action)
 	local old=self.aiRecoveryPreview
 	-- Every failed action/cancellation revokes the session acknowledgement.
