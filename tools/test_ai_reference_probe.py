@@ -31,6 +31,16 @@ class ReferenceProbeTests(unittest.TestCase):
             with self.assertRaises(ProbeError):
                 validate_report(report)
 
+    def test_reference_socket_diagnostics(self):
+        report = self.valid()
+        report["resources"] = {"AIRefSocketBodyArmourStatus": 0, "AIRefSocketBodyArmourNeedG": 3,
+                               "AIRefSocketBodyArmourHaveG": 1, "AIRefSocketBodyArmourFrom": 1,
+                               "AIRefSocketBodyArmourTo": 2, "AIReferenceConfiguredResourceStatus": 1}
+        self.assertEqual(validate_report(report)["resources"]["AIRefSocketBodyArmourTo"], 2)
+        report["resources"]["AIRefSocketUnknownSlotStatus"] = 1
+        with self.assertRaises(ProbeError):
+            validate_report(report)
+
     def test_melee_resource_evidence(self):
         report = self.valid()
         row = {"skill": "Fixture melee attack", "main": 1, "activation": 1, "manaReason": 2,

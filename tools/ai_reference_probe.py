@@ -161,6 +161,18 @@ def validate_context(value):
 RESOURCE_DIAGNOSTICS = frozenset(["ManaCost","ManaCostPayablePool","ManaUnreserved","ManaPerSecondCost","LifeCost","LifeUnreserved","ESCost","RageCost","SoulCost","AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin","AIGemResourceLifeBurstMargin","AIGemResourceUnsupportedCosts","AIGemResourceUnaffordableSkills","AIResourceManaComplete","AIResourceLifeComplete"])
 
 
+# Only fixed slot identifiers and bounded numeric evidence may cross the local receipt.
+RESOURCE_DIAGNOSTICS = RESOURCE_DIAGNOSTICS | frozenset([
+    "AIManaOneUseEach", "AIManaSumNativeRates", "AILifeOneUseEach", "AILifeSumNativeRates",
+    "AIReferenceConfiguredResourceStatus", "AIReferenceResourceFixturePassed", "AIReferenceSocketFixturePassed",
+    "AIReferenceSocketUnassigned", "AIReferenceSocketOtherSlots", "AIReferenceRequiredManaCost",
+    "AIReferenceRequiredManaRate", "AIReferenceEligibleManaCost", "AIReferenceEligibleManaRate",
+]) | frozenset("AIRefSocket" + slot + field
+    for slot in ("Weapon1", "Weapon2", "BodyArmour", "Helmet", "Gloves", "Boots", "Ring1", "Ring2", "Ring3", "Amulet", "Belt")
+    for field in ("Status", "Capacity", "Links", "Colours", "NeedR", "NeedG", "NeedB", "NeedW",
+                  "HaveR", "HaveG", "HaveB", "HaveW", "From", "To"))
+
+
 def validate_resources(value):
     if not isinstance(value, dict) or not set(value).issubset(RESOURCE_DIAGNOSTICS):
         raise ProbeError("report_schema")

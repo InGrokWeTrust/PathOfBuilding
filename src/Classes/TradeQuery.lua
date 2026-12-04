@@ -1475,6 +1475,41 @@ end
 -- Compatibility evidence for a completed detached calculation. Compare
 -- physical gem instances, not effect names: superseded supports are unused.
 -- 1 = established, 0 = incompatible, -1 = not established.
+-- Reference-only slot diagnostics; use the same native socket matcher as ranking.
+local function bridgeReferenceSocketDiagnostics(build,native,resources)
+	local diagnostics=require("Modules.AIReferenceDiagnostics")
+	local bySlot,unassigned=bridgeSocketGroups(build,native.skillGroups)
+	local known={}
+	resources.AIReferenceSocketUnassigned=unassigned
+	resources.AIReferenceSocketOtherSlots=0
+	for _,slot in ipairs(diagnostics.slots) do
+		known[slot[2]]=true
+		if bySlot[slot[2]] then
+			local row=diagnostics.socket(bySlot[slot[2]],native.effectiveItems[slot[2]],bridgeSocketFit)
+			for key,value in pairs(row) do resources["AIRefSocket"..slot[1]..key]=value end
+		end
+	end
+	for slot in pairs(bySlot) do
+		if not known[slot] then resources.AIReferenceSocketOtherSlots=resources.AIReferenceSocketOtherSlots+1 end
+	end
+	-- Native matcher regression, including verified one-recolour suggestions.
+	local n=0
+	local function check(ok) assert(ok,"reference socket diagnostic fixture failed");n=n+1 end
+	local item={sockets={{color="R",group=1},{color="R",group=1},{color="B",group=1},{color="G",group=1},{color="R",group=1},{color="W",group=1}}}
+	local groups={{"R","R","B","G","G","G"}}
+	local row=diagnostics.socket(groups,item,bridgeSocketFit)
+	check(row.Status==0 and row.Capacity==1 and row.Links==1 and row.Colours==0)
+	check(row.NeedG==3 and row.HaveG==1 and row.HaveW==1 and row.HaveR==3)
+	check(row.From==1 and row.To==2 and item.sockets[1].color=="R")
+	row=diagnostics.socket({{"R","B"}},{sockets={{color="R",group=1},{color="B",group=2}}},bridgeSocketFit)
+	check(row.Links==0 and row.From==0 and row.To==0)
+	row=diagnostics.socket({{"R","B"}},{sockets={{color="W",group=1},{color="B",group=1}}},bridgeSocketFit)
+	check(row.Status==1 and row.From==0)
+	row=diagnostics.socket({{"R"}},nil,bridgeSocketFit)
+	check(row.Status==-1 and row.From==0)
+	resources.AIReferenceSocketFixturePassed=n
+end
+
 local function bridgeGemCompatibility(build, output, native, reference)
 	local result = {requirementsMet = -1, attributesMet = -1, socketsMet = -1,
 		supportsMet = -1, activeSkillsMet = -1, triggersMet = -1,
@@ -6525,6 +6560,19 @@ function TradeQueryClass:RunAIBuildAssessment(build,request,report,captureRefere
 				if v==nil then v=bridgeRecoveryNumber(out[key]) end
 				if v~=nil then referenceResources[key]=v end
 			end
+			local diagnostics=require("Modules.AIReferenceDiagnostics")
+			for _,key in ipairs({"AIManaOneUseEach","AIManaSumNativeRates","AILifeOneUseEach","AILifeSumNativeRates"}) do
+				referenceResources[key]=bridgeRecoveryNumber(source[key])
+			end
+			referenceResources.AIReferenceResourceFixturePassed=diagnostics.fixture()
+			assert(referenceResources.AIReferenceResourceFixturePassed==13,"configured resource fixture count")
+			bridgeReferenceSocketDiagnostics(build,native,referenceResources)
+			local status,required,rate,eligible,eligibleRate=diagnostics.combined(source,referenceResources,referenceMechanics)
+			referenceResources.AIReferenceConfiguredResourceStatus=status
+			referenceResources.AIReferenceRequiredManaCost=required
+			referenceResources.AIReferenceRequiredManaRate=rate
+			referenceResources.AIReferenceEligibleManaCost=eligible
+			referenceResources.AIReferenceEligibleManaRate=eligibleRate
 		end
 		local used,asc,secondary=build.spec:CountAllocNodes()
 		local points=progression.points(build.characterLevel,used,asc,secondary,build:GetAIPassivePointCeiling(),

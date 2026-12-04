@@ -1275,25 +1275,55 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 			drawRow(x,y+478,width,"Resource mechanic checks / eligible attacks",evidence.." / "..number(exceptions))
 		end
 		if self.height>=640 then
-			drawRow(x,y+498,width,"All-skill activation / nominal stress",gate(metrics.activationGate).." / "..gate(metrics.resourceGate))
+			drawRow(x,y+498,width,"Activation / nominal / mechanic-aware stress",gate(metrics.activationGate).." / "..gate(metrics.resourceGate).." / "..gate(r and r.AIReferenceConfiguredResourceStatus))
 		end
 		if self.height>=660 then
 			drawRow(x,y+518,width,"Required / exception-eligible nominal mana/s",
 				ratesKnown and string.format("%.2f / %.2f",required,optional) or "Unknown")
 		end
-		if self.height>=680 then
-			drawRow(x,y+538,width,"Sustained / burst uptime","Not validated")
+		local diagnostics=require("Modules.AIReferenceDiagnostics")
+		local socketRows={}
+		for _,slot in ipairs(diagnostics.slots) do
+			local prefix="AIRefSocket"..slot[1]
+			local function v(k) return r and r[prefix..k] end
+			if v("Status")~=nil and v("Status")~=1 then
+				local detail=v("Capacity")==0 and "Capacity" or v("Links")==0 and "Links" or v("Colours")==0 and "Colours" or "Unknown"
+				local have,need={},{}
+				for _,colour in ipairs(diagnostics.colours) do
+					have[#have+1]=number(v("Have"..colour))..colour
+					need[#need+1]=number(v("Need"..colour))..colour
+				end
+				local from,to=diagnostics.colours[v("From") or 0],diagnostics.colours[v("To") or 0]
+				local repair=from and to and ("; "..from.." -> "..to) or ""
+				socketRows[#socketRows+1]={label=slot[2].." "..detail,detail=table.concat(have," ").." / "..table.concat(need," ")..repair}
+			end
+		end
+		if r and (r.AIReferenceSocketUnassigned or 0)>0 then
+			socketRows[#socketRows+1]={label="Unassigned gem groups",detail=number(r.AIReferenceSocketUnassigned)}
+		end
+		if r and (r.AIReferenceSocketOtherSlots or 0)>0 then
+			socketRows[#socketRows+1]={label="Other socket slots",detail="Not projected: "..number(r.AIReferenceSocketOtherSlots)}
+		end
+		local extra=0
+		for _,row in ipairs(socketRows) do
+			if self.height<680+extra*20 then break end
+			drawRow(x,y+538+extra*20,width,row.label,row.detail)
+			extra=extra+1
+		end
+		if self.height>=680+extra*20 then
+			drawRow(x,y+538+extra*20,width,"Sustained / burst uptime","Not validated")
+			extra=extra+1
 		end
 		-- Prioritise unresolved skill activations in the visible area. All native
 		-- rows are retained in the bounded private session receipt.
 		for i,row in ipairs(blocked) do
-			if self.height<680+i*20 or i>8 then break end
+			if self.height<680+(extra+i-1)*20 or i>8 then break end
 			local skill=row.skill:gsub("%^","?")
 			if #skill>32 then skill=skill:sub(1,29).."..." end
 			local detail=row.manaReason==0 and "Mana deficit" or row.unsupported==1 and "Unsupported costs"
 				or (row.LifeCost and row.LifeUnreserved and row.LifeCost>0 and row.LifeCost>=row.LifeUnreserved) and "Life deficit"
 				or "Activation unresolved"
-			drawRow(x,y+538+i*20,width,skill,detail)
+			drawRow(x,y+538+(extra+i-1)*20,width,skill,detail)
 		end
 	end
 	if ready then

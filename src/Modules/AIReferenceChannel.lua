@@ -100,6 +100,7 @@ function M.validate(value,job)
 	local captured=context(value.context)
 	local allowed={}
 	for _,key in ipairs({"ManaCost","ManaCostPayablePool","ManaUnreserved","ManaPerSecondCost","LifeCost","LifeUnreserved","ESCost","RageCost","SoulCost","AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin","AIGemResourceLifeBurstMargin","AIGemResourceUnsupportedCosts","AIGemResourceUnaffordableSkills","AIResourceManaComplete","AIResourceLifeComplete"}) do allowed[key]=true end
+	require("Modules.AIReferenceDiagnostics").addAllowedKeys(allowed)
 	local resources={}
 	if type(value.resources)~="table" then return nil end
 	for key,v in pairs(value.resources) do

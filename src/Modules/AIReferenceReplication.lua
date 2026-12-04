@@ -147,7 +147,19 @@ function M.configuredTargets(snapshot,current,evidence,commit)
 		or #c.assumptions<1 or #c.assumptions>65536 then return nil,"context" end
 	local s=evidence.stats
 	if type(s)~="table" or s.AIAssessmentPreservation~=7 or s.AIAssessmentReferenceMet~=1 then return nil,"assessment" end
-	for _,key in ipairs(gates) do if s[key]~=1 then return nil,key end end
+	for _,key in ipairs(gates) do
+		if s[key]~=1 then
+			-- Keep the nominal gate for every other path; only configured
+			-- local targets may use independently verified zero-mandatory-mana evidence.
+			local r=evidence.resources
+			if key~="AIGemResourceStatus" or type(r)~="table"
+				or r.AIReferenceConfiguredResourceStatus~=1 or r.AIReferenceResourceFixturePassed~=13
+				or r.AIReferenceSocketFixturePassed~=6
+				or require("Modules.AIReferenceDiagnostics").combined(s,r,evidence.mechanics)~=1 then
+				return nil,key
+			end
+		end
+	end
 	if not integer(s.AIResourceSkillCount) or s.AIResourceCalculatedCount~=s.AIResourceSkillCount then return nil,"coverage" end
 	for _,key in ipairs({"CombinedDPS","TotalEHP"}) do
 		if not finite(s[key]) or s[key]<=0 then return nil,"metric" end
