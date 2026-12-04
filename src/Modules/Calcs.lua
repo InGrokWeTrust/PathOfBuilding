@@ -607,7 +607,7 @@ local function aiPassiveOutput(build, override, captureReservation, captureRefer
 		if not applied() then return nil end
 		env.triggerSourceCache = {}
 		phase = 53
-		if captureReservation then env.aiReservationCapture = {} end
+		if captureReservation or captureReferenceContext then env.aiReservationCapture = {} end
 		if calcs.perform(env) == false then return nil end
 		local reservation = env.aiReservationCapture
 		phase = 54

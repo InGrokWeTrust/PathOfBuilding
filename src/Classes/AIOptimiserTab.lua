@@ -1401,6 +1401,22 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 				extra=extra+1
 			end
 		end
+		if v.targets=="approved" and v.dependencies and v.dependencies.status=="partial" then
+			local c=v.dependencies.conditions
+			local rows={{label="Conditional mechanic inventory",detail=c and c.status=="partial" and "Partial; uptime unverified" or ("Unavailable ("..(c and c.reason or "not_captured")..")")}}
+			if c and c.status=="partial" then
+				rows[#rows+1]={label="Aura skills / self merge / disabled",detail=number(c.auras).." / "..number(c.merged).." / "..number(c.disabled)}
+				rows[#rows+1]={label="Reserving skills / active conditions",detail=number(c.reserving).." / "..number(c.conditions)}
+				rows[#rows+1]={label="Configured flasks / evaluated factors",detail=number(c.flasks).." / "..number(c.evaluated)}
+				rows[#rows+1]={label="Forbidden pair / cluster / conquest links",detail=number(c.pairs).." / "..number(c.cluster).." / "..number(c.conquest)}
+				rows[#rows+1]={label="Unlinked conquest nodes / diagnostics",detail=number(c.unlinkedConquest).." / "..(c.issues~="" and c.issues or "No section failures")}
+			end
+			for _,row in ipairs(rows) do
+				if self.height<680+extra*20 then break end
+				drawRow(x,y+538+extra*20,width,row.label,row.detail)
+				extra=extra+1
+			end
+		end
 		-- Show individual candidate results when vertical space permits.
 		for _,row in ipairs(n and n.results or {}) do
 			if self.height<680+extra*20 then break end

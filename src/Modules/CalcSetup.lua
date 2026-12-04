@@ -1498,6 +1498,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 
 	-- Add granted ascendancy node (e.g., Forbidden Flame/Flesh combo)
 	local matchedName = { }
+	if override.aiReferenceDependencyCapture then env.aiReferenceGrantedPairs={} end
 	for _, ascTbl in pairs(env.modDB:List(nil, "GrantedAscendancyNode")) do
 		local name = ascTbl.name
 		if matchedName[name] and matchedName[name].side ~= ascTbl.side and matchedName[name].matched == false then
@@ -1507,6 +1508,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 				if env.itemModDB.conditions["ForbiddenFlesh"] == env.spec.curClassName and env.itemModDB.conditions["ForbiddenFlame"] == env.spec.curClassName then
 					env.allocNodes[node.id] = node
 					env.grantedPassives[node.id] = true
+					if override.aiReferenceDependencyCapture then env.aiReferenceGrantedPairs[node.id]=name end
 				end
 			end
 		else

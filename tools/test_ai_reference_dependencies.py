@@ -18,7 +18,8 @@ class ReferenceDependencyTests(unittest.TestCase):
                             "value": 73, "position": 0, "group": 0, "pool": 46}]}
         return ({"version": 1, "status": "captured", "fixturePassed": 34, "fixtureTotal": 34, "graph": graph,
                  "expansion": {"version": 1, "status": "unavailable", "reason": "not_captured"},
-                 "treeDefence": {"version": 1, "status": "unavailable", "reason": "not_captured"}},
+                 "treeDefence": {"version": 1, "status": "unavailable", "reason": "not_captured"},
+                 "conditions": {"version": 1, "status": "unavailable", "reason": "not_captured"}},
                 {"AIResourceSkillCount": 1, "AIResourceCalculatedCount": 1},
                 {"status": "captured", "skill": "Fixture", "part": 1},
                 {"complete": 1, "rows": [{"main": 1, "skill": "Fixture", "manaException": 1,
@@ -145,6 +146,30 @@ class ReferenceDependencyTests(unittest.TestCase):
         value["shifts"] = []
         value["issues"] = ["shifts"]
         self.assertEqual(validate_dependencies(*args), args[0])
+
+    def test_conditional_inventory(self):
+        args = self.fixture()
+        args[2].update(flasks=1, power=0, frenzy=0, endurance=0, rage=0)
+        value = {"version": 1, "status": "partial", "uptime": "unverified", "fixturePassed": 25, "fixtureTotal": 25,
+                 "auras": [{"skill": 1, "disabled": 0, "selfMerged": 1, "effect": 1.5, "disableFlag": 0, "enableFlag": 1}],
+                 "reservation": [], "pools": [], "flasks": [{"slot": 1, "itemId": 9, "evaluated": 1, "factor": 1.2,
+                    "duration": 4, "chargesMax": 60, "chargesUsed": 20}], "conditions": [], "stats": [], "relationships": [],
+                 "issues": ["reservation", "conditions"]}
+        args[0]["conditions"] = value
+        self.assertEqual(validate_dependencies(*args), args[0])
+        for change in (lambda v: v.update(uptime="sustained"),
+                       lambda v: v["auras"][0].update(disabled=1),
+                       lambda v: v["auras"][0].update(effect=float("nan")),
+                       lambda v: v["flasks"][0].update(slot=6),
+                       lambda v: v["flasks"][0].update(evaluated=True),
+                       lambda v: v["flasks"][0].update(raw="private"),
+                       lambda v: v.update(issues=["private"]),
+                       lambda v: v.update(issues=["flasks", "reservation", "conditions"]),
+                       lambda v: v.update(issues=["reservation"])):
+            broken = copy.deepcopy(args)
+            change(broken[0]["conditions"])
+            with self.assertRaises(ProbeError):
+                validate_dependencies(*broken)
 
     def test_socket_quality_attributed_to_effect(self):
         args = self.fixture()

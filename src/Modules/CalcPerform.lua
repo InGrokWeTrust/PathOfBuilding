@@ -1717,6 +1717,7 @@ function calcs.perform(env, skipEHP)
 		return out
 	end
 
+	if env.override and env.override.aiReferenceDependencyCapture then env.aiReferenceFlaskFactor={} end
 	local function mergeFlasks(flasks, onlyRecovery, checkNonRecoveryFlasksForMinions)
 		local flaskBuffs = { }
 		local haveFlask = { }
@@ -1751,6 +1752,7 @@ function calcs.perform(env, skipEHP)
 			end
 			local effectMod = 1 + (flaskEffectInc) / 100
 			local effectModNonPlayer = 1 + (flaskEffectIncNonPlayer) / 100
+			if env.aiReferenceFlaskFactor and not onlyMinion and env.flasks[item] then env.aiReferenceFlaskFactor[item]=effectMod end
 
 			-- Life and Mana flasks are not Utility flasks, so their effects are kept when Utility flasks are disabled
 			local isUtilityFlask = not (item.base.flask.life or item.base.flask.mana)
@@ -2399,6 +2401,7 @@ function calcs.perform(env, skipEHP)
 	end
 
 	local appliedCombustion = false
+	if env.override and env.override.aiReferenceDependencyCapture then env.aiReferenceAuraSelf={} end
 	local warcryList = { }
 	for _, activeSkill in ipairs(env.player.activeSkillList) do
 		local skillModList = activeSkill.skillModList
@@ -2562,6 +2565,7 @@ function calcs.perform(env, skipEHP)
 						local mult = (1 + inc / 100) * more
 						if modDB:Flag(nil, "AlliesAurasCannotAffectSelf") or not allyBuffs["Aura"] or not allyBuffs["Aura"][buff.name] or allyBuffs["Aura"][buff.name].effectMult / 100 <= mult then
 							activeSkill.buffSkill = true
+							if env.aiReferenceAuraSelf then env.aiReferenceAuraSelf[activeSkill]=mult end
 							modDB.conditions["AffectedByAura"] = true
 							if buff.name:sub(1,4) == "Vaal" then
 								modDB.conditions["AffectedBy"..buff.name:sub(6):gsub(" ","")] = true

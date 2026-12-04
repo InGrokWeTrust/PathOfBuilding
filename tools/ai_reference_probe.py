@@ -238,6 +238,105 @@ def validate_mechanics(value, metrics):
     return value
 
 
+def validate_conditions(value, graph, tree, context):
+    """Configured native observations, never a sustain or contribution claim."""
+    def require(ok):
+        if not ok:
+            raise ProbeError("report_schema")
+    def fields(v, names):
+        return isinstance(v, dict) and set(v) == set(names.split())
+    def integer(v, lo, hi):
+        return type(v) is int and lo <= v <= hi
+    def num(v):
+        return type(v) in (int, float) and -1e12 < v < 1e12
+    def array(v, cap):
+        return isinstance(v, list) and len(v) <= cap
+    require(isinstance(value, dict) and integer(value.get("version"), 1, 1))
+    if value.get("status") == "unavailable":
+        require(fields(value, "version status reason") and value["reason"] in
+                ("fixture", "context", "capture", "validation", "not_captured"))
+        return
+    caps = {"auras": 24, "reservation": 48, "pools": 2, "flasks": 5, "conditions": 18, "stats": 14, "relationships": 512}
+    require(fields(value, "version status uptime fixturePassed fixtureTotal auras reservation pools flasks conditions stats relationships issues")
+            and value["status"] == "partial" and value["uptime"] == "unverified"
+            and integer(value["fixturePassed"], 25, 25) and integer(value["fixtureTotal"], 25, 25)
+            and all(array(value[k], cap) for k, cap in caps.items()) and array(value["issues"], 5))
+    sections = ("auras", "reservation", "flasks", "conditions", "relationships")
+    require(all(isinstance(k, str) and k in sections and not value[k] for k in value["issues"])
+            and len(set(value["issues"])) == len(value["issues"]))
+    failed = set(value["issues"])
+    require(len(value["pools"]) == (0 if "reservation" in failed else 2)
+            and ("conditions" not in failed or not value["stats"])
+            and len(value["conditions"]) == (0 if "conditions" in failed else 18)
+            and ("flasks" in failed or len(value["flasks"]) == context["flasks"]))
+    seen = set()
+    for e in value["auras"]:
+        require(fields(e, "skill disabled selfMerged effect disableFlag enableFlag")
+                and integer(e["skill"], 1, len(graph["skills"])) and e["skill"] not in seen
+                and all(integer(e[k], 0, 1) for k in ("disabled", "selfMerged", "disableFlag", "enableFlag"))
+                and num(e["effect"]) and e["effect"] >= 0 and (e["selfMerged"] or e["effect"] == 0)
+                and not (e["disabled"] and e["selfMerged"])
+                and bool(e["disabled"]) == (graph["skills"][e["skill"] - 1]["state"] == "disabled"))
+        seen.add(e["skill"])
+    seen = set()
+    for e in value["reservation"]:
+        require(fields(e, "skill pool baseFlat basePercent reservedFlat reservedPercent efficiency efficiencyMore supportMultiplier")
+                and integer(e["skill"], 1, len(graph["skills"])) and e["pool"] in ("Mana", "Life")
+                and all(num(e[k]) for k in ("baseFlat", "basePercent", "reservedFlat", "reservedPercent", "efficiency", "efficiencyMore", "supportMultiplier")))
+        key = (e["skill"], e["pool"])
+        require(key not in seen)
+        seen.add(key)
+    require(all(((i, "Mana") in seen) == ((i, "Life") in seen) for i in range(1, len(graph["skills"]) + 1)))
+    seen = set()
+    for e in value["pools"]:
+        require(fields(e, "pool max raw reserved unreserved") and e["pool"] in ("Mana", "Life") and e["pool"] not in seen
+                and all(num(e[k]) for k in ("max", "raw", "reserved", "unreserved")) and e["max"] >= 0
+                and (e["max"] == 0 or (e["reserved"] == min(e["raw"], e["max"]) and e["unreserved"] == e["max"] - e["raw"])))
+        seen.add(e["pool"])
+    seen = set()
+    for e in value["flasks"]:
+        require(fields(e, "slot itemId evaluated factor duration chargesMax chargesUsed") and integer(e["slot"], 1, 5)
+                and e["slot"] not in seen and integer(e["itemId"], 1, 1000000) and integer(e["evaluated"], 0, 1)
+                and num(e["factor"]) and (e["evaluated"] or e["factor"] == 0)
+                and all(num(e[k]) and e[k] >= 0 for k in ("duration", "chargesMax", "chargesUsed")))
+        seen.add(e["slot"])
+    player = ("Onslaught", "Fortified", "OnConsecratedGround", "Stationary", "Moving", "HaveTailwind", "Elusive", "ArcaneSurge",
+              "AffectedByPurityofFire", "AffectedByArcticArmour", "HaveMaximumRage")
+    enemy = ("Shocked", "Withered", "OnConsecratedGround", "Chilled", "Ignited", "Intimidated", "Unnerved")
+    allowed = {("player", k) for k in player} | {("enemy", k) for k in enemy}
+    seen = set()
+    for e in value["conditions"]:
+        require(fields(e, "actor kind active") and isinstance(e["actor"], str) and isinstance(e["kind"], str)
+                and integer(e["active"], 0, 1))
+        key = (e["actor"], e["kind"])
+        require(key in allowed and key not in seen)
+        seen.add(key)
+    stats = ("PowerCharges", "FrenzyCharges", "EnduranceCharges", "Rage", "MaximumRage", "PowerChargesMin", "FrenzyChargesMin",
+             "EnduranceChargesMin", "PowerChargesMax", "FrenzyChargesMax", "EnduranceChargesMax", "FortificationStacks", "MaximumFortification", "CurrentShock")
+    seen = {}
+    for e in value["stats"]:
+        require(fields(e, "kind value") and isinstance(e["kind"], str) and e["kind"] in stats and e["kind"] not in seen and num(e["value"]))
+        seen[e["kind"]] = e["value"]
+    if "conditions" not in failed:
+        require(all(seen.get(k, 0) == context[c] for k, c in
+                    (("PowerCharges", "power"), ("FrenzyCharges", "frenzy"), ("EnduranceCharges", "endurance"), ("Rage", "rage"))))
+    nodes = {n["id"]: n for n in tree.get("nodes", [])}
+    jewels = {j["socket"]: j for j in tree.get("jewels", [])}
+    seen = set()
+    for e in value["relationships"]:
+        require(fields(e, "kind node socket partner") and integer(e["node"], 1, 1000000000)
+                and integer(e["socket"], 1, 1000000000) and integer(e["partner"], 0, 1000000000)
+                and e["node"] in nodes and e["socket"] in jewels)
+        n, j = nodes[e["node"]], jewels[e["socket"]]
+        require((e["kind"] == "cluster_parent" and n["clusterSocket"] == e["socket"] and j["kind"] == "cluster" and e["partner"] == 0)
+                or (e["kind"] == "conquest_identity" and n["conquered"] == 1 and j["kind"] == "timeless_or_abyss_conquest" and e["partner"] == 0)
+                or (e["kind"] == "forbidden_pair" and n["granted"] == 1 and n["ascendancy"] != "none"
+                    and e["partner"] in jewels and e["partner"] != e["socket"] and j["kind"] == "unique" and jewels[e["partner"]]["kind"] == "unique"))
+        key = (e["kind"], e["node"])
+        require(key not in seen)
+        seen.add(key)
+
+
 def validate_tree_defence(value, graph):
     """Strict bounded inventory, not causal contribution or a viability gate."""
     def require(ok):
@@ -454,7 +553,7 @@ def validate_dependencies(value, metrics, context, mechanics, resources):
         require(fields(value, "version status reason") and value["reason"] in
                 ("fixture", "capture", "validation", "reconciliation", "not_captured"))
         return value
-    require(fields(value, "version status fixturePassed fixtureTotal graph expansion treeDefence") and value["status"] == "captured"
+    require(fields(value, "version status fixturePassed fixtureTotal graph expansion treeDefence conditions") and value["status"] == "captured"
             and integer(value["fixturePassed"], 34, 34) and integer(value["fixtureTotal"], 34, 34))
     g = value["graph"]
     require(fields(g, "version coverage uptime items skills edges") and integer(g["version"], 1, 1)
@@ -520,6 +619,7 @@ def validate_dependencies(value, metrics, context, mechanics, resources):
                     and e["role"] == "unknown")
     validate_scaling(value["expansion"], g, mechanics)
     validate_tree_defence(value["treeDefence"], g)
+    validate_conditions(value["conditions"], g, value["treeDefence"], context)
     return value
 
 
