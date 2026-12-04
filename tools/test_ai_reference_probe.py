@@ -1,10 +1,12 @@
 """Offline contract tests; no native runtime or reference file required."""
 import math
+import gzip
+import zlib
 import tempfile
 import unittest
 from pathlib import Path
 
-from ai_reference_probe import METRICS, ProbeError, read_xml, validate_report
+from ai_reference_probe import METRICS, ProbeError, inflate_bytes, read_xml, validate_report
 
 
 class ReferenceProbeTests(unittest.TestCase):
@@ -46,6 +48,22 @@ class ReferenceProbeTests(unittest.TestCase):
         report["phase"] = "arbitrary"
         with self.assertRaises(ProbeError):
             validate_report(report)
+
+    def test_inflate_zlib_and_gzip_exact(self):
+        raw = bytes(range(256)) * 50
+        for encoded in (zlib.compress(raw), gzip.compress(raw)):
+            self.assertEqual(inflate_bytes(encoded), raw)
+
+    def test_inflate_bounded(self):
+        with self.assertRaises(ProbeError):
+            inflate_bytes(zlib.compress(b"x" * 1024), limit=1023)
+        self.assertEqual(inflate_bytes(zlib.compress(b"x" * 1024), limit=1024), b"x" * 1024)
+
+    def test_inflate_invalid_or_incomplete(self):
+        encoded = zlib.compress(b"native jewel table")
+        for bad in (b"", b"not compressed", encoded[:-1], encoded + b"extra"):
+            with self.assertRaises(ProbeError):
+                inflate_bytes(bad)
 
     def test_xml_dtd_denied(self):
         with tempfile.TemporaryDirectory() as root:

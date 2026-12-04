@@ -18,10 +18,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zlib
 
 MAX_XML = 8 * 1024 * 1024
 MAX_ARCHIVE = 2 * 1024 * 1024 * 1024
 MAX_REPORT = 16384
+MAX_COMPRESSED = 64 * 1024 * 1024
+MAX_INFLATED = 512 * 1024 * 1024
 METRICS = frozenset("""CombinedDPS TotalEHP PhysicalMaximumHitTaken ChaosMaximumHitTaken
 Life LifeUnreserved Mana ManaUnreserved AIAssessmentPreservation AIAssessmentReferenceMet
 AIResourceSkillCount AIResourceCalculatedCount AttributeRequirementsMet MainSkillManaAffordable
@@ -34,6 +37,22 @@ PHASES = {"bootstrap", "engine_init", "input", "load", "assessment",
 
 class ProbeError(Exception):
     pass
+
+
+def inflate_bytes(data, limit=MAX_INFLATED):
+    """Match PoB Inflate's zlib/gzip contract; reject incomplete or excess data."""
+    if not isinstance(data, bytes) or not 0 < len(data) <= MAX_COMPRESSED:
+        raise ProbeError("compressed_size")
+    try:
+        decoder = zlib.decompressobj(zlib.MAX_WBITS | 32)
+        output = decoder.decompress(data, limit + 1)
+        if len(output) > limit or decoder.unconsumed_tail:
+            raise ProbeError("inflated_size")
+        if not decoder.eof or decoder.unused_data:
+            raise ProbeError("compressed_stream")
+        return output
+    except zlib.error:
+        raise ProbeError("compressed_stream") from None
 
 
 def read_xml(path):
@@ -162,6 +181,29 @@ def lua_worker():
         load = bind("luaL_loadfile", integer, ptr, ctypes.c_char_p)
         call = bind("lua_pcall", integer, ptr, integer, integer, integer)
         string = bind("lua_tolstring", ptr, ptr, integer, ctypes.POINTER(ctypes.c_size_t))
+        luatype = bind("lua_type", integer, ptr, integer)
+        pushnil = bind("lua_pushnil", None, ptr)
+        callback_type = ctypes.CFUNCTYPE(integer, ptr)
+        pushcallback = bind("lua_pushcclosure", None, ptr, callback_type, integer)
+
+        @callback_type
+        def inflate(state):
+            # A callback must never raise across the C boundary. Returning nil
+            # makes the Lua wrapper fail closed, without publishing partial data.
+            try:
+                if luatype(state, 1) != 4:
+                    raise ProbeError("compressed_type")
+                length = ctypes.c_size_t()
+                data = string(state, 1, ctypes.byref(length))
+                if not data or not 0 < length.value <= MAX_COMPRESSED:
+                    raise ProbeError("compressed_size")
+                decoded = inflate_bytes(ctypes.string_at(data, length.value))
+                push(state, decoded, len(decoded))
+                return 1
+            except Exception:
+                pushnil(state)
+                return 1
+
         state = new()
         if not state:
             raise ProbeError("runtime_state")
@@ -170,6 +212,8 @@ def lua_worker():
             marker = b"reference-probe-v1"
             push(state, marker, len(marker))
             setfield(state, -10002, b"AI_REFERENCE_ISOLATED_WORKER")
+            pushcallback(state, inflate, 0)
+            setfield(state, -10002, b"AI_REFERENCE_INFLATE")
             if load(state, b"Modules/AIReferenceWorker.lua") or call(state, 0, 1, 0):
                 raise ProbeError("lua_execution")
             length = ctypes.c_size_t()

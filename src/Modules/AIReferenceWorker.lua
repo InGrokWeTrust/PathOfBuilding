@@ -22,8 +22,14 @@ local function run()
 	function GetUserPath() return "../private" end
 	function GetWorkDir() return "." end
 	function GetTime() return math.floor(os.clock()*1000) end
-	-- Never silently use dummy compression results.
-	function Inflate() error("compression unavailable") end
+	-- Use the isolated host's bounded zlib/gzip decompression. Native jewel
+	-- loaders still interpret the exact decompressed lookup-table bytes.
+	local inflate=assert(AI_REFERENCE_INFLATE,"isolated inflate unavailable")
+	function Inflate(raw)
+		local decoded=inflate(raw)
+		assert(type(decoded)=="string","isolated inflate failed")
+		return decoded
+	end
 	function Deflate() error("compression unavailable") end
 	function LaunchSubScript() return nil end
 	function SpawnProcess() error("process disabled") end
@@ -58,6 +64,9 @@ local function run()
 	main.disableDevAutoSave=true
 	main.allowTreeDownload=false
 	assert(main.userPath and main.userPath:match("^%.%./private/"))
+	-- User paths have already been established. Subsequent source asset
+	-- reads (including compressed jewel tables) must resolve in copied src.
+	function GetScriptPath() return "." end
 	launch:OnFrame()
 	assert(not launch.promptMsg and #main.popups==0)
 	phase="input"
