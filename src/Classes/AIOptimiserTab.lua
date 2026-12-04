@@ -1353,6 +1353,17 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 			drawRow(x,y+538+extra*20,width,"Sustained / burst uptime","Not validated")
 			extra=extra+1
 		end
+		-- Only approved reference evidence, never the original invalid preview.
+		if v.targets=="approved" and self.height>=680+extra*20 then
+			local d=v.dependencies
+			local detail=d and d.status=="partial" and ("Partial: "..number(d.items).." items / "..number(d.skills).." skills") or "Unavailable"
+			drawRow(x,y+538+extra*20,width,"Approved dependency inventory",detail)
+			extra=extra+1
+			if d and d.status=="partial" and self.height>=680+extra*20 then
+				drawRow(x,y+538+extra*20,width,"Applied mana / socket | unresolved",number(d.mana).." / "..number(d.socket).." | "..number(d.unresolved))
+				extra=extra+1
+			end
+		end
 		-- Show individual candidate results when vertical space permits.
 		for _,row in ipairs(n and n.results or {}) do
 			if self.height<680+extra*20 then break end

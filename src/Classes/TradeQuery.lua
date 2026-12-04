@@ -6284,6 +6284,13 @@ function TradeQueryClass:AIApproveReferenceTargets(build,path)
 			target,code=ref.configuredTargets(saved,current,self.aiReplicationProbeMetrics,os.getenv("POB_AI_REFERENCE_COMMIT"))
 		end
 		if not target then failure=code;return nil,99 end
+		-- The inventory belongs to the exact candidate being explicitly approved,
+		-- not to the original preview or the active character. Diagnostic only.
+		local evidence=target.normalisation and self.aiReplicationNormalisationMetrics or self.aiReplicationProbeMetrics
+		local ok,association=pcall(function()
+			return require("Modules.AIReferenceDependencyReceipt").associate(target,evidence)
+		end)
+		if ok then target.dependencyEvidence=association end
 		return target
 	end,self.AIProgressionPreservationSnapshot)
 	if not audit or audit.categories~=7 or audit.unchanged~=1 then
@@ -6323,6 +6330,13 @@ function TradeQueryClass:AIGetReferenceView(build)
 		v.normalisation.dps=m.dps;v.normalisation.ehp=m.ehp
 		v.normalisation.preservation=m.stats.AIAssessmentPreservation
 		v.normalisation.sockets=m.stats.AIGemSocketsMet
+	end
+	-- Only an approved session target may expose the bounded dependency summary.
+	if v.targets=="approved" and self.aiReplicationTargets then
+		local ok,summary=pcall(function()
+			return require("Modules.AIReferenceDependencyReceipt").summary(self.aiReplicationTargets)
+		end)
+		v.dependencies=ok and summary or {status="unavailable"}
 	end
 	-- UI gets the display projection only, not the canonical record or receipt.
 	if probeMetrics then

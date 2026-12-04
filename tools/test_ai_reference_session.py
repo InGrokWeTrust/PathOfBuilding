@@ -21,6 +21,7 @@ class ReferenceSessionTests(unittest.TestCase):
             value = {"version": 1, "status": "probe_ok", "level": 78, "mode": "EFFECTIVE",
                      "metrics": metrics, "context": {"version": 1, "status": "unavailable"}, "resources": {},
                      "mechanics": {"version": 1, "complete": 0, "rows": [], "fixturePassed": 45, "fixtureTotal": 45},
+                     "dependencies": {"version": 1, "status": "unavailable", "reason": "not_captured"},
                      "sourceCommit": commit, "inputBytes": len(raw),
                      "inputSHA256": hashlib.sha256(raw).hexdigest(), "authoritativeTargets": False}
             result = receipt(1, p, commit, lambda *_: value)
@@ -30,6 +31,9 @@ class ReferenceSessionTests(unittest.TestCase):
             self.assertNotIn("path", result)
             self.assertNotIn("raw", result)
             self.assertEqual(result["mechanics"], value["mechanics"])
+            self.assertEqual(result["dependencies"], value["dependencies"])
+            self.assertEqual(receipt(1, p, commit, lambda *_: dict(value, dependencies={"raw": 1}))["phase"], "report_schema")
+            self.assertEqual(receipt(1, p, commit, lambda *_: {k: v for k, v in value.items() if k != "dependencies"})["phase"], "report_schema")
             self.assertEqual(receipt(1, p, commit, lambda *_: dict(value, mechanics={"raw": 1}))["phase"], "report_schema")
             for key, invalid in [("sourceCommit", "b"*40), ("inputSHA256", "0"*64),
                                  ("inputBytes", 1), ("authoritativeTargets", True)]:

@@ -111,8 +111,18 @@ local function run()
 	local np,nt=require("Modules.AIResourceMechanics").nativeFixture()
 	assert(np==17 and nt==17,"native resource integration fixture failed")
 	mp,mt=mp+np,mt+nt
+	local dep=require("Modules.AIReferenceDependencyReceipt")
+	local fixtureOK,dp,dt=pcall(function() return require("Modules.AIReferenceDependencies").fixture() end)
+	local receiptOK,rp,rt=pcall(dep.fixture)
+	local ready=fixtureOK and dp==34 and dt==34 and receiptOK and rp==16 and rt==16
+	local dependencies=dep.unavailable(ready and "not_captured" or "fixture")
+	local function capture(build,env)
+		local value=ctx.capture(build,env)
+		dependencies=dep.capture(env,ready)
+		return value
+	end
 	trade:RunAIBuildAssessment(build,{id="reference-probe",expectedLevel=meta.level},report,
-		passed==total and ctx.capture or nil)
+		passed==total and capture or nil)
 	local stats=assert(report.baseline)
 	assert(stats.AIAssessmentPreservation==7 and stats.AIAssessmentReferenceMet==1)
 	local keys={"CombinedDPS","TotalEHP","PhysicalMaximumHitTaken","ChaosMaximumHitTaken",
@@ -133,8 +143,10 @@ local function run()
 	local context=report.referenceContext or {version=1,status="unavailable"}
 	local mechanics=report.referenceMechanics or {version=1,complete=0,rows={}}
 	mechanics.fixturePassed,mechanics.fixtureTotal=mp,mt
+	local resources=report.referenceResources or {}
+	dependencies=dep.finish(dependencies,metrics,context,mechanics,resources)
 	return {version=1,status="probe_ok",mode="EFFECTIVE",level=meta.level,metrics=metrics,context=context,
-		resources=report.referenceResources or {},mechanics=mechanics}
+		resources=resources,mechanics=mechanics,dependencies=dependencies}
 end
 local ok,result=pcall(run)
 if not ok then

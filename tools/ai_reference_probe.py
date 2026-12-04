@@ -238,6 +238,93 @@ def validate_mechanics(value, metrics):
     return value
 
 
+def validate_dependencies(value, metrics, context, mechanics, resources):
+    """Strict, bounded, private diagnostic graph; partial is never a viability pass."""
+    def require(ok):
+        if not ok:
+            raise ProbeError("report_schema")
+    def fields(v, keys):
+        return isinstance(v, dict) and set(v) == set(keys.split())
+    def integer(v, lo, hi):
+        return type(v) is int and lo <= v <= hi
+    def number(v):
+        return type(v) in (int, float) and 0 <= v < 1e12
+    def token(v):
+        return isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,160}", v) is not None
+    def array(v, limit):
+        return isinstance(v, list) and len(v) <= limit
+    require(isinstance(value, dict) and integer(value.get("version"), 1, 1))
+    if value.get("status") == "unavailable":
+        require(fields(value, "version status reason") and value["reason"] in
+                ("fixture", "capture", "validation", "reconciliation", "not_captured"))
+        return value
+    require(fields(value, "version status fixturePassed fixtureTotal graph") and value["status"] == "captured"
+            and integer(value["fixturePassed"], 34, 34) and integer(value["fixtureTotal"], 34, 34))
+    g = value["graph"]
+    require(fields(g, "version coverage uptime items skills edges") and integer(g["version"], 1, 1)
+            and g["coverage"] == "partial" and g["uptime"] == "unverified"
+            and array(g["items"], 11) and array(g["skills"], 24) and len(g["skills"]) > 0
+            and array(g["edges"], 400))
+    slots = ("Weapon 1", "Weapon 2", "Helmet", "Body Armour", "Gloves", "Boots",
+             "Amulet", "Ring 1", "Ring 2", "Ring 3", "Belt")
+    items, seen, mains, expected = {}, set(), [], 0
+    for item in g["items"]:
+        require(fields(item, "slot itemId") and item["slot"] in slots
+                and item["slot"] not in items and integer(item["itemId"], 0, 1000000))
+        items[item["slot"]] = item["itemId"]
+    for i, skill in enumerate(g["skills"], 1):
+        require(fields(skill, "id part main state effects") and token(skill["id"])
+                and integer(skill["part"], 1, 100) and integer(skill["main"], 0, 1)
+                and skill["state"] in ("disabled", "selected")
+                and array(skill["effects"], 16) and len(skill["effects"]) > 0)
+        if skill["main"]:
+            mains.append(i)
+        expected += len(skill["effects"]) + 1
+        for j, effect in enumerate(skill["effects"]):
+            require(fields(effect, "id support") and token(effect["id"])
+                    and integer(effect["support"], int(j > 0), int(j > 0))
+                    and (j != 0 or effect["id"] == skill["id"]))
+    require(len(mains) == 1 and len(g["edges"]) == expected)
+    require(context.get("status") == "captured" and mechanics["complete"] == 1
+            and len(g["skills"]) == metrics["AIResourceSkillCount"] == metrics["AIResourceCalculatedCount"]
+            == len(mechanics["rows"]))
+    independent = [row for row in mechanics["rows"] if row["main"] == 1]
+    main = mains[0]
+    require(len(independent) == 1 and independent[0]["skill"] == context["skill"]
+            and g["skills"][main - 1]["part"] == context["part"])
+    row = independent[0]
+    for e in g["edges"]:
+        require(fields(e, "kind skill effect state role slot itemId value position group pool")
+                and e["kind"] in ("mana_exception", "socket_quality")
+                and integer(e["skill"], 1, len(g["skills"])) and number(e["value"]) and number(e["pool"])
+                and integer(e["itemId"], 0, 1000000) and integer(e["position"], 0, 12)
+                and integer(e["group"], 0, 100))
+        skill = g["skills"][e["skill"] - 1]
+        socket = e["kind"] == "socket_quality"
+        require(integer(e["effect"], 1 if socket else 0, len(skill["effects"]) if socket else 0))
+        key = (e["kind"], e["skill"], e["effect"])
+        require(key not in seen and (skill["state"] == "disabled") == (e["state"] == "disabled"))
+        seen.add(key)
+        if e["state"] == "applied" or (socket and e["state"] == "absent"):
+            require(e["slot"] in slots and e["itemId"] != 0 and items.get(e["slot"]) == e["itemId"])
+            if socket:
+                require(e["position"] > 0 and e["group"] > 0 and e["pool"] == 0
+                        and (e["value"] > 0) == (e["state"] == "applied") and e["role"] == "unknown")
+            else:
+                require(skill["main"] == 1 and e["position"] == 0 and e["group"] == 0
+                        and e["slot"] in slots[:2] and e["role"] in ("unknown", "build_enabling_provisional")
+                        and (e["role"] == "build_enabling_provisional") == (e["value"] > e["pool"])
+                        and row["manaException"] == 1 and row["sourceSlot"] == slots.index(e["slot"]) + 1
+                        and row["triggered"] == 0 and row.get("ManaCost") == resources.get("ManaCost") == e["value"]
+                        and row.get("ManaCostPayablePool") == resources.get("ManaCostPayablePool") == e["pool"])
+        else:
+            require(e["state"] in ("disabled", "unresolved", "absent")
+                    and (e["state"] != "absent" or (skill["main"] == 1 and row["manaException"] == 0 and row["sourceSlot"] == 0))
+                    and e["slot"] == "" and e["itemId"] == e["value"] == e["position"] == e["group"] == e["pool"] == 0
+                    and e["role"] == "unknown")
+    return value
+
+
 def validate_report(value):
     if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
         raise ProbeError("report_schema")
@@ -252,7 +339,7 @@ def validate_report(value):
         if type(value["line"]) is not int or not 0 <= value["line"] <= 1000000:
             raise ProbeError("report_schema")
         return value
-    if set(value) != {"version", "status", "mode", "level", "metrics", "context", "resources", "mechanics"} or value.get("status") != "probe_ok":
+    if set(value) != {"version", "status", "mode", "level", "metrics", "context", "resources", "mechanics", "dependencies"} or value.get("status") != "probe_ok":
         raise ProbeError("report_schema")
     if value["mode"] != "EFFECTIVE" or type(value["level"]) is not int or not 1 <= value["level"] <= 100:
         raise ProbeError("report_schema")
@@ -268,6 +355,7 @@ def validate_report(value):
     if metrics["AIAssessmentPreservation"] != 7 or metrics["AIAssessmentReferenceMet"] != 1:
         raise ProbeError("report_schema")
     validate_mechanics(value["mechanics"], metrics)
+    validate_dependencies(value["dependencies"], metrics, value["context"], value["mechanics"], value["resources"])
     return value
 
 

@@ -86,6 +86,10 @@ function M.validate(value,job)
 	if type(value)~="table" or value.version~=1 or value.job~=job.id or value.status~="probe_ok"
 		or value.sourceCommit~=job.commit or value.inputBytes~=job.bytes or value.inputSHA256~=job.hash
 		or value.level~=job.level or value.mode~="EFFECTIVE" or value.authoritativeTargets~=false then return nil end
+	local root={version=true,job=true,status=true,sourceCommit=true,inputBytes=true,inputSHA256=true,
+		level=true,mode=true,authoritativeTargets=true,metrics=true,context=true,resources=true,mechanics=true,dependencies=true}
+	for k in pairs(value) do if not root[k] then return nil end end
+	for k in pairs(root) do if value[k]==nil then return nil end end
 	local stats=value.metrics
 	if type(stats)~="table" then return nil end
 	local count=0
@@ -109,10 +113,14 @@ function M.validate(value,job)
 	end
 	local resourceMechanics=mechanics(value.mechanics,stats)
 	if not captured or not resourceMechanics then return nil end
+	local valid,accepted=pcall(function()
+		return require("Modules.AIReferenceDependencyReceipt").validate(value.dependencies,stats,captured,resourceMechanics,resources)
+	end)
+	if not valid or not accepted then return nil end
 	-- Diagnostic only. Keep context local, bound to the same job identity.
 	return {dps=stats.CombinedDPS,ehp=stats.TotalEHP,physical=stats.PhysicalMaximumHitTaken,
 		chaos=stats.ChaosMaximumHitTaken,mode=value.mode,context=captured,
-		stats=stats,resources=resources,mechanics=resourceMechanics,sourceCommit=job.commit,hash=job.hash,bytes=job.bytes,level=job.level}
+		stats=stats,resources=resources,mechanics=resourceMechanics,dependencies=value.dependencies,sourceCommit=job.commit,hash=job.hash,bytes=job.bytes,level=job.level}
 end
 local function reap()
 	if not pending then return end
