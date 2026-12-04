@@ -1200,12 +1200,8 @@ local function bridgeSnapshot(output)
 		result.ManaCost = 0
 	end
 	local pool = result.ManaCostPayablePool
-	local manaStatus = -1
-	if manaCost == 0 then
-		manaStatus = 1
-	elseif manaCost and pool then
-		manaStatus = pool >= manaCost and 1 or 0
-	end
+	local manaStatus = require("Modules.AIResourceMechanics").manaActivation(manaCost,pool,
+		output.AIManaActivationException,output.AIManaExceptionSlot)
 	result.MainSkillManaAffordable = manaStatus
 	-- On-hit/leech recovery is conditional on hitting enemies; expose both
 	-- the regen-only and configured combat estimates as advisory margins.
@@ -1801,7 +1797,7 @@ local function bridgeGemResourceStatus(stats)
 	return unknown and -1 or 1
 end
 
-local function bridgeGemResourceSnapshot(build, output, native, override)
+local function bridgeGemResourceSnapshot(build, output, native, override, mechanicEvidence)
 	local stats = bridgeSnapshot(output)
 	-- Never probe the saved group list when evaluating a gem candidate.
 	if not native or not override or override.aiSkillGroups ~= native.skillGroups then
@@ -1809,7 +1805,7 @@ local function bridgeGemResourceSnapshot(build, output, native, override)
 		return stats
 	end
 	local calcs = build.calcsTab.calcs
-	local ok, values = pcall(calcs.getAIResourceProbe, build, override, output, true)
+	local ok, values = pcall(calcs.getAIResourceProbe, build, override, output, true, mechanicEvidence)
 	stats.AIResourceManaComplete, stats.AIResourceLifeComplete = 0, 0
 	if ok and type(values) == "table" then
 		for key,value in pairs(values) do
@@ -2119,8 +2115,8 @@ local function bridgeGemRankCompatibility(stats)
 	return unknown and -1 or 1
 end
 
-local function bridgeGemRankSnapshot(build, output, native, override, reference)
-	local stats = bridgeGemResourceSnapshot(build, output, native, override)
+local function bridgeGemRankSnapshot(build, output, native, override, reference, mechanicEvidence)
+	local stats = bridgeGemResourceSnapshot(build, output, native, override, mechanicEvidence)
 	local compatibility = bridgeGemCompatibility(build, output, native, reference)
 	for _, key in ipairs({"requirementsMet","attributesMet","socketsMet","supportsMet","activeSkillsMet","triggersMet",
 		"changedSupports","appliedChangedSupports","lostSupports","disabledSkills","changedTriggerGroups"}) do
@@ -6154,6 +6150,7 @@ function TradeQueryClass:AIGetReferenceView(build)
 		local c=probeMetrics.context
 		v.probeMetrics={dps=probeMetrics.dps,ehp=probeMetrics.ehp,physical=probeMetrics.physical,chaos=probeMetrics.chaos,
 			resources=probeMetrics.resources and copyTable(probeMetrics.resources),
+			mechanics=probeMetrics.mechanics and copyTable(probeMetrics.mechanics),
 			manaGate=probeMetrics.stats and probeMetrics.stats.MainSkillManaAffordable,
 			activationGate=probeMetrics.stats and probeMetrics.stats.AIGemResourceActivationMet,
 			resourceGate=probeMetrics.stats and probeMetrics.stats.AIGemResourceStatus}
@@ -6489,7 +6486,7 @@ end
 
 function TradeQueryClass:RunAIBuildAssessment(build,request,report,captureReferenceContext)
 	local progression=require("Modules.AIProgression")
-	local referenceContext,referenceResources
+	local referenceContext,referenceResources,referenceMechanics
 	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
 		if build.characterLevel~=request.expectedLevel then return nil,12 end
 		local _,base=build.calcsTab:GetMiscCalculator()
@@ -6498,9 +6495,29 @@ function TradeQueryClass:RunAIBuildAssessment(build,request,report,captureRefere
 		if captureReferenceContext then referenceContext=native.referenceContext end
 		local match=progression.reference(base,out,bridgePassiveScore(base,out))
 		if match.AIProgressionReferenceMet~=1 then return nil,32 end
-		local ref=bridgeGemRankSnapshot(build,out,native,override,native)
+		if captureReferenceContext then referenceMechanics={version=1,complete=0,rows={}} end
+		local ref=bridgeGemRankSnapshot(build,out,native,override,native,referenceMechanics)
 		local source=ref.stats
 		if captureReferenceContext then
+			-- Match the main-skill exception to an independent native per-skill pass.
+			local main,count=nil,0
+			for _,row in ipairs(referenceMechanics.rows) do
+				if row.main==1 then main=row; count=count+1 end
+			end
+			local _,reason=require("Modules.AIResourceMechanics").manaActivation(source.ManaCost,
+				source.ManaCostPayablePool,out.AIManaActivationException,out.AIManaExceptionSlot)
+			if count~=1 or referenceMechanics.complete~=1 or #referenceMechanics.rows~=source.AIResourceCalculatedCount
+				or source.AIResourceCalculatedCount~=source.AIResourceSkillCount then referenceMechanics.complete=0 end
+			if reason==2 and (referenceMechanics.complete~=1 or not main or main.manaReason~=2
+				or main.manaException~=1 or main.sourceSlot~=out.AIManaExceptionSlot
+				or main.ManaCost~=source.ManaCost or main.ManaCostPayablePool~=source.ManaCostPayablePool) then
+				source.MainSkillManaAffordable=-1
+				referenceMechanics.complete=0
+			end
+			if referenceMechanics.complete~=1 then
+				if source.AIGemResourceActivationMet~=0 then source.AIGemResourceActivationMet=-1 end
+				if source.AIGemResourceStatus~=0 then source.AIGemResourceStatus=-1 end
+			end
 			-- Local isolated reference diagnostic only; do not extend mailbox baseline.
 			referenceResources={}
 			for _,key in ipairs({"ManaCost","ManaCostPayablePool","ManaUnreserved","ManaPerSecondCost","LifeCost","LifeUnreserved","ESCost","RageCost","SoulCost","AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin","AIGemResourceLifeBurstMargin","AIGemResourceUnsupportedCosts","AIGemResourceUnaffordableSkills","AIResourceManaComplete","AIResourceLifeComplete"}) do
@@ -6547,6 +6564,7 @@ function TradeQueryClass:RunAIBuildAssessment(build,request,report,captureRefere
 	if captureReferenceContext then
 		report.referenceContext=referenceContext
 		report.referenceResources=referenceResources
+		report.referenceMechanics=referenceMechanics
 	end
 end
 

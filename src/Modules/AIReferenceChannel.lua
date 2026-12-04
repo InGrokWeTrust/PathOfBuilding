@@ -35,6 +35,53 @@ local function context(value)
 		or value.enemyLevel>100 or value.flasks%1~=0 or value.flasks>5 then return nil end
 	return value
 end
+-- Bounded local per-skill mechanic evidence. No raw XML, item text or paths.
+local function mechanics(value,stats)
+	if type(value)~="table" or value.version~=1 or (value.complete~=0 and value.complete~=1)
+		or value.fixturePassed~=28 or value.fixtureTotal~=28 or type(value.rows)~="table" or #value.rows>24 then return nil end
+	local root={version=true,complete=true,fixturePassed=true,fixtureTotal=true,rows=true}
+	for k in pairs(value) do if not root[k] then return nil end end
+	local count,main,status=0,0,1
+	local required={skill=true,main=true,activation=true,manaReason=true,unsupported=true,manaException=true,sourceSlot=true,triggered=true}
+	local optional={ManaCost=true,ManaCostPayablePool=true,ManaPerSecondCost=true,LifeCost=true,LifeUnreserved=true,LifePerSecondCost=true}
+	local function state(v) return v==-1 or v==0 or v==1 end
+	for index,row in pairs(value.rows) do
+		count=count+1
+		if type(index)~="number" or index%1~=0 or index<1 or index>#value.rows or type(row)~="table" then return nil end
+		for k in pairs(required) do if row[k]==nil then return nil end end
+		for k,v in pairs(row) do
+			if not required[k] and not optional[k] then return nil end
+			if optional[k] and (not finite(v) or v<0 or v>=1e12) then return nil end
+		end
+		if type(row.skill)~="string" or #row.skill<1 or #row.skill>160 or row.skill:find("[%c]")
+			or (row.main~=0 and row.main~=1) or (row.triggered~=0 and row.triggered~=1)
+			or (row.unsupported~=0 and row.unsupported~=1) or not state(row.activation)
+			or not state(row.manaException) or (not state(row.manaReason) and row.manaReason~=2)
+			or (row.manaException==1 and row.sourceSlot~=1 and row.sourceSlot~=2)
+			or (row.manaException~=1 and row.sourceSlot~=0) then return nil end
+		if row.manaReason~=-1 then
+			if row.ManaCost==nil or row.ManaCostPayablePool==nil then return nil end
+			if row.manaReason==1 and row.ManaCost>row.ManaCostPayablePool then return nil end
+			if (row.manaReason==0 or row.manaReason==2) and row.ManaCost<=row.ManaCostPayablePool then return nil end
+			if row.manaReason==2 and row.manaException~=1 then return nil end
+			if row.manaReason==0 and row.manaException~=0 then return nil end
+		end
+		if row.activation==1 and (row.unsupported~=0 or (row.manaReason~=1 and row.manaReason~=2)
+			or row.LifeCost==nil or row.LifeUnreserved==nil
+			or (row.LifeCost>0 and row.LifeCost>=row.LifeUnreserved)) then return nil end
+		if row.activation==0 then status=0 elseif row.activation==-1 and status~=0 then status=-1 end
+		if row.main==1 then
+			main=main+1
+			if value.complete==1 and row.manaReason==2 and stats.MainSkillManaAffordable~=1 then return nil end
+		end
+	end
+	if count~=#value.rows then return nil end
+	if value.complete==1 then
+		if count<1 or count~=stats.AIResourceSkillCount or count~=stats.AIResourceCalculatedCount
+			or main~=1 or status~=stats.AIGemResourceActivationMet then return nil end
+	elseif stats.AIGemResourceActivationMet==1 or stats.AIGemResourceStatus==1 then return nil end
+	return value
+end
 function M.validate(value,job)
 	if type(value)~="table" or value.version~=1 or value.job~=job.id or value.status~="probe_ok"
 		or value.sourceCommit~=job.commit or value.inputBytes~=job.bytes or value.inputSHA256~=job.hash
@@ -59,11 +106,12 @@ function M.validate(value,job)
 		if not allowed[key] or not finite(v) or math.abs(v)>1e15 then return nil end
 		resources[key]=v
 	end
-	if not captured then return nil end
+	local resourceMechanics=mechanics(value.mechanics,stats)
+	if not captured or not resourceMechanics then return nil end
 	-- Diagnostic only. Keep context local, bound to the same job identity.
 	return {dps=stats.CombinedDPS,ehp=stats.TotalEHP,physical=stats.PhysicalMaximumHitTaken,
 		chaos=stats.ChaosMaximumHitTaken,mode=value.mode,context=captured,
-		stats=stats,resources=resources,sourceCommit=job.commit,hash=job.hash,bytes=job.bytes,level=job.level}
+		stats=stats,resources=resources,mechanics=resourceMechanics,sourceCommit=job.commit,hash=job.hash,bytes=job.bytes,level=job.level}
 end
 local function reap()
 	if not pending then return end

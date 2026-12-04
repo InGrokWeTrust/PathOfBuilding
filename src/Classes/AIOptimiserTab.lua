@@ -1252,13 +1252,48 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 		local function resource(k)
 			return r and type(r[k])=="number" and string.format("%.2f",r[k]) or "Unknown"
 		end
-		if metrics.manaGate~=1 then
-			drawRow(x,y+458,width,"Mana cost / payable pool",resource("ManaCost").." / "..resource("ManaCostPayablePool"))
-			if self.height>=620 then
-				drawRow(x,y+478,width,"Unreserved mana / mana cost per sec",resource("ManaUnreserved").." / "..resource("ManaPerSecondCost"))
-			end
+		local mechanics=metrics.mechanics
+		local main,blocked,exceptions,required,optional=nil,{},0,0,0
+		local ratesKnown=mechanics and mechanics.complete==1
+		for _,row in ipairs(mechanics and mechanics.rows or {}) do
+			if row.main==1 then main=row end
+			if row.activation~=1 then blocked[#blocked+1]=row end
+			if row.manaException==1 and (row.ManaCost or 0)>0 then exceptions=exceptions+1 end
+			if type(row.ManaPerSecondCost)~="number" or row.manaException==-1 then ratesKnown=false
+			elseif row.manaException==1 then optional=optional+row.ManaPerSecondCost
+			else required=required+row.ManaPerSecondCost end
+		end
+		local reason=main and main.manaReason
+		if reason==2 and metrics.manaGate==1 then
+			drawRow(x,y+458,width,"Mana activation: equipped weapon "..main.sourceSlot,
+				"Allowed ("..resource("ManaCost").." / "..resource("ManaCostPayablePool")..")")
 		else
-			drawRow(x,y+458,width,"Sustained / burst uptime","Not validated")
+			drawRow(x,y+458,width,"Mana cost / payable pool",resource("ManaCost").." / "..resource("ManaCostPayablePool"))
+		end
+		if self.height>=620 then
+			local evidence=mechanics and (number(mechanics.fixturePassed).."/"..number(mechanics.fixtureTotal)) or "Unknown"
+			drawRow(x,y+478,width,"Resource mechanic checks / eligible attacks",evidence.." / "..number(exceptions))
+		end
+		if self.height>=640 then
+			drawRow(x,y+498,width,"All-skill activation / nominal stress",gate(metrics.activationGate).." / "..gate(metrics.resourceGate))
+		end
+		if self.height>=660 then
+			drawRow(x,y+518,width,"Required / exception-eligible nominal mana/s",
+				ratesKnown and string.format("%.2f / %.2f",required,optional) or "Unknown")
+		end
+		if self.height>=680 then
+			drawRow(x,y+538,width,"Sustained / burst uptime","Not validated")
+		end
+		-- Prioritise unresolved skill activations in the visible area. All native
+		-- rows are retained in the bounded private session receipt.
+		for i,row in ipairs(blocked) do
+			if self.height<680+i*20 or i>8 then break end
+			local skill=row.skill:gsub("%^","?")
+			if #skill>32 then skill=skill:sub(1,29).."..." end
+			local detail=row.manaReason==0 and "Mana deficit" or row.unsupported==1 and "Unsupported costs"
+				or (row.LifeCost and row.LifeUnreserved and row.LifeCost>0 and row.LifeCost>=row.LifeUnreserved) and "Life deficit"
+				or "Activation unresolved"
+			drawRow(x,y+538+i*20,width,skill,detail)
 		end
 	end
 	if ready then

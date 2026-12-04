@@ -169,6 +169,63 @@ def validate_resources(value):
     return value
 
 
+def validate_mechanics(value, metrics):
+    """Bounded local native resource rows; not a mailbox field or rotation proof."""
+    required = {"skill", "main", "activation", "manaReason", "unsupported",
+                "manaException", "sourceSlot", "triggered"}
+    optional = {"ManaCost", "ManaCostPayablePool", "ManaPerSecondCost",
+                "LifeCost", "LifeUnreserved", "LifePerSecondCost"}
+    def enum(v, allowed):
+        return type(v) is int and v in allowed
+    if (not isinstance(value, dict)
+            or set(value) != {"version", "complete", "rows", "fixturePassed", "fixtureTotal"}
+            or not enum(value["version"], (1,)) or not enum(value["complete"], (0, 1))
+            or not enum(value["fixturePassed"], (28,)) or not enum(value["fixtureTotal"], (28,))
+            or not isinstance(value["rows"], list) or len(value["rows"]) > 24):
+        raise ProbeError("report_schema")
+    main, status = 0, 1
+    for row in value["rows"]:
+        if (not isinstance(row, dict) or not required.issubset(row) or not set(row).issubset(required | optional)
+                or not isinstance(row["skill"], str) or not 1 <= len(row["skill"].encode("utf-8", "replace")) <= 160
+                or any(ord(c) < 32 or ord(c) == 127 for c in row["skill"])
+                or any(not enum(row[k], (0, 1)) for k in ("main", "triggered", "unsupported"))
+                or any(not enum(row[k], (-1, 0, 1)) for k in ("activation", "manaException"))
+                or not enum(row["manaReason"], (-1, 0, 1, 2))
+                or not enum(row["sourceSlot"], (1, 2) if row["manaException"] == 1 else (0,))
+                or any(type(row[k]) not in (int, float) or not math.isfinite(row[k])
+                       or not 0 <= row[k] < 1e12 for k in set(row) & optional)):
+            raise ProbeError("report_schema")
+        reason = row["manaReason"]
+        cost, pool = row.get("ManaCost"), row.get("ManaCostPayablePool")
+        if reason != -1:
+            if cost is None or pool is None:
+                raise ProbeError("report_schema")
+            if ((reason == 1 and cost > pool) or (reason in (0, 2) and cost <= pool)
+                    or (reason == 2 and row["manaException"] != 1)
+                    or (reason == 0 and row["manaException"] != 0)):
+                raise ProbeError("report_schema")
+        life, free_life = row.get("LifeCost"), row.get("LifeUnreserved")
+        if row["activation"] == 1 and (row["unsupported"] or reason not in (1, 2)
+                or life is None or free_life is None or (life > 0 and life >= free_life)):
+            raise ProbeError("report_schema")
+        if row["activation"] == 0:
+            status = 0
+        elif row["activation"] == -1 and status != 0:
+            status = -1
+        if row["main"] == 1:
+            main += 1
+            if value["complete"] == 1 and reason == 2 and metrics["MainSkillManaAffordable"] != 1:
+                raise ProbeError("report_schema")
+    if value["complete"] == 1:
+        count = len(value["rows"])
+        if (count < 1 or count != metrics["AIResourceSkillCount"] or count != metrics["AIResourceCalculatedCount"]
+                or main != 1 or status != metrics["AIGemResourceActivationMet"]):
+            raise ProbeError("report_schema")
+    elif metrics["AIGemResourceActivationMet"] == 1 or metrics["AIGemResourceStatus"] == 1:
+        raise ProbeError("report_schema")
+    return value
+
+
 def validate_report(value):
     if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
         raise ProbeError("report_schema")
@@ -183,7 +240,7 @@ def validate_report(value):
         if type(value["line"]) is not int or not 0 <= value["line"] <= 1000000:
             raise ProbeError("report_schema")
         return value
-    if set(value) != {"version", "status", "mode", "level", "metrics", "context", "resources"} or value.get("status") != "probe_ok":
+    if set(value) != {"version", "status", "mode", "level", "metrics", "context", "resources", "mechanics"} or value.get("status") != "probe_ok":
         raise ProbeError("report_schema")
     if value["mode"] != "EFFECTIVE" or type(value["level"]) is not int or not 1 <= value["level"] <= 100:
         raise ProbeError("report_schema")
@@ -198,6 +255,7 @@ def validate_report(value):
         raise ProbeError("report_schema")
     if metrics["AIAssessmentPreservation"] != 7 or metrics["AIAssessmentReferenceMet"] != 1:
         raise ProbeError("report_schema")
+    validate_mechanics(value["mechanics"], metrics)
     return value
 
 

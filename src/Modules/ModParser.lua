@@ -2150,6 +2150,7 @@ end
 -- List of special modifiers
 ---@type table<string, Mod[]|fun(num: number, ...: string): Mod[]>
 local specialModList = {
+	["insufficient mana doesn't prevent your melee attacks"] = { flag("MeleeAttacksUsableWithoutMana") },
 	-- Recognize spell-hit Hinder chance and expose the manual enemy Hindered setting; do not assume proc uptime.
 	["(%d+)%% chance to hinder enemies on hit with spells"] = function(num) return { mod("HinderChance", "BASE", num, nil, ModFlag.Spell), mod("Dummy", "DUMMY", 1, "Select enemy Hindered in Configuration", { type = "ActorCondition", actor = "enemy", var = "Hindered" }) } end,
 	-- Recognize the global Blind chance wording; whether the enemy is Blinded remains manually configured.

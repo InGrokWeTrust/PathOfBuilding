@@ -1907,6 +1907,14 @@ function calcs.offence(env, actor, activeSkill)
 	-- Eldritch Battery adds maximum Energy Shield to the Mana available for payable-cost damage.
 	output.ManaCostPayablePool = (output.ManaUnreserved or 0) + (modDB:Flag(nil, "EnergyShieldProtectsMana") and output.EnergyShield or 0)
 
+	-- Diagnostic only: resolve the exact active native modifier, not a weapon name.
+	if actor==env.player then
+		local mechanics=require("Modules.AIResourceMechanics")
+		local ok,exception,slot=pcall(mechanics.nativeEvidence,actor,activeSkill)
+		output.AIManaActivationException=ok and exception or -1
+		output.AIManaExceptionSlot=ok and slot or 0
+	end
+
 	-- account for Sacrificial Zeal
 	-- Note: Sacrificial Zeal grants Added Spell Physical Damage equal to 25% of the Skill's Mana Cost, and causes you to take Physical Damage over Time, for 4 seconds
 	if skillModList:Flag(nil, "Condition:SacrificialZeal") and output.ManaHasCost then

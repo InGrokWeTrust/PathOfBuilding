@@ -14,8 +14,10 @@ class ReferenceProbeTests(unittest.TestCase):
     def valid(self):
         stats = dict.fromkeys(METRICS, 1)
         stats["AIAssessmentPreservation"] = 7
+        stats["AIGemResourceActivationMet"] = stats["AIGemResourceStatus"] = -1
         return {"version": 1, "status": "probe_ok", "mode": "EFFECTIVE", "level": 78, "metrics": stats,
-                "context": {"version": 1, "status": "unavailable"}, "resources": {}}
+                "context": {"version": 1, "status": "unavailable"}, "resources": {},
+                "mechanics": {"version": 1, "complete": 0, "rows": [], "fixturePassed": 28, "fixtureTotal": 28}}
 
     def test_valid(self):
         self.assertEqual(validate_report(self.valid())["level"], 78)
@@ -28,6 +30,36 @@ class ReferenceProbeTests(unittest.TestCase):
             report["resources"] = invalid
             with self.assertRaises(ProbeError):
                 validate_report(report)
+
+    def test_melee_resource_evidence(self):
+        report = self.valid()
+        row = {"skill": "Fixture melee attack", "main": 1, "activation": 1, "manaReason": 2,
+               "manaException": 1, "sourceSlot": 2, "unsupported": 0, "triggered": 0,
+               "ManaCost": 73, "ManaCostPayablePool": 46, "ManaPerSecondCost": 259.33,
+               "LifeCost": 0, "LifeUnreserved": 100, "LifePerSecondCost": 0}
+        report["mechanics"].update(complete=1, rows=[row])
+        report["metrics"]["AIGemResourceActivationMet"] = 1
+        self.assertEqual(validate_report(report)["mechanics"]["rows"][0]["sourceSlot"], 2)
+        for key, invalid in (("sourceSlot", 0), ("manaException", 0), ("manaReason", 1),
+                             ("ManaCost", math.inf), ("ManaCostPayablePool", 73),
+                             ("LifeCost", 100), ("unsupported", 1), ("skill", "x" * 161),
+                             ("activation", True), ("raw", 1)):
+            broken = dict(row, **{key: invalid})
+            report["mechanics"]["rows"] = [broken]
+            with self.assertRaises(ProbeError):
+                validate_report(report)
+        report["mechanics"]["rows"] = [row]
+        report["mechanics"]["complete"] = 0
+        with self.assertRaises(ProbeError):
+            validate_report(report)
+        report["mechanics"]["complete"] = 1
+        report["metrics"]["AIResourceCalculatedCount"] = 0
+        with self.assertRaises(ProbeError):
+            validate_report(report)
+        report["metrics"]["AIResourceCalculatedCount"] = 1
+        report["mechanics"]["fixturePassed"] = 27
+        with self.assertRaises(ProbeError):
+            validate_report(report)
 
     def test_context_contract(self):
         report = self.valid()

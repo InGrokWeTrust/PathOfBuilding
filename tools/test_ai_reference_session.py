@@ -17,8 +17,10 @@ class ReferenceSessionTests(unittest.TestCase):
             commit = "a" * 40
             metrics = dict.fromkeys(METRICS, 1)
             metrics["AIAssessmentPreservation"] = 7
+            metrics["AIGemResourceActivationMet"] = metrics["AIGemResourceStatus"] = -1
             value = {"version": 1, "status": "probe_ok", "level": 78, "mode": "EFFECTIVE",
                      "metrics": metrics, "context": {"version": 1, "status": "unavailable"}, "resources": {},
+                     "mechanics": {"version": 1, "complete": 0, "rows": [], "fixturePassed": 28, "fixtureTotal": 28},
                      "sourceCommit": commit, "inputBytes": len(raw),
                      "inputSHA256": hashlib.sha256(raw).hexdigest(), "authoritativeTargets": False}
             result = receipt(1, p, commit, lambda *_: value)
@@ -27,6 +29,8 @@ class ReferenceSessionTests(unittest.TestCase):
             self.assertFalse(result["authoritativeTargets"])
             self.assertNotIn("path", result)
             self.assertNotIn("raw", result)
+            self.assertEqual(result["mechanics"], value["mechanics"])
+            self.assertEqual(receipt(1, p, commit, lambda *_: dict(value, mechanics={"raw": 1}))["phase"], "report_schema")
             for key, invalid in [("sourceCommit", "b"*40), ("inputSHA256", "0"*64),
                                  ("inputBytes", 1), ("authoritativeTargets", True)]:
                 broken = dict(value, **{key: invalid})

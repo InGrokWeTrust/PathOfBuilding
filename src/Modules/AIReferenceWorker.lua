@@ -106,6 +106,8 @@ local function run()
 	local trade=assert(build.itemsTab.tradeQuery)
 	local ctx=require("Modules.AIReferenceContext")
 	local passed,total=ctx.fixture()
+	local mp,mt=require("Modules.AIResourceMechanics").fixture()
+	assert(mp==28 and mt==28,"resource mechanic fixture failed")
 	trade:RunAIBuildAssessment(build,{id="reference-probe",expectedLevel=meta.level},report,
 		passed==total and ctx.capture or nil)
 	local stats=assert(report.baseline)
@@ -126,8 +128,10 @@ local function run()
 	-- Capture native assumptions independently; a missing context cannot
 	-- invalidate otherwise valid diagnostics or turn them into targets.
 	local context=report.referenceContext or {version=1,status="unavailable"}
+	local mechanics=report.referenceMechanics or {version=1,complete=0,rows={}}
+	mechanics.fixturePassed,mechanics.fixtureTotal=mp,mt
 	return {version=1,status="probe_ok",mode="EFFECTIVE",level=meta.level,metrics=metrics,context=context,
-		resources=report.referenceResources or {}}
+		resources=report.referenceResources or {},mechanics=mechanics}
 end
 local ok,result=pcall(run)
 if not ok then

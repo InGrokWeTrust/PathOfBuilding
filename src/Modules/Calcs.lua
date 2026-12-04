@@ -1385,7 +1385,9 @@ function calcs.getAIProgressionCombinedOutput(build,level,addIds,gem,replacement
 	return output,native,usedOverride
 end
 
-function calcs.getAIResourceProbe(build, override, expectedMain, gemEvidence)
+function calcs.getAIResourceProbe(build, override, expectedMain, gemEvidence, mechanicEvidence)
+	local mechanics=require("Modules.AIResourceMechanics")
+	if mechanicEvidence then mechanicEvidence.rows={}; mechanicEvidence.complete=0 end
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
 	local ok, result = pcall(function()
 		GlobalCache.cachedData["CALCULATOR"] = { }
@@ -1428,26 +1430,21 @@ function calcs.getAIResourceProbe(build, override, expectedMain, gemEvidence)
 			if type(out) ~= "table" then return totals end
 			totals.AIResourceCalculatedCount = totals.AIResourceCalculatedCount + 1
 			if gemEvidence then
-				local status = 1
-				if selected.skillFlags.disable then status = -1 end
-				-- Check every skill's native payable pool, not the main skill alone.
-				if valid(out.ManaCost) and valid(out.ManaCostPayablePool) then
-					if out.ManaCost > out.ManaCostPayablePool then status = 0 end
-				elseif status ~= 0 then status = -1 end
-				if valid(out.LifeCost) and valid(out.LifeUnreserved) then
-					if out.LifeCost > 0 and out.LifeCost >= out.LifeUnreserved then status = 0 end
-				elseif status ~= 0 then status = -1 end
-				-- Do not certify unusual resource systems from ordinary mana/life
-				-- margins. Zero-cost evidence must be explicit, not missing.
-				local unsupported = false
-				for _, key in ipairs({"ManaPercentCost","ManaPercentPerSecondCost","LifePercentCost",
-					"LifePercentPerSecondCost","ESCost","ESPerSecondCost","RageCost","SoulCost"}) do
-					if not valid(out[key]) or out[key] ~= 0 then unsupported = true end
-				end
-				if out.ManaCostPayablePool ~= out.ManaUnreserved then unsupported = true end
+				local status,reason,unsupported=mechanics.skillActivation(out,selected.skillFlags.disable)
 				if unsupported then
 					totals.AIGemResourceUnsupportedCosts = totals.AIGemResourceUnsupportedCosts + 1
-					if status ~= 0 then status = -1 end
+				end
+				if mechanicEvidence then
+					local name=selected.activeEffect.grantedEffect.name
+					if type(name)~="string" or #name<1 or #name>160 or name:find("[%c]") then return totals end
+					local row={skill=name,main=skill==env.player.mainSkill and 1 or 0,
+						activation=status,manaReason=reason,unsupported=unsupported and 1 or 0,
+						manaException=out.AIManaActivationException or -1,sourceSlot=out.AIManaExceptionSlot or 0,
+						triggered=selected.skillData.triggered and 1 or 0}
+					for _,key in ipairs({"ManaCost","ManaCostPayablePool","ManaPerSecondCost","LifeCost","LifeUnreserved","LifePerSecondCost"}) do
+						if valid(out[key]) then row[key]=out[key] end
+					end
+					t_insert(mechanicEvidence.rows,row)
 				end
 				if status == 0 then
 					totals.AIGemResourceUnaffordableSkills = totals.AIGemResourceUnaffordableSkills + 1
@@ -1469,6 +1466,12 @@ function calcs.getAIResourceProbe(build, override, expectedMain, gemEvidence)
 			if skill == env.player.mainSkill then mainRate = out.ManaPerSecondCost end
 		end
 		if gemEvidence then totals.AIGemResourceActivationMet = activationStatus end
+		if mechanicEvidence and gemEvidence and #mechanicEvidence.rows==#skills then
+			mechanicEvidence.complete=1
+		end
+		-- Keep nominal all-use/all-rate stress unchanged. Exception-enabled
+		-- attacks may still spend available mana; removing their costs from
+		-- this conservative scenario would falsely prove spell availability.
 		if lifeComplete then
 			totals.AIResourceLifeComplete = 1
 			totals.AILifeOneUseEach, totals.AILifeSumNativeRates = lifeCost, lifeRate
