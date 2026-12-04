@@ -75,7 +75,7 @@ local function parsedSockets(item)
 	end
 	return found
 end
-function M.propose(snapshot,metrics,gameVersion,versions)
+function M.propose(snapshot,metrics,gameVersion,versions,position,destination)
 	local ref=require("Modules.AIReferenceReplication")
 	if type(snapshot)~="table" or type(snapshot.raw)~="string" or type(metrics)~="table"
 		or type(metrics.stats)~="table" or type(metrics.resources)~="table"
@@ -123,8 +123,31 @@ function M.propose(snapshot,metrics,gameVersion,versions)
 	local segment=raw:sub(opening,closing-1)
 	local saved,start=socketLine(segment)
 	if saved~=old then return nil,"socket_identity" end
-	local pos=old:find(from,1,true)
+	local pos
+	if position~=nil then
+		if type(position)~="number" or position%1~=0 or position<1 or position>(#old+1)/2 then
+			return nil,"socket_position"
+		end
+		pos=position*2-1
+		from=old:sub(pos,pos)
+		to=destination
+		if not from:match("^[RGB]$") or type(to)~="string" or not to:match("^[RGB]$") or from==to then
+			return nil,"incompatible_colour"
+		end
+	else pos=old:find(from,1,true) end
 	if not pos then return nil,"socket_identity" end
+	-- In this bounded fully linked group, count deficits must fit the
+	-- existing white sockets. Distinct positions are never collapsed.
+	local needed,deficit=0,0
+	counts[from]=counts[from]-1;counts[to]=counts[to]+1
+	for _,c in ipairs(colours) do
+		local n=r[prefix.."Need"..c]
+		if type(n)~="number" or n%1~=0 or n<0 or n>6 then return nil,"socket_coverage" end
+		needed=needed+n
+		deficit=deficit+math.max(0,n-counts[c])
+	end
+	if r[prefix.."NeedW"]~=0 or needed<1 or needed>(#old+1)/2 then return nil,"socket_coverage" end
+	if deficit>counts.W then return nil,"incompatible_colour" end
 	local at=opening+start+pos-2
 	if raw:sub(at,at)~=from then return nil,"socket_identity" end
 	local candidate=raw:sub(1,at-1)..to..raw:sub(at+1)
@@ -135,14 +158,41 @@ function M.propose(snapshot,metrics,gameVersion,versions)
 	local replacement=old:sub(1,pos-1)..to..old:sub(pos+1)
 	if cid~=id or parsedSockets(citem)~=replacement or #candidate~=#raw then return nil,"candidate_identity" end
 	return {snapshot={path=snapshot.path,raw=candidate,meta=candidateMeta},
-		slot=slot,from=from,to=to,before=old,after=replacement,
+		slot=slot,from=from,to=to,position=(pos+1)/2,before=old,after=replacement,
 		originalHash=metrics.hash,candidateHash=hash(candidate)}
+end
+-- Enumerate all compatible ordinary one-colour edits in this one linked
+-- group. The native worker evaluates each exact position, including PoB's
+-- matching-socket gem quality bonus, gem-specific effects and all other mods.
+function M.candidates(snapshot,metrics,gameVersion,versions)
+	local first,why=M.propose(snapshot,metrics,gameVersion,versions)
+	if not first then return nil,why end
+	local rows={}
+	for position=1,(#first.before+1)/2 do
+		for _,colour in ipairs(colours) do
+			local candidate,code=M.propose(snapshot,metrics,gameVersion,versions,position,colour)
+			if candidate then rows[#rows+1]=candidate
+			elseif code~="incompatible_colour" then return nil,code end
+		end
+	end
+	if #rows<1 or #rows>12 then return nil,"candidate_limit" end
+	return rows
+end
+-- Deterministic ranking after hard-gate validation: DPS, EHP, position, colour.
+function M.better(target,preview,best,bestPreview)
+	if not target then return false end
+	if not best then return true end
+	if target.minimumDPS~=best.minimumDPS then return target.minimumDPS>best.minimumDPS end
+	if target.minimumEHP~=best.minimumEHP then return target.minimumEHP>best.minimumEHP end
+	if preview.position~=bestPreview.position then return preview.position<bestPreview.position end
+	return preview.to<bestPreview.to
 end
 function M.targets(original,current,originalMetrics,preview,metrics,commit,gameVersion,versions)
 	local ref=require("Modules.AIReferenceReplication")
 	if not ref.identity(original,current) or type(preview)~="table" or type(metrics)~="table"
 		or type(originalMetrics)~="table" or originalMetrics.sourceCommit~=commit then return nil,"identity" end
-	local fresh,why=M.propose(current,originalMetrics,gameVersion,versions)
+	if type(preview.position)~="number" or type(preview.to)~="string" then return nil,"preview_changed" end
+	local fresh,why=M.propose(current,originalMetrics,gameVersion,versions,preview.position,preview.to)
 	if not fresh or fresh.originalHash~=preview.originalHash or fresh.candidateHash~=preview.candidateHash
 		or not ref.identity(fresh.snapshot,preview.snapshot) then return nil,why or "preview_changed" end
 	if type(originalMetrics.context)~="table" or type(metrics.context)~="table"
@@ -154,7 +204,7 @@ function M.targets(original,current,originalMetrics,preview,metrics,commit,gameV
 	-- visible; a successful configured preview is not a claim of uptime.
 	if target.minimumDPS<originalMetrics.dps or target.minimumEHP<originalMetrics.ehp then return nil,"performance_loss" end
 	target.referenceInputSHA256=fresh.originalHash
-	target.normalisation={slot=fresh.slot,from=fresh.from,to=fresh.to,before=fresh.before,after=fresh.after}
+	target.normalisation={slot=fresh.slot,from=fresh.from,to=fresh.to,position=fresh.position,before=fresh.before,after=fresh.after}
 	return target
 end
 function M.fixture()
@@ -164,7 +214,7 @@ function M.fixture()
 	local sha=string.rep("a",40)
 	local r={AIReferenceSocketFixturePassed=6,AIReferenceSocketUnassigned=0,AIReferenceSocketOtherSlots=0}
 	local prefix="AIRefSocketBodyArmour"
-	for k,v in pairs({Status=0,Capacity=1,Links=1,Colours=0,From=1,To=2,HaveR=3,HaveG=1,HaveB=1,HaveW=1}) do r[prefix..k]=v end
+	for k,v in pairs({Status=0,Capacity=1,Links=1,Colours=0,From=1,To=2,HaveR=3,HaveG=1,HaveB=1,HaveW=1,NeedR=2,NeedG=3,NeedB=1,NeedW=0}) do r[prefix..k]=v end
 	local function input(bytes)
 		local snap={path="C:/fixture.xml",raw=bytes,meta=ref.inspect(bytes,"3_0",versions)}
 		local e={mode="EFFECTIVE",hash=hash(bytes),bytes=#bytes,sourceCommit=sha,dps=100,ehp=200,
@@ -187,7 +237,7 @@ function M.fixture()
 	r.AIReferenceSocketUnassigned=1;check(plan(snap,e)==nil);r.AIReferenceSocketUnassigned=0
 	r.AIRefSocketGlovesStatus=0;check(plan(snap,e)==nil);r.AIRefSocketGlovesStatus=nil
 	local oldHash=e.hash;e.hash=string.rep("0",64);check(plan(snap,e)==nil);e.hash=oldHash
-	if not p then return n,15 end
+	if not p then return n,22 end
 	local stats={AIAssessmentPreservation=7,AIAssessmentReferenceMet=1,CombinedDPS=100,TotalEHP=200,
 		PhysicalMaximumHitTaken=10,ChaosMaximumHitTaken=20,Life=100,LifeUnreserved=50,Mana=100,ManaUnreserved=50,
 		AIResourceSkillCount=2,AIResourceCalculatedCount=2}
@@ -204,6 +254,14 @@ function M.fixture()
 	stats.AIGemSocketsMet=0;check(targets()==nil);stats.AIGemSocketsMet=1
 	ce.context.assumptions="changed";check(targets()==nil);ce.context.assumptions="fixture"
 	check(targets({path=snap.path,raw=raw.." "})==nil)
+	local candidates=M.candidates(snap,e,"3_0",versions)
+	check(candidates and #candidates==3)
+	check(candidates and candidates[1].position==1 and candidates[2].position==3 and candidates[3].position==5)
+	check(candidates and candidates[3].after=="R-B-R-G-G-W" and candidates[1].candidateHash~=candidates[3].candidateHash)
+	check(M.propose(snap,e,"3_0",versions,6,"G")==nil)
+	check(M.propose(snap,e,"3_0",versions,1,"B")==nil)
+	check(M.better({minimumDPS=101,minimumEHP=200},{position=5,to="G"},{minimumDPS=100,minimumEHP=201},{position=1,to="G"}))
+	check(not M.better({minimumDPS=100,minimumEHP=200},{position=5,to="G"},{minimumDPS=100,minimumEHP=200},{position=1,to="G"}))
 	return n,total
 end
 return M

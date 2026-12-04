@@ -270,7 +270,7 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	local normOK,np,nt=pcall(function()
 		return require("Modules.AIReferenceNormalisation").fixture()
 	end)
-	self.referenceNormalisationFixture={passed=normOK and np or 0,total=15,ok=normOK and np==15 and nt==15}
+	self.referenceNormalisationFixture={passed=normOK and np or 0,total=22,ok=normOK and np==22 and nt==22}
 	self.controls.reference_normalise=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{640,185,170,26},"Preview correction",function()
 			local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
@@ -1242,9 +1242,12 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	local n=v.normalisation
 	if loaded and n and n.state~="not_started" then
 		local stateText=n.state=="ready" and (v.targets=="approved" and "Approved configured correction." or "Validated; Set targets to approve.")
-			or n.state=="calculating" and "Calculating isolated correction..."
+			or n.state=="calculating" and "Comparing socket positions..."
 			or ("Preview: "..tostring(n.state)..(n.diagnostic and (" / "..n.diagnostic) or ""))
-		if n.before and n.after then stateText=stateText.." "..n.slot..": "..n.before.." -> "..n.after end
+		if n.total then stateText=stateText.." "..number(n.completed).."/"..number(n.total).." checked, "..number(n.accepted).." pass." end
+		if n.before and n.after then
+			stateText=stateText.." Socket "..number(n.position)..": "..n.before.." -> "..n.after
+		end
 		drawWrapped(x,y+170,width,stateText)
 		if n.dps and n.ehp then
 			drawRow(x,y+198,width,"Preview DPS / EHP (original unchanged)",string.format("%.2f / %.2f",n.dps,n.ehp))
@@ -1254,7 +1257,7 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 		if loaded and self.width<824 then
 			drawRow(x,y+198,width,"Normalisation preview","Enlarge window for Preview correction")
 		elseif loaded then
-			drawRow(x,y+198,width,"Normalisation checks",number(self.referenceNormalisationFixture.passed).."/15")
+			drawRow(x,y+198,width,"Normalisation checks",number(self.referenceNormalisationFixture.passed).."/22")
 		end
 	end
 	drawRow(x,y+218,width,"Windows / fallback checks",number(self.referenceWindowsFixture.passed).."/10 | "..number(self.referenceBrowserFixture.passed).."/16")
@@ -1348,6 +1351,13 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 		end
 		if self.height>=680+extra*20 then
 			drawRow(x,y+538+extra*20,width,"Sustained / burst uptime","Not validated")
+			extra=extra+1
+		end
+		-- Show individual candidate results when vertical space permits.
+		for _,row in ipairs(n and n.results or {}) do
+			if self.height<680+extra*20 then break end
+			local label="Socket "..number(row.position).." -> "..row.to.." ("..row.status..")"
+			drawRow(x,y+538+extra*20,width,label,string.format("%.2f / %.2f",row.dps,row.ehp))
 			extra=extra+1
 		end
 		-- Prioritise unresolved skill activations in the visible area. All native
