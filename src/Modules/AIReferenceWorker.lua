@@ -22,14 +22,25 @@ local function run()
 	function GetUserPath() return "../private" end
 	function GetWorkDir() return "." end
 	function GetTime() return math.floor(os.clock()*1000) end
-	-- Use the isolated host's bounded zlib/gzip decompression. Native jewel
-	-- loaders still interpret the exact decompressed lookup-table bytes.
-	local inflate=assert(AI_REFERENCE_INFLATE,"isolated inflate unavailable")
-	function Inflate(raw)
-		local decoded=inflate(raw)
-		assert(type(decoded)=="string","isolated inflate failed")
-		return decoded
+	-- Only this worker redirects the jewel loader to exact, validated bytes
+	-- inflated by the host from committed assets. No cross-language callback.
+	-- Keep native LUT indexing, seeds, nodes and modifier calculations intact.
+	local known={GloriousVanity=true,LethalPride=true,BrutalRestraint=true,
+		MilitantFaith=true,ElegantHubris=true,HeroicTragedy=true,AbyssTecrod=true,
+		AbyssUlaman=true,AbyssKurgal=true,AbyssAmanamu=true,AbyssZorath=true}
+	package.loaded["Modules.DataJewelFileLoader"]=function(name)
+		assert(known[name],"unsupported jewel table")
+		local file=assert(io.open("../private/jewel-data/"..name..".bin","rb"),"staged jewel table unavailable")
+		local size=file:seek("end")
+		if not size or size<=0 or size>512*1024*1024 or not file:seek("set",0) then
+			file:close(); error("invalid jewel table size")
+		end
+		local bytes=file:read(size)
+		file:close()
+		assert(type(bytes)=="string" and #bytes==size,"invalid jewel table")
+		return bytes
 	end
+	function Inflate() error("unsupported isolated compression operation") end
 	function Deflate() error("compression unavailable") end
 	function LaunchSubScript() return nil end
 	function SpawnProcess() error("process disabled") end

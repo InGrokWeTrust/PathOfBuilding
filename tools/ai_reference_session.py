@@ -44,8 +44,10 @@ def receipt(job, path, commit, calculate=probe):
                 "authoritativeTargets": False}
     except ProbeError as exc:
         codes = {"source_dirty", "source_commit", "source_changed", "scratch_space", "worker_failed",
-                 "report_schema", "archive_limit", "reference_input", "runtime_missing", "reference_path"}
-        return {**failure, "phase": str(exc) if str(exc) in codes else "host_unavailable", "line": 0}
+                 "report_schema", "archive_limit", "reference_input", "runtime_missing", "reference_path", "jewel_data"}
+        code = str(exc)
+        known_exit = re.fullmatch(r"worker_exit_(starting|dll|lua|close|report)_[0-9a-f]{8}", code)
+        return {**failure, "phase": code if code in codes or known_exit else "host_unavailable", "line": 0}
     except subprocess.TimeoutExpired:
         return {**failure, "phase": "timeout", "line": 0}
     except Exception:

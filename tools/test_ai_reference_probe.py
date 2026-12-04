@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ai_reference_probe import METRICS, ProbeError, inflate_bytes, read_xml, validate_report
+from ai_reference_probe import (METRICS, ProbeError, inflate_bytes, inflate_files,
+                                read_xml, validate_report, worker_exit_code)
 
 
 class ReferenceProbeTests(unittest.TestCase):
@@ -64,6 +65,33 @@ class ReferenceProbeTests(unittest.TestCase):
         for bad in (b"", b"not compressed", encoded[:-1], encoded + b"extra"):
             with self.assertRaises(ProbeError):
                 inflate_bytes(bad)
+
+    def test_streamed_jewel_parts(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            raw = bytes(range(256)) * 10000
+            encoded = zlib.compress(raw)
+            a, b, out = root / "a", root / "b", root / "out"
+            a.write_bytes(encoded[:17])
+            b.write_bytes(encoded[17:])
+            self.assertEqual(inflate_files([a, b], out), len(raw))
+            self.assertEqual(out.read_bytes(), raw)
+            with self.assertRaises(ProbeError):
+                inflate_files([a], root / "truncated")
+            with self.assertRaises(ProbeError):
+                inflate_files([a, b], root / "limited", limit=len(raw)-1)
+            b.write_bytes(encoded[17:] + b"extra")
+            with self.assertRaises(ProbeError):
+                inflate_files([a, b], root / "extra")
+
+    def test_bounded_worker_exit(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            self.assertEqual(worker_exit_code(root, -1073741819), "worker_exit_starting_c0000005")
+            (root / "worker-stage.txt").write_text("lua", encoding="ascii")
+            self.assertEqual(worker_exit_code(root, 1), "worker_exit_lua_00000001")
+            (root / "worker-stage.txt").write_text("private path", encoding="ascii")
+            self.assertEqual(worker_exit_code(root, 0), "worker_exit_starting_00000000")
 
     def test_xml_dtd_denied(self):
         with tempfile.TemporaryDirectory() as root:

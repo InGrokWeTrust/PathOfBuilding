@@ -60,7 +60,13 @@ local function reap()
 			load_prompt=true,load_mode=true,load_transition=true,load_popup=true,
 			source_dirty=true,source_commit=true,source_changed=true,scratch_space=true,worker_failed=true,
 			report_schema=true,archive_limit=true,reference_input=true,runtime_missing=true,reference_path=true,
-			host_unavailable=true,timeout=true}
+			host_unavailable=true,timeout=true,jewel_data=true}
+		if type(value.phase)=="string" then
+			local stage,code=value.phase:match("^worker_exit_(%a+)_([0-9a-f]+)$")
+			if stage and #code==8 and (stage=="starting" or stage=="dll" or stage=="lua" or stage=="close" or stage=="report") then
+				allowed[value.phase]=true
+			end
+		end
 		if allowed[value.phase] and type(value.line)=="number" and value.line%1==0 and value.line>=0 and value.line<=1000000 then
 			job.diagnostic=value.phase
 			if type(value.module)=="string" and #value.module<=64 and value.module:match("^[%w_]+%.lua$") then

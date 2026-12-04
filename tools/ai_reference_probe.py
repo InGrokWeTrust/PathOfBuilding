@@ -25,6 +25,11 @@ MAX_ARCHIVE = 2 * 1024 * 1024 * 1024
 MAX_REPORT = 16384
 MAX_COMPRESSED = 64 * 1024 * 1024
 MAX_INFLATED = 512 * 1024 * 1024
+MAX_JEWEL_TOTAL = 2 * 1024 * 1024 * 1024
+JEWEL_NAMES = ("GloriousVanity", "LethalPride", "BrutalRestraint", "MilitantFaith",
+               "ElegantHubris", "HeroicTragedy", "AbyssTecrod", "AbyssUlaman",
+               "AbyssKurgal", "AbyssAmanamu", "AbyssZorath")
+WORKER_STAGES = {"starting", "dll", "lua", "close", "report"}
 METRICS = frozenset("""CombinedDPS TotalEHP PhysicalMaximumHitTaken ChaosMaximumHitTaken
 Life LifeUnreserved Mana ManaUnreserved AIAssessmentPreservation AIAssessmentReferenceMet
 AIResourceSkillCount AIResourceCalculatedCount AttributeRequirementsMet MainSkillManaAffordable
@@ -53,6 +58,71 @@ def inflate_bytes(data, limit=MAX_INFLATED):
         return output
     except zlib.error:
         raise ProbeError("compressed_stream") from None
+
+
+def inflate_files(parts, target, limit=MAX_INFLATED):
+    """Stream an exact single zlib/gzip member, including numbered file parts."""
+    compressed = 0
+    written = 0
+    decoder = zlib.decompressobj(zlib.MAX_WBITS | 32)
+    try:
+        with target.open("xb") as out:
+            for part in parts:
+                with part.open("rb") as inp:
+                    while True:
+                        chunk = inp.read(65536)
+                        if not chunk:
+                            break
+                        compressed += len(chunk)
+                        if compressed > MAX_COMPRESSED or decoder.eof:
+                            raise ProbeError("jewel_data")
+                        while chunk:
+                            data = decoder.decompress(chunk, min(1024 * 1024, limit - written + 1))
+                            written += len(data)
+                            if written > limit or decoder.unused_data:
+                                raise ProbeError("jewel_data")
+                            out.write(data)
+                            chunk = decoder.unconsumed_tail
+            if not decoder.eof or not written:
+                raise ProbeError("jewel_data")
+    except zlib.error:
+        raise ProbeError("jewel_data") from None
+    return written
+
+
+def prepare_jewel_tables(scratch):
+    source = scratch / "src" / "Data" / "TimelessJewelData"
+    target = scratch / "private" / "jewel-data"
+    target.mkdir()
+    total = 0
+    for name in JEWEL_NAMES:
+        single = source / (name + ".zip")
+        parts = list(source.glob(name + ".zip.part*"))
+        if single.is_file() and not parts:
+            parts = [single]
+        elif not single.exists() and parts and len(parts) <= 32:
+            expected = [source / (name + ".zip.part" + str(i)) for i in range(len(parts))]
+            if set(parts) != set(expected) or not all(p.is_file() for p in expected):
+                raise ProbeError("jewel_data")
+            parts = expected
+        else:
+            raise ProbeError("jewel_data")
+        free = shutil.disk_usage(scratch).free
+        limit = min(MAX_INFLATED, MAX_JEWEL_TOTAL - total, free - 256 * 1024 * 1024)
+        if limit <= 0:
+            raise ProbeError("scratch_space")
+        total += inflate_files(parts, target / (name + ".bin"), limit)
+
+
+def worker_exit_code(scratch, returncode):
+    try:
+        with (scratch / "worker-stage.txt").open("r", encoding="ascii") as f:
+            stage = f.read(32)
+    except (OSError, UnicodeError):
+        stage = "starting"
+    if stage not in WORKER_STAGES:
+        stage = "starting"
+    return "worker_exit_" + stage + "_" + format(returncode & 0xffffffff, "08x")
 
 
 def read_xml(path):
@@ -153,6 +223,9 @@ def lua_worker():
     runtime = scratch / "runtime"
     if src.name != "src" or not (scratch / "reference-input.xml").is_file() or not (scratch / "private").is_dir():
         raise ProbeError("worker_directory")
+    def stage(name):
+        (scratch / "worker-stage.txt").write_text(name, encoding="ascii")
+    stage("dll")
     # Check architecture before loading a DLL.
     dllpath = runtime / "lua51.dll"
     with dllpath.open("rb") as handle:
@@ -181,29 +254,6 @@ def lua_worker():
         load = bind("luaL_loadfile", integer, ptr, ctypes.c_char_p)
         call = bind("lua_pcall", integer, ptr, integer, integer, integer)
         string = bind("lua_tolstring", ptr, ptr, integer, ctypes.POINTER(ctypes.c_size_t))
-        luatype = bind("lua_type", integer, ptr, integer)
-        pushnil = bind("lua_pushnil", None, ptr)
-        callback_type = ctypes.CFUNCTYPE(integer, ptr)
-        pushcallback = bind("lua_pushcclosure", None, ptr, callback_type, integer)
-
-        @callback_type
-        def inflate(state):
-            # A callback must never raise across the C boundary. Returning nil
-            # makes the Lua wrapper fail closed, without publishing partial data.
-            try:
-                if luatype(state, 1) != 4:
-                    raise ProbeError("compressed_type")
-                length = ctypes.c_size_t()
-                data = string(state, 1, ctypes.byref(length))
-                if not data or not 0 < length.value <= MAX_COMPRESSED:
-                    raise ProbeError("compressed_size")
-                decoded = inflate_bytes(ctypes.string_at(data, length.value))
-                push(state, decoded, len(decoded))
-                return 1
-            except Exception:
-                pushnil(state)
-                return 1
-
         state = new()
         if not state:
             raise ProbeError("runtime_state")
@@ -212,8 +262,7 @@ def lua_worker():
             marker = b"reference-probe-v1"
             push(state, marker, len(marker))
             setfield(state, -10002, b"AI_REFERENCE_ISOLATED_WORKER")
-            pushcallback(state, inflate, 0)
-            setfield(state, -10002, b"AI_REFERENCE_INFLATE")
+            stage("lua")
             if load(state, b"Modules/AIReferenceWorker.lua") or call(state, 0, 1, 0):
                 raise ProbeError("lua_execution")
             length = ctypes.c_size_t()
@@ -222,7 +271,9 @@ def lua_worker():
                 raise ProbeError("report_size")
             report = validate_report(json.loads(ctypes.string_at(result, length.value)))
         finally:
+            stage("close")
             close(state)
+    stage("report")
     with (scratch / "reference-result.json").open("x", encoding="utf-8") as out:
         json.dump(report, out, allow_nan=False)
 
@@ -245,6 +296,7 @@ def probe(reference, expected_commit):
         if shutil.disk_usage(scratch).free < 3 * 1024**3:
             raise ProbeError("scratch_space")
         stage_checkout(root, scratch, commit)
+        prepare_jewel_tables(scratch)
         (scratch / "reference-input.xml").write_bytes(raw)
         # Child receives no mailbox, account, proxy or user-specific variables.
         env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
@@ -259,7 +311,7 @@ def probe(reference, expected_commit):
         )
         output = scratch / "reference-result.json"
         if child.returncode or not output.is_file():
-            raise ProbeError("worker_failed")
+            raise ProbeError(worker_exit_code(scratch, child.returncode))
         if not 0 < output.stat().st_size <= MAX_REPORT:
             raise ProbeError("report_size")
         report = validate_report(json.loads(output.read_text(encoding="utf-8")))
