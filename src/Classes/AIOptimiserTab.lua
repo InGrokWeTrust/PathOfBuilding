@@ -195,7 +195,7 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		end
 		self.controls[delta<0 and "budget_previous" or "budget_next"]=button
 	end
-	for index,page in ipairs({{"status","Status"},{"recovery","Recovery"}}) do
+	for index,page in ipairs({{"status","Status"},{"recovery","Recovery"},{"preview","Preview"}}) do
 		local id=page[1]
 		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 			{196+(index-1)*140,110,132,22},page[2],function() self.workflowPage=id end)
@@ -219,6 +219,21 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	end
 	self.controls.recovery_verify_backup=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{362,174,156,26},"Verify local backup",function() self:RecoveryAction("verify_backup") end)
+	for index,entry in ipairs({{"preview","Compare backup"},{"approve","Approve copy test"},{"cancel","Cancel preview"}}) do
+		local id=entry[1]
+		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*140,140,132,26},entry[2],function() self:RecoveryPreviewAction(id) end)
+		button.enabled=function()
+			local view=self:GetRecoveryPreviewView()
+			if id=="approve" then return view.state=="previewed" and view.eligible end
+			if id=="cancel" then return view.state~="not_previewed" end
+			return true
+		end
+		self.controls["preview_"..id]=button
+	end
+	local preview=require("Modules.AIRecoveryPreview")
+	local previewOK,pp,pn=pcall(preview.fixture)
+	self.previewFixture={passed=previewOK and pp or 0,total=16,ok=previewOK and pp==16 and pn==16}
 	local backup=require("Modules.AIRecoveryBackup")
 	local backupOK,bp,bn=pcall(backup.fixture)
 	self.backupFixture={passed=backupOK and bp or 0,total=14,ok=backupOK and bp==14 and bn==14}
@@ -959,6 +974,51 @@ function AIOptimiserTabClass:RecoveryAction(action)
 	local ok,result=pcall(trade.AIRecoveryAction,trade,self.build,action)
 	self.recoveryNotice=ok and result or "unavailable"
 end
+function AIOptimiserTabClass:GetRecoveryPreviewView()
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	if trade then
+		local ok,v=pcall(trade.AIGetRecoveryPreviewView,trade,self.build)
+		if ok and type(v)=="table" then return v end
+	end
+	return {state="not_previewed"}
+end
+function AIOptimiserTabClass:RecoveryPreviewAction(action)
+	if not self.previewFixture.ok or not self.backupFixture.ok or not self.recoveryFixture.ok then self.previewNotice="fixture"; return end
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	if not trade then self.previewNotice="unavailable"; return end
+	local ok,result=pcall(trade.AIRecoveryPreviewAction,trade,self.build,action)
+	self.previewNotice=ok and result or "unavailable"
+end
+function AIOptimiserTabClass:DrawRecoveryPreview(x,y,width)
+	local v=self:GetRecoveryPreviewView()
+	local f=self.previewFixture
+	drawRow(x,y,width,"Preview self-checks",(f.ok and "^2" or "^1")..number(f.passed).."/"..number(f.total))
+	local messages={not_previewed="Compare the saved file and local backup first.",previewed="Saved XML comparison completed.",
+		acknowledged="Copy-test preview acknowledged. No file written.",preview_cancelled="Preview cancelled.",
+		preview_stale="Preview stale. Compare again.",preview_invalid="Saved XML comparison rejected.",
+		backup_missing="No backup for this saved path.",backup_invalid="Backup integrity or identity rejected.",
+		backup_io="Backup storage unavailable.",read="Saved file unavailable.",path="Saved XML path unavailable.",
+		preservation="Native preservation check failed.",fixture="Recovery self-check failed.",
+		unavailable="Preview unavailable.",format="Saved XML format rejected.",size="Saved XML size invalid.",
+		sections="Saved XML sections invalid.",level="Saved level invalid.",identity="Saved path identity differs."}
+	local notice=v.state=="preview_stale" and v.state or self.previewNotice or v.state
+	DrawString(x,y+22,"LEFT",14,"VAR","^7"..fitText(messages[notice] or messages.unavailable,width))
+	if v.changes then
+		drawRow(x,y+46,width,"Saved / backup level",number(v.currentLevel).." / "..number(v.backupLevel))
+		drawRow(x,y+64,width,"Saved / backup XML bytes",number(v.currentBytes).." / "..number(v.backupBytes))
+		drawRow(x,y+82,width,"Exact byte comparison",v.identical and "^2Identical" or "^xFFD080Different")
+		local labels={Build="Build metadata / saved stats",Items="Equipment",Skills="Skill gems",Tree="Passive tree",Config="Configuration",Other="Other saved sections"}
+		for i,key in ipairs({"Build","Items","Skills","Tree","Config","Other"}) do
+			drawRow(x,y+82+i*18,width,labels[key],v.changes[key] and "^xFFD080Different" or "^7Same")
+		end
+		drawRow(x,y+208,width,"Native preservation / expires (s)","7/7 / "..number(v.remaining))
+		drawRow(x,y+226,width,"Copy-test acknowledgement",v.dirty and "^xFFD080Unsaved changes - blocked"
+			or v.state=="acknowledged" and "^2Acknowledged" or "^8Not acknowledged")
+	end
+	drawWrapped(x,y+256,width,"^xFFD080Saved XML structure only, not calculated build gains or live state.")
+	drawWrapped(x,y+298,width,"^7Approval is local and expires. Restoration and copy publication are disabled.")
+end
+
 function AIOptimiserTabClass:DrawRecovery(x,y,width)
 	local view=self:GetRecoveryView()
 	local f,b=self.recoveryFixture,self.backupFixture
@@ -1090,12 +1150,17 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	for _,id in ipairs({"allocations","marginal","frontier","previous","next"}) do
 		self.controls["budget_"..id].shown=function() return wide and self.panelId=="budget" and self.height>=540 and self.width>=640 end
 	end
-	for _,id in ipairs({"status","recovery"}) do
+	for _,id in ipairs({"status","recovery","preview"}) do
 		self.controls["workflow_"..id].shown=function() return wide and self.panelId=="workflow" end
 	end
 	for _,id in ipairs({"capture","compare","backup","verify_backup"}) do
 		self.controls["recovery_"..id].shown=function()
 			return wide and self.panelId=="workflow" and self.workflowPage=="recovery"
+		end
+	end
+	for _,id in ipairs({"preview","approve","cancel"}) do
+		self.controls["preview_"..id].shown=function()
+			return wide and self.panelId=="workflow" and self.workflowPage=="preview"
 		end
 	end
 	self:ProcessControlsInput(inputEvents,viewPort)
@@ -1114,6 +1179,7 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	DrawString(self.x+196,self.y+84,"LEFT",18,"VAR",panel.label)
 	if panel.id=="workflow" then
 		if self.height<560 or self.width<660 then drawWrapped(self.x+196,self.y+116,self.width-220,"Enlarge the window to view workflow status.")
+		elseif self.workflowPage=="preview" then self:DrawRecoveryPreview(self.x+196,self.y+180,self.width-220)
 		elseif self.workflowPage=="recovery" then self:DrawRecovery(self.x+196,self.y+214,self.width-220)
 		else self:DrawWorkflow(self.x+196,self.y+140,self.width-220) end
 		self:DrawControls(viewPort)

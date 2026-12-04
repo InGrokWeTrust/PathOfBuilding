@@ -6016,7 +6016,70 @@ end
 -- calculation, approval, dispatch, saved-build change or recommendation.
 -- Explicit local UI action only, with the existing seven-category guard.
 -- A saved-file snapshot is NOT proof of matching live/unsaved build state.
+-- Include the actual component flags, not just the cached unsaved indicator.
+local function bridgeRecoveryDirty(build)
+	if build.unsaved or build.modFlag or build.buildFlag then return true end
+	for _,key in ipairs({"notesTab","partyTab","configTab","treeTab","spec","skillsTab","itemsTab","calcsTab"}) do
+		local component=build[key]
+		if not component or component.modFlag then return true end
+	end
+	return not not build.treeTab.searchFlag
+end
+function TradeQueryClass:AIRecoveryPreviewAction(build,action)
+	local old=self.aiRecoveryPreview
+	-- Every failed action/cancellation revokes the session acknowledgement.
+	self.aiRecoveryPreview=nil
+	if action=="cancel" then return "preview_cancelled" end
+	if action~="preview" and action~="approve" then return "unavailable" end
+	if self.itemsTab.build~=build or build.buildFlag or self.aiBridgeBusy
+		or not build.calcsTab or not build.calcsTab.mainOutput
+		or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext
+			and self.tradeQueryGenerator.calcContext.co) then return "unavailable" end
+	local preview=require("Modules.AIRecoveryPreview")
+	local recovery=require("Modules.AIRecoverySnapshot")
+	local backup=require("Modules.AIRecoveryBackup")
+	local failure
+	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+		local root=os.getenv("LOCALAPPDATA")
+		if not root or root=="" then failure="backup_io"; return nil,99 end
+		local current,why=recovery.read(build.dbFileName)
+		if not current then failure=why; return nil,99 end
+		local saved,backupWhy=backup.load(root.."/PoBTradeBridge/",build.dbFileName)
+		if not saved then failure=backupWhy; return nil,99 end
+		local value,err
+		if action=="preview" then
+			value,err=preview.preview(current,saved,build.outputRevision,os.time())
+		else
+			value,err=preview.approve(old,current,saved,build.outputRevision,os.time(),bridgeRecoveryDirty(build))
+		end
+		if not value then failure=err; return nil,99 end
+		return value
+	end,self.AIProgressionPreservationSnapshot)
+	if not audit or audit.categories~=7 or audit.unchanged~=1 then return "preservation" end
+	if not result then return failure or "unavailable" end
+	self.aiRecoveryPreview=result
+	return result.state
+end
+
+function TradeQueryClass:AIGetRecoveryPreviewView(build)
+	local p=self.aiRecoveryPreview
+	if not p or self.itemsTab.build~=build then return {state="not_previewed"} end
+	local now=os.time()
+	local preview=require("Modules.AIRecoveryPreview")
+	local eligible=preview.eligible(p,build.dbFileName,build.outputRevision,now,bridgeRecoveryDirty(build))
+	if not eligible and (p.path~=build.dbFileName or p.revision~=build.outputRevision or now<p.at or now>=p.expires) then
+		return {state="preview_stale"}
+	end
+	-- Display evidence only; never return raw XML or approval capability to UI.
+	local changes={}
+	for _,key in ipairs({"Build","Items","Skills","Tree","Config","Other"}) do changes[key]=p.changes[key] end
+	return {state=p.state,eligible=eligible,dirty=bridgeRecoveryDirty(build),
+		remaining=math.max(0,p.expires-now),changes=changes,identical=p.identical,
+		currentLevel=p.currentLevel,backupLevel=p.backupLevel,currentBytes=p.currentBytes,backupBytes=p.backupBytes}
+end
+
 function TradeQueryClass:AIRecoveryAction(build,action)
+	self.aiRecoveryPreview=nil
 	if self.itemsTab.build~=build or build.buildFlag or self.aiBridgeBusy
 		or not build.calcsTab or not build.calcsTab.mainOutput
 		or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext
