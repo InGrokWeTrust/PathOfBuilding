@@ -1094,10 +1094,29 @@ function AIOptimiserTabClass:ReferenceFolderBrowse()
 	reload(controls.directory.buf)
 	main:OpenPopup(592,248,"Windows picker unavailable - folder list",controls,nil,nil,"cancel")
 end
+-- Only a successful guarded capture for this exact draft can display Loaded.
+-- Verification describes the last check, not continuous on-disk monitoring.
+local function referenceLoadState(view,draft,imported,notice)
+	if type(view)~="table" then return "unavailable" end
+	if imported and imported==draft and view.level~=nil and view.categories==7
+		and (view.state=="captured" or view.state=="verified") and notice==view.state then
+		return view.state=="verified" and "verified" or "loaded"
+	end
+	if imported and imported~=draft then return draft~="" and "selected" or "empty" end
+	local state=notice or view.state
+	if state=="unavailable" then return "unavailable" end
+	if state~="not_captured" and state~="captured" and state~="verified" then return "failed" end
+	return draft~="" and "selected" or "empty"
+end
 function AIOptimiserTabClass:ReferenceAction(action)
 	if not self.referenceFixture.ok and action~="clear" then return end
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
-	if not trade then self.referenceNotice="unavailable"; return end
+	if not trade then
+		self.referenceNotice="unavailable"
+		self.referenceImportedPath=nil
+		if action=="clear" then self.controls.reference_path:SetText("") end
+		return
+	end
 	local ok,result=pcall(trade.AIReferenceAction,trade,self.build,action,self.controls.reference_path.buf)
 	self.referenceNotice=ok and result or "unavailable"
 	if action=="capture" then
@@ -1120,20 +1139,38 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 		selection="Unsupported or invalid saved selections.",format="Invalid saved XML.",sections="Missing or duplicate sections.",
 		read="Cannot read reference file.",size="Reference exceeds file size limit or is empty.",level="Invalid saved character level.",
 		preservation="Preservation failed; reference discarded.",identity="No matching reference.",unavailable="Reference action unavailable."}
-	local state=self.referenceNotice or v.state
-	if self.referenceImportedPath and self.referenceImportedPath~=self.controls.reference_path.buf then
-		drawWrapped(x,y+108,width,"Path changed; previous capture only. Import the selected XML.")
-	else
-		drawWrapped(x,y+108,width,messages[state] or "Reference action unavailable.")
-	end
-	drawRow(x,y+132,width,"Windows / fallback checks",number(self.referenceWindowsFixture.passed).."/10 | "..number(self.referenceBrowserFixture.passed).."/16")
-	drawRow(x,y+152,width,"Reference checks",number(f.passed).."/"..number(f.total))
-	drawRow(x,y+172,width,"Level / XML bytes",v.level and (number(v.level).." / "..number(v.bytes)) or "Unknown")
-	drawRow(x,y+192,width,"Preservation (last action)",v.categories and "7/7" or "Not established")
-	drawRow(x,y+212,width,"Damage target","Awaiting native evaluation")
-	drawRow(x,y+232,width,"EHP target","Awaiting native evaluation")
-	drawRow(x,y+252,width,"Target budget / league","Not supplied")
-	drawWrapped(x,y+278,width,"Isolated native evaluator not connected. Saved XML stats are not performance evidence. No trade, export or optimisation dispatched.")
+	local draft=self.controls.reference_path.buf
+	local state=referenceLoadState(v,draft,self.referenceImportedPath,self.referenceNotice)
+	local loaded=state=="loaded" or state=="verified"
+	local labels={loaded="XML file loaded",verified="XML file loaded - verified",selected="XML file selected - not loaded",
+		empty="No XML file loaded",failed="XML file not loaded - import failed",unavailable="XML file not loaded - unavailable"}
+	-- Draw a read-only, high-contrast status field beneath the action buttons.
+	SetDrawColor(0.08,0.08,0.08)
+	DrawImage(nil,x,y+108,width,32)
+	if loaded then SetDrawColor(0.30,0.66,0.36)
+	elseif state=="failed" or state=="unavailable" then SetDrawColor(0.72,0.32,0.30)
+	else SetDrawColor(0.55,0.55,0.55) end
+	DrawImage(nil,x,y+108,width,1)
+	DrawImage(nil,x,y+139,width,1)
+	DrawImage(nil,x,y+108,1,32)
+	DrawImage(nil,x+width-1,y+108,1,32)
+	SetDrawColor(1,1,1)
+	DrawString(x+10,y+116,"LEFT",16,"VAR",(loaded and "^2" or "^7")..labels[state])
+	local detail
+	if loaded then
+		detail=state=="verified" and "Reference bytes matched at last check; session only." or "Reference captured in this session; not the active build."
+	elseif state=="selected" then detail="Click Import XML to load the selected reference."
+	elseif state=="empty" then detail="Browse or enter an XML path to begin."
+	else detail=messages[self.referenceNotice or v.state] or "Reference action unavailable." end
+	drawWrapped(x,y+150,width,detail)
+	drawRow(x,y+198,width,"Windows / fallback checks",number(self.referenceWindowsFixture.passed).."/10 | "..number(self.referenceBrowserFixture.passed).."/16")
+	drawRow(x,y+218,width,"Reference checks",number(f.passed).."/"..number(f.total))
+	drawRow(x,y+238,width,"Level / XML bytes",loaded and (number(v.level).." / "..number(v.bytes)) or "Unknown")
+	drawRow(x,y+258,width,"Preservation (last action)",loaded and "7/7" or "Not established")
+	drawRow(x,y+278,width,"Damage target","Awaiting native evaluation")
+	drawRow(x,y+298,width,"EHP target","Awaiting native evaluation")
+	drawRow(x,y+318,width,"Target budget / league","Not supplied")
+	drawWrapped(x,y+346,width,"Isolated native evaluator not connected. Saved XML stats are not performance evidence. No trade, export or optimisation dispatched.")
 end
 function AIOptimiserTabClass:GetRecoveryView()
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
