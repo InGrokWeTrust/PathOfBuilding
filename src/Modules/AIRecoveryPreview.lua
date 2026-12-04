@@ -68,9 +68,10 @@ function M.fixture()
 	end
 	local a,b=record(raw),record(raw)
 	local p=M.preview(a,b,1,100)
-	local changed=record(raw:gsub("<Items/>",'<Items><Item id="1"/></Items>'))
+	-- gsub returns both text and replacement count; keep only the text.
+	local changed=record((raw:gsub("<Items/>",'<Items><Item id="1"/></Items>')))
 	local d=M.preview(changed,b,1,100)
-	local other=record(raw:gsub("</PathOfBuilding>","<Notes>new</Notes></PathOfBuilding>"))
+	local other=record((raw:gsub("</PathOfBuilding>","<Notes>new</Notes></PathOfBuilding>")))
 	local e=M.preview(other,b,1,100)
 	local approved=M.approve(p,a,b,1,101,false)
 	local count=0
