@@ -6029,6 +6029,7 @@ function TradeQueryClass:AIRecoveryCopyAction(build,action)
 	local approval=self.aiRecoveryPreview
 	-- Consume approval on every copy action, including rejected attempts.
 	self.aiRecoveryPreview=nil
+	self.aiRecoveryPreviewRevoked=nil
 	self.aiRecoveryCopyCheck=nil
 	if action~="publish" and action~="verify" then return "unavailable" end
 	if self.itemsTab.build~=build or build.buildFlag or self.aiBridgeBusy
@@ -6088,6 +6089,7 @@ function TradeQueryClass:AIRecoveryPreviewAction(build,action)
 	local old=self.aiRecoveryPreview
 	-- Every failed action/cancellation revokes the session acknowledgement.
 	self.aiRecoveryPreview=nil
+	self.aiRecoveryPreviewRevoked=nil
 	if action=="cancel" then return "preview_cancelled" end
 	if action~="preview" and action~="approve" then return "unavailable" end
 	if self.itemsTab.build~=build or build.buildFlag or self.aiBridgeBusy
@@ -6122,23 +6124,28 @@ end
 
 function TradeQueryClass:AIGetRecoveryPreviewView(build)
 	local p=self.aiRecoveryPreview
-	if not p or self.itemsTab.build~=build then return {state="not_previewed"} end
+	if self.itemsTab.build~=build then return {state="not_previewed"} end
+	if not p then return {state=self.aiRecoveryPreviewRevoked and "preview_stale" or "not_previewed"} end
 	local now=os.time()
 	local preview=require("Modules.AIRecoveryPreview")
-	local eligible=preview.eligible(p,build.dbFileName,build.outputRevision,now,bridgeRecoveryDirty(build))
-	if not eligible and (p.path~=build.dbFileName or p.revision~=build.outputRevision or now<p.at or now>=p.expires) then
+	local dirty=bridgeRecoveryDirty(build)
+	if preview.revoked(p,build.dbFileName,build.outputRevision,now,dirty) then
+		self.aiRecoveryPreview=nil
+		self.aiRecoveryPreviewRevoked=true
 		return {state="preview_stale"}
 	end
+	local eligible=preview.eligible(p,build.dbFileName,build.outputRevision,now,dirty)
 	-- Display evidence only; never return raw XML or approval capability to UI.
 	local changes={}
 	for _,key in ipairs({"Build","Items","Skills","Tree","Config","Other"}) do changes[key]=p.changes[key] end
-	return {state=p.state,eligible=eligible,dirty=bridgeRecoveryDirty(build),
+	return {state=p.state,eligible=eligible,dirty=dirty,
 		remaining=math.max(0,p.expires-now),changes=changes,identical=p.identical,
 		currentLevel=p.currentLevel,backupLevel=p.backupLevel,currentBytes=p.currentBytes,backupBytes=p.backupBytes}
 end
 
 function TradeQueryClass:AIRecoveryAction(build,action)
 	self.aiRecoveryPreview=nil
+	self.aiRecoveryPreviewRevoked=nil
 	if self.itemsTab.build~=build or build.buildFlag or self.aiBridgeBusy
 		or not build.calcsTab or not build.calcsTab.mainOutput
 		or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext

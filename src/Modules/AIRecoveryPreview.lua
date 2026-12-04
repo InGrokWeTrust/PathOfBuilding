@@ -50,6 +50,13 @@ function M.eligible(p,path,revision,now,dirty)
 		and p.path==path and p.revision==revision and type(now)=="number"
 		and now>=p.at and now<p.expires and dirty==false
 end
+-- A dirty or stale acknowledged preview cannot become usable again.
+-- The caller must discard it; a fresh comparison and acknowledgement is required.
+function M.revoked(p,path,revision,now,dirty)
+	if type(p)~="table" then return true end
+	return p.path~=path or p.revision~=revision or type(now)~="number"
+		or now<p.at or now>=p.expires or (p.state=="acknowledged" and dirty~=false)
+end
 function M.approve(p,current,backup,revision,now,dirty)
 	if type(current)~="table" or type(backup)~="table"
 		or not M.eligible(p,current.path,revision,now,dirty) or p.state~="previewed"
@@ -93,9 +100,12 @@ function M.fixture()
 		M.approve(approved,a,b,1,101,false)==nil,
 		M.approve(nil,a,b,1,101,false)==nil,
 		M.eligible(p,"other.xml",1,101,false)==false,
+		approved and M.revoked(approved,a.path,1,101,true),
+		approved and M.revoked(approved,a.path,1,220,false),
+		approved and not M.revoked(approved,a.path,1,101,false),
 	}
 	local passed=0
-	for i=1,16 do if checks[i] then passed=passed+1 end end
-	return passed,16
+	for i=1,19 do if checks[i] then passed=passed+1 end end
+	return passed,19
 end
 return M

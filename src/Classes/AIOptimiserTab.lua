@@ -244,7 +244,7 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.copyFixture={passed=copyOK and cp or 0,total=16,ok=copyOK and cp==16 and cn==16}
 	local preview=require("Modules.AIRecoveryPreview")
 	local previewOK,pp,pn=pcall(preview.fixture)
-	self.previewFixture={passed=previewOK and pp or 0,total=16,ok=previewOK and pp==16 and pn==16}
+	self.previewFixture={passed=previewOK and pp or 0,total=19,ok=previewOK and pp==19 and pn==19}
 	local backup=require("Modules.AIRecoveryBackup")
 	local backupOK,bp,bn=pcall(backup.fixture)
 	self.backupFixture={passed=backupOK and bp or 0,total=14,ok=backupOK and bp==14 and bn==14}
@@ -268,6 +268,13 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		if self.panels[panel.id]==panel and self.controls["panel_"..panel.id] then navigationPassed=navigationPassed+1 end
 	end
 	self.integrationChecks[#self.integrationChecks+1]={name="Panel registration",passed=navigationPassed,total=#panels,ok=navigationPassed==#panels}
+	-- Reuse the same fixture evidence that gates recovery actions. Do not run
+	-- additional file I/O or repeat fixture execution on opening the dashboard.
+	for _,entry in ipairs({{"Recovery snapshot",self.recoveryFixture},{"Recovery backup",self.backupFixture},
+		{"Recovery preview / approval",self.previewFixture},{"Isolated recovery copy",self.copyFixture}}) do
+		local f=entry[2]
+		self.integrationChecks[#self.integrationChecks+1]={name=entry[1],passed=f.passed,total=f.total,ok=f.ok}
+	end
 	self.controls.settings_budget=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
 		{374,119,156,workspaceFieldHeight},"10",nil,"%D",2)
 	self.controls.settings_target=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
@@ -371,12 +378,15 @@ end
 function AIOptimiserTabClass:DrawDashboard(x,y,width)
 	if self.dashboardPage=="integration" then
 		DrawString(x,y,"LEFT",14,"VAR","^7Local disposable UI checks (not native engine regression)")
+		local passed,total,allOK=0,0,true
 		for i,c in ipairs(self.integrationChecks) do
 			drawRow(x,y+i*22,width,c.name,(c.ok and "^2" or "^1")..number(c.passed).."/"..number(c.total))
+			passed=passed+c.passed; total=total+c.total; allOK=allOK and c.ok
 		end
-		drawWrapped(x,y+114,width,"^7Read-only comparisons. Session settings are not launcher approval.")
-		drawWrapped(x,y+162,width,"^7Historical results require fresh native evaluation. No automatic allocation, purchases, or trade dispatch.")
-		drawWrapped(x,y+230,width,"^7Existing local mailbox and console remain the execution path.")
+		drawRow(x,y+204,width,"Total integration checks",(allOK and "^2" or "^1")..number(passed).."/"..number(total))
+		drawWrapped(x,y+238,width,"^7Fixtures only; not proof of current file integrity or native engine regression.")
+		drawWrapped(x,y+280,width,"^7Workflow / Copy test verifies the saved file, backup and isolated copy locally.")
+		drawWrapped(x,y+322,width,"^7No automatic allocation, trade dispatch or original-build restoration.")
 		return
 	end
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
@@ -1031,10 +1041,10 @@ function AIOptimiserTabClass:DrawRecoveryCopy(x,y,width)
 		drawRow(x,y+96,width,"Recovered level / XML bytes",number(v.level).." / "..number(v.bytes))
 		drawRow(x,y+116,width,"Copy matches backup","^2Identical")
 		drawRow(x,y+136,width,"Source and backup at last check",v.sourceMatch and "Identical" or "Different")
-		drawRow(x,y+156,width,"Original and backup preserved","^2Verified at last check")
+		drawRow(x,y+156,width,"Source / backup unchanged during check","^2Verified")
 		drawRow(x,y+176,width,"Native preservation / check age","7/7 / "..number(v.age).."s")
 	end
-	drawWrapped(x,y+206,width,"^xFFD080Separate local XML only. No build is loaded or replaced.")
+	drawWrapped(x,y+206,width,"^xFFD080Last verification only. Separate local XML; no build loaded or replaced.")
 	drawWrapped(x,y+248,width,"^7Compare and approve on Preview, then create the copy here. Approval is single-use.")
 	drawWrapped(x,y+290,width,"^7Location: %LOCALAPPDATA%/PoBTradeBridge. Verify again after restart.")
 end
@@ -1051,7 +1061,7 @@ function AIOptimiserTabClass:DrawRecoveryPreview(x,y,width)
 		preservation="Native preservation check failed.",fixture="Recovery self-check failed.",
 		unavailable="Preview unavailable.",format="Saved XML format rejected.",size="Saved XML size invalid.",
 		sections="Saved XML sections invalid.",level="Saved level invalid.",identity="Saved path identity differs."}
-	local notice=v.state=="preview_stale" and v.state or self.previewNotice or v.state
+	local notice=v.state=="preview_stale" and v.state or (v.state=="not_previewed" and (self.previewNotice=="acknowledged" or self.previewNotice=="previewed")) and v.state or self.previewNotice or v.state
 	DrawString(x,y+22,"LEFT",14,"VAR","^7"..fitText(messages[notice] or messages.unavailable,width))
 	if v.changes then
 		drawRow(x,y+46,width,"Saved / backup level",number(v.currentLevel).." / "..number(v.backupLevel))
