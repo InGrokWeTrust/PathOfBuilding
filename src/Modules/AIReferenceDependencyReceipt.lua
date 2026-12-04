@@ -16,14 +16,15 @@ function M.capture(env,ready)
     if not ok then return M.unavailable("capture") end
     local checked,valid=pcall(function() return require("Modules.AIReferenceDependencies").validate(graph) end)
     if not checked or not valid then return M.unavailable("validation") end
-    return {version=1,status="captured",fixturePassed=34,fixtureTotal=34,graph=graph}
+    return {version=1,status="captured",fixturePassed=34,fixtureTotal=34,graph=graph,
+        expansion=require("Modules.AIReferenceScaling").unavailable("not_captured")}
 end
 function M.validate(v,stats,context,mechanics,resources)
     if type(v)~="table" or v.version~=1 then return false end
     if v.status=="unavailable" then
         return fields(v,{version=true,status=true,reason=true}) and reasons[v.reason]==true
     end
-    if v.status~="captured" or not fields(v,{version=true,status=true,fixturePassed=true,fixtureTotal=true,graph=true})
+    if v.status~="captured" or not fields(v,{version=true,status=true,fixturePassed=true,fixtureTotal=true,graph=true,expansion=true})
         or v.fixturePassed~=34 or v.fixtureTotal~=34 then return false end
     local ok,valid=pcall(function() return require("Modules.AIReferenceDependencies").validate(v.graph) end)
     if not ok or not valid or type(stats)~="table" or type(context)~="table" or context.status~="captured"
@@ -47,7 +48,7 @@ function M.validate(v,stats,context,mechanics,resources)
             elseif edge.state=="absent" and (independent.manaException~=0 or independent.sourceSlot~=0) then return false end
         end
     end
-    return true
+    return require("Modules.AIReferenceScaling").validate(v.expansion,g,mechanics)
 end
 function M.finish(v,stats,context,mechanics,resources)
     local ok,valid=pcall(M.validate,v,stats,context,mechanics,resources)
@@ -90,6 +91,7 @@ function M.summary(target)
             if e.kind=="mana_exception" then s.mana=s.mana+1 else s.socket=s.socket+1 end
         end
     end
+    s.expansion=require("Modules.AIReferenceScaling").summary(v.expansion)
     return s
 end
 function M.fixture()
@@ -99,7 +101,8 @@ function M.fixture()
         skills={{id="AttackFixture",part=1,main=1,state="selected",effects={{id="AttackFixture",support=0}}}},
         edges={{kind="socket_quality",skill=1,effect=1,state="unresolved",role="unknown",slot="",itemId=0,value=0,position=0,group=0,pool=0},
             {kind="mana_exception",skill=1,effect=0,state="applied",role="build_enabling_provisional",slot="Weapon 2",itemId=7,value=73,position=0,group=0,pool=46}}}
-    local v={version=1,status="captured",fixturePassed=34,fixtureTotal=34,graph=g}
+    local v={version=1,status="captured",fixturePassed=34,fixtureTotal=34,graph=g,
+        expansion=require("Modules.AIReferenceScaling").unavailable("not_captured")}
     local stats={AIResourceSkillCount=1,AIResourceCalculatedCount=1,AIAssessmentPreservation=7,AIAssessmentReferenceMet=1,CombinedDPS=100,TotalEHP=200}
     local c={status="captured",part=1,skill="Fixture",assumptions="fixture"}
     local m={complete=1,rows={{main=1,skill="Fixture",manaException=1,sourceSlot=2,triggered=0,ManaCost=73,ManaCostPayablePool=46}}}

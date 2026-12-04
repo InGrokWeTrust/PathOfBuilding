@@ -660,6 +660,8 @@ function calcs.getAIProgressionLevelOutput(build, level, captureReferenceContext
 		or level < build.characterLevel or level > 100 or level % 1 ~= 0 then return nil,11 end
 	local groups = aiDetachedSkillGroups(build)
 	local override = { aiSkillGroups = groups, aiCharacterLevel = level }
+	-- Only the isolated reference caller requests diagnostic native copy provenance.
+	if captureReferenceContext then override.aiReferenceDependencyCapture=true end
 	local output, reason, extra, native = aiPassiveOutput(build, override, nil, captureReferenceContext)
 	if not output then return nil,reason end
 	if native.playerLevel ~= level then return nil,12 end
@@ -1387,7 +1389,7 @@ end
 
 function calcs.getAIResourceProbe(build, override, expectedMain, gemEvidence, mechanicEvidence)
 	local mechanics=require("Modules.AIResourceMechanics")
-	if mechanicEvidence then mechanicEvidence.rows={}; mechanicEvidence.complete=0 end
+	if mechanicEvidence then mechanicEvidence.rows={}; mechanicEvidence.complete=0; mechanicEvidence.identities={} end
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
 	local ok, result = pcall(function()
 		GlobalCache.cachedData["CALCULATOR"] = { }
@@ -1445,6 +1447,10 @@ function calcs.getAIResourceProbe(build, override, expectedMain, gemEvidence, me
 						if valid(out[key]) then row[key]=out[key] end
 					end
 					t_insert(mechanicEvidence.rows,row)
+					-- Process-local native identity; the reference worker removes it before encoding.
+					local effect=selected.activeEffect
+					mechanicEvidence.identities[#mechanicEvidence.rows]={key=uuid,id=effect.grantedEffect.id,
+						part=effect.srcInstance and effect.srcInstance.skillPart or 1,main=row.main}
 				end
 				if status == 0 then
 					totals.AIGemResourceUnaffordableSkills = totals.AIGemResourceUnaffordableSkills + 1

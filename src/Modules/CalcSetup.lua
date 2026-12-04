@@ -1274,6 +1274,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 				elseif item.name:match("Kalandra's Touch") then
 					local otherRing = items[(slotName == "Ring 1" and "Ring 2") or (slotName == "Ring 2" and "Ring 1")]
 					if otherRing and not otherRing.name:match("Kalandra's Touch") then
+						local copied=0
 						for _, mod in ipairs(otherRing.modList or otherRing.slotModList[slot.slotNum] or {}) do
 							-- Filter out SocketedIn type mods
 							for _, tag in ipairs(mod) do
@@ -1285,8 +1286,12 @@ function calcs.initEnv(build, mode, override, specEnv)
 							local modCopy = copyTable(mod)
 							modLib.setSource(modCopy, item.modSource)
 							env.itemModDB:ScaleAddMod(modCopy, scale)
+							copied=copied+1
 
 							::skip_mod::
+						end
+						if override.aiReferenceDependencyCapture and scale>0 and copied>0 then
+							env.aiReferenceRingCopy={reflector=item,partner=otherRing,slot=slotName,count=copied}
 						end
 						-- Adjust multipliers based on other ring
 						for mult, property in pairs({["CorruptedItem"] = "corrupted", ["ShaperItem"] = "shaper", ["ElderItem"] = "elder", ["WarlordItem"] = "adjudicator", ["HunterItem"] = "basilisk", ["CrusaderItem"] = "crusader", ["RedeemerItem"] = "eyrie"}) do

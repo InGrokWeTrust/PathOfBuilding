@@ -16,11 +16,12 @@ class ReferenceDependencyTests(unittest.TestCase):
                            {"kind": "mana_exception", "skill": 1, "effect": 0, "state": "applied",
                             "role": "build_enabling_provisional", "slot": "Weapon 2", "itemId": 7,
                             "value": 73, "position": 0, "group": 0, "pool": 46}]}
-        return ({"version": 1, "status": "captured", "fixturePassed": 34, "fixtureTotal": 34, "graph": graph},
+        return ({"version": 1, "status": "captured", "fixturePassed": 34, "fixtureTotal": 34, "graph": graph,
+                 "expansion": {"version": 1, "status": "unavailable", "reason": "not_captured"}},
                 {"AIResourceSkillCount": 1, "AIResourceCalculatedCount": 1},
                 {"status": "captured", "skill": "Fixture", "part": 1},
                 {"complete": 1, "rows": [{"main": 1, "skill": "Fixture", "manaException": 1,
-                                           "sourceSlot": 2, "triggered": 0, "ManaCost": 73, "ManaCostPayablePool": 46}]},
+                                           "sourceSlot": 2, "triggered": 0, "ManaCost": 73, "ManaCostPayablePool": 46, "manaReason": 2}]},
                 {"ManaCost": 73, "ManaCostPayablePool": 46})
 
     def test_valid_partial(self):
@@ -61,6 +62,41 @@ class ReferenceDependencyTests(unittest.TestCase):
             change(args)
             with self.subTest(case=i), self.assertRaises(ProbeError):
                 validate_dependencies(*args)
+
+    def test_expansion_native_evidence_and_reconciliation(self):
+        args = self.fixture()
+        g = args[0]["graph"]
+        g["items"].extend([{"slot": "Boots", "itemId": 8}, {"slot": "Ring 1", "itemId": 9},
+                           {"slot": "Ring 2", "itemId": 10}])
+        expansion = {"version": 1, "status": "partial", "uptime": "unverified", "fixturePassed": 24,
+                     "fixtureTotal": 24, "strength": 2000,
+                     "rows": [{"kind": "chaos_max_per_str", "scope": "hand1", "value": 2250, "divisor": 80,
+                               "slot": "Boots", "itemId": 8},
+                              {"kind": "convert_physical", "scope": "main", "value": 50, "divisor": 0,
+                               "slot": "", "itemId": 0}],
+                     "links": [{"kind": "ring_reflection", "slot": "Ring 2", "itemId": 10,
+                                "partnerSlot": "Ring 1", "partnerId": 9, "copyCount": 3}],
+                     "resources": [{"skill": 1, "row": 1, "state": "applied", "slot": "Weapon 2",
+                                    "itemId": 7, "role": "build_enabling_provisional"}]}
+        args[0]["expansion"] = expansion
+        self.assertEqual(validate_dependencies(*args), args[0])
+        changes = [
+            lambda v: v.update(uptime="sustained"),
+            lambda v: v.update(strength=True),
+            lambda v: v["rows"][0].update(itemId=7),
+            lambda v: v["rows"][0].update(divisor=0),
+            lambda v: v["rows"][0].update(raw="private"),
+            lambda v: v["rows"][1].update(value=101),
+            lambda v: v["links"][0].update(partnerId=10),
+            lambda v: v["resources"][0].update(row=0),
+            lambda v: v["resources"][0].update(role="replaceable"),
+            lambda v: v["resources"][0].update(key="private"),
+        ]
+        for i, change in enumerate(changes):
+            broken = copy.deepcopy(args)
+            change(broken[0]["expansion"])
+            with self.subTest(case=i), self.assertRaises(ProbeError):
+                validate_dependencies(*broken)
 
     def test_socket_quality_attributed_to_effect(self):
         args = self.fixture()

@@ -238,6 +238,91 @@ def validate_mechanics(value, metrics):
     return value
 
 
+def validate_scaling(value, graph, mechanics):
+    """Validate the fixed native-evidence projection; never infer contribution or uptime."""
+    def require(ok):
+        if not ok:
+            raise ProbeError("report_schema")
+    def fields(v, names):
+        return isinstance(v, dict) and set(v) == set(names.split())
+    def integer(v, lo, hi):
+        return type(v) is int and lo <= v <= hi
+    def num(v):
+        return type(v) in (int, float) and -1e12 < v < 1e12
+    def array(v, cap):
+        return isinstance(v, list) and len(v) <= cap
+    require(isinstance(value, dict) and integer(value.get("version"), 1, 1))
+    if value.get("status") == "unavailable":
+        require(fields(value, "version status reason") and value["reason"] in
+                ("fixture", "capture", "reconciliation", "not_captured"))
+        return
+    require(fields(value, "version status uptime fixturePassed fixtureTotal strength rows links resources")
+            and value["status"] == "partial" and value["uptime"] == "unverified"
+            and integer(value["fixturePassed"], 24, 24) and integer(value["fixtureTotal"], 24, 24)
+            and num(value["strength"]) and value["strength"] >= 0
+            and array(value["rows"], 256) and array(value["links"], 1)
+            and array(value["resources"], 24) and len(value["resources"]) == len(graph["skills"])
+            and mechanics["complete"] == 1)
+    groups = {"actor": ("strength_flat", "strength_inc", "strength_more", "strength_ratio"),
+              "per": ("strength_damage", "strength_block", "chaos_min_per_str", "chaos_max_per_str"),
+              "flag": ("iron_will", "spell_to_attack", "deny_physical", "deny_fire", "deny_cold",
+                       "deny_lightning", "deny_chaos", "deny_all"),
+              "ratio": ("spell_to_attack_ratio",), "derived": ("strength_attack_transfer",),
+              "conversion": tuple("convert_" + d for d in ("physical", "fire", "cold", "lightning")),
+              "gain": tuple("gain_" + d for d in ("physical", "fire", "cold", "lightning"))}
+    kinds = {name: group for group, names in groups.items() for name in names}
+    items = {item["slot"]: item["itemId"] for item in graph["items"]}
+    for e in value["rows"]:
+        require(fields(e, "kind scope value divisor slot itemId") and isinstance(e["kind"], str)
+                and e["kind"] in kinds and e["scope"] in ("actor", "main", "hand1", "hand2")
+                and num(e["value"]) and e["value"] != 0 and num(e["divisor"])
+                and isinstance(e["slot"], str) and integer(e["itemId"], 0, 1000000)
+                and ((e["slot"] == "" and e["itemId"] == 0)
+                     or (e["slot"] != "" and e["itemId"] > 0 and items.get(e["slot"]) == e["itemId"])))
+        k, scope = kinds[e["kind"]], e["scope"]
+        require((e["divisor"] > 0 if k == "per" else e["divisor"] == 0)
+                and (k != "actor" or scope == "actor")
+                and (k != "flag" or (scope == "main" and e["value"] == 1))
+                and (k not in ("conversion", "gain", "derived") or e["itemId"] == 0)
+                and (k != "conversion" or (0 < e["value"] <= 100 and scope != "actor"))
+                and (k != "gain" or (e["value"] > 0 and scope != "actor"))
+                and (k != "ratio" or (scope == "main" and e["value"] > 0))
+                and (k != "derived" or scope == "main")
+                and (e["kind"] != "strength_block" or scope == "actor")
+                and (e["kind"] != "strength_damage" or scope == "main")
+                and (e["kind"] not in ("chaos_min_per_str", "chaos_max_per_str") or scope != "actor"))
+    for e in value["links"]:
+        require(fields(e, "kind slot itemId partnerSlot partnerId copyCount") and e["kind"] == "ring_reflection"
+                and e["slot"] in ("Ring 1", "Ring 2") and e["partnerSlot"] == ("Ring 2" if e["slot"] == "Ring 1" else "Ring 1")
+                and integer(e["itemId"], 1, 1000000) and integer(e["partnerId"], 1, 1000000)
+                and e["itemId"] != e["partnerId"] and items.get(e["slot"]) == e["itemId"]
+                and items.get(e["partnerSlot"]) == e["partnerId"] and integer(e["copyCount"], 1, 256))
+    seen = set()
+    for i, e in enumerate(value["resources"], 1):
+        require(fields(e, "skill row state slot itemId role") and integer(e["skill"], i, i)
+                and integer(e["row"], 0, len(mechanics["rows"])) and integer(e["itemId"], 0, 1000000)
+                and (e["row"] == 0 or e["row"] not in seen))
+        expected = dict(skill=i, row=e["row"], state="unresolved", slot="", itemId=0, role="unknown")
+        if e["row"]:
+            seen.add(e["row"])
+            row = mechanics["rows"][e["row"] - 1]
+            skill = graph["skills"][i - 1]
+            require(row["main"] == skill["main"])
+            if skill["state"] == "disabled":
+                expected["state"] = "disabled"
+            elif row["manaException"] == 0 and row["sourceSlot"] == 0:
+                expected["state"] = "absent"
+            elif (row["manaException"] == 1 and row["triggered"] == 0 and row["sourceSlot"] in (1, 2)
+                  and num(row.get("ManaCost")) and row["ManaCost"] >= 0
+                  and num(row.get("ManaCostPayablePool")) and row["ManaCostPayablePool"] >= 0):
+                slot = "Weapon " + str(row["sourceSlot"])
+                if items.get(slot, 0) > 0:
+                    expected.update(state="applied", slot=slot, itemId=items[slot])
+                    if row["manaReason"] == 2 and row["ManaCost"] > row["ManaCostPayablePool"]:
+                        expected["role"] = "build_enabling_provisional"
+        require(e == expected)
+
+
 def validate_dependencies(value, metrics, context, mechanics, resources):
     """Strict, bounded, private diagnostic graph; partial is never a viability pass."""
     def require(ok):
@@ -258,7 +343,7 @@ def validate_dependencies(value, metrics, context, mechanics, resources):
         require(fields(value, "version status reason") and value["reason"] in
                 ("fixture", "capture", "validation", "reconciliation", "not_captured"))
         return value
-    require(fields(value, "version status fixturePassed fixtureTotal graph") and value["status"] == "captured"
+    require(fields(value, "version status fixturePassed fixtureTotal graph expansion") and value["status"] == "captured"
             and integer(value["fixturePassed"], 34, 34) and integer(value["fixtureTotal"], 34, 34))
     g = value["graph"]
     require(fields(g, "version coverage uptime items skills edges") and integer(g["version"], 1, 1)
@@ -322,6 +407,7 @@ def validate_dependencies(value, metrics, context, mechanics, resources):
                     and (e["state"] != "absent" or (skill["main"] == 1 and row["manaException"] == 0 and row["sourceSlot"] == 0))
                     and e["slot"] == "" and e["itemId"] == e["value"] == e["position"] == e["group"] == e["pool"] == 0
                     and e["role"] == "unknown")
+    validate_scaling(value["expansion"], g, mechanics)
     return value
 
 

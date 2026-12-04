@@ -1364,6 +1364,24 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 				extra=extra+1
 			end
 		end
+		if v.targets=="approved" and v.dependencies and v.dependencies.status=="partial" then
+			local s=v.dependencies.expansion
+			if self.height>=680+extra*20 then
+				drawRow(x,y+538+extra*20,width,"Strength / native modifier evidence",s and s.status=="partial" and (number(s.strength).." / "..number(s.scaling)) or "Unavailable")
+				extra=extra+1
+			end
+			if s and s.status=="partial" then
+				for _,row in ipairs({
+					{label="Native ring-copy relationships",detail=number(s.links)},
+					{label="Independent skill links / total",detail=number(s.resolved).." / "..number(s.skills)},
+					{label="Independent mana exceptions / unresolved",detail=number(s.mana).." / "..number(s.unresolved)}
+				}) do
+					if self.height<680+extra*20 then break end
+					drawRow(x,y+538+extra*20,width,row.label,row.detail)
+					extra=extra+1
+				end
+			end
+		end
 		-- Show individual candidate results when vertical space permits.
 		for _,row in ipairs(n and n.results or {}) do
 			if self.height<680+extra*20 then break end

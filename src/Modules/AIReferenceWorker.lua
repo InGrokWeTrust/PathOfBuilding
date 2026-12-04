@@ -116,9 +116,17 @@ local function run()
 	local receiptOK,rp,rt=pcall(dep.fixture)
 	local ready=fixtureOK and dp==34 and dt==34 and receiptOK and rp==16 and rt==16
 	local dependencies=dep.unavailable(ready and "not_captured" or "fixture")
+	local scaling=require("Modules.AIReferenceScaling")
+	local sx,sp,st=pcall(scaling.fixture)
+	local scalingReady=sx and sp==24 and st==24
+	local capturedScaling
 	local function capture(build,env)
 		local value=ctx.capture(build,env)
 		dependencies=dep.capture(env,ready)
+		if dependencies.status=="captured" and scalingReady then
+			local ok,result=pcall(scaling.capture,env,dependencies.graph)
+			if ok then capturedScaling=result end
+		end
 		return value
 	end
 	trade:RunAIBuildAssessment(build,{id="reference-probe",expectedLevel=meta.level},report,
@@ -144,6 +152,19 @@ local function run()
 	local mechanics=report.referenceMechanics or {version=1,complete=0,rows={}}
 	mechanics.fixturePassed,mechanics.fixtureTotal=mp,mt
 	local resources=report.referenceResources or {}
+	local identities=mechanics.identities
+	mechanics.identities=nil -- Never encode native UUIDs or their underlying strings.
+	if dependencies.status=="captured" then
+		local expansion=scaling.unavailable(scalingReady and "capture" or "fixture")
+		if capturedScaling then
+			local ok,value=pcall(scaling.finish,capturedScaling,identities,dependencies.graph,mechanics)
+			if ok then
+				local checked,valid=pcall(scaling.validate,value,dependencies.graph,mechanics)
+				if checked and valid then expansion=value else expansion=scaling.unavailable("reconciliation") end
+			else expansion=scaling.unavailable("reconciliation") end
+		end
+		dependencies.expansion=expansion
+	end
 	dependencies=dep.finish(dependencies,metrics,context,mechanics,resources)
 	return {version=1,status="probe_ok",mode="EFFECTIVE",level=meta.level,metrics=metrics,context=context,
 		resources=resources,mechanics=mechanics,dependencies=dependencies}
