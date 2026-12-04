@@ -257,14 +257,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.controls.reference_capture=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{196,185,132,26},"Import XML",function() self:ReferenceAction("capture") end)
 	self.controls.reference_capture.enabled=function() return self.referenceFixture.ok and self.controls.reference_path.buf~="" end
-	self.controls.reference_verify=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
-		{336,185,132,26},"Verify XML",function() self:ReferenceAction("verify") end)
-	self.controls.reference_verify.enabled=function()
-		return self.referenceFixture.ok and self:GetReferenceView().level~=nil
-			and self.referenceImportedPath==self.controls.reference_path.buf
-	end
 	self.controls.reference_clear=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
-		{476,185,132,26},"Clear",function() self:ReferenceAction("clear") end)
+		{336,185,132,26},"Clear",function() self:ReferenceAction("clear") end)
 	local copy=require("Modules.AIRecoveryCopy")
 	local copyOK,cp,cn=pcall(copy.fixture)
 	self.copyFixture={passed=copyOK and cp or 0,total=16,ok=copyOK and cp==16 and cn==16}
@@ -1120,7 +1114,14 @@ function AIOptimiserTabClass:ReferenceAction(action)
 	local ok,result=pcall(trade.AIReferenceAction,trade,self.build,action,self.controls.reference_path.buf)
 	self.referenceNotice=ok and result or "unavailable"
 	if action=="capture" then
-		self.referenceImportedPath=ok and result=="captured" and self.controls.reference_path.buf or nil
+		self.referenceImportedPath=nil
+		if ok and result=="captured" then
+			-- Re-read the exact captured file using the existing guarded verification.
+			-- Future native evaluators must repeat this immediately before use.
+			local verified,why=pcall(trade.AIReferenceAction,trade,self.build,"verify",self.controls.reference_path.buf)
+			self.referenceNotice=verified and why or "unavailable"
+			if verified and why=="verified" then self.referenceImportedPath=self.controls.reference_path.buf end
+		end
 	elseif action=="verify" and (not ok or result~="verified") then
 		self.referenceImportedPath=nil
 	elseif action=="clear" then
@@ -1142,35 +1143,50 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	local draft=self.controls.reference_path.buf
 	local state=referenceLoadState(v,draft,self.referenceImportedPath,self.referenceNotice)
 	local loaded=state=="loaded" or state=="verified"
-	local labels={loaded="XML file loaded",verified="XML file loaded - verified",selected="XML file selected - not loaded",
+	local labels={loaded="XML file loaded",verified="XML file loaded",selected="XML file selected - not loaded",
 		empty="No XML file loaded",failed="XML file not loaded - import failed",unavailable="XML file not loaded - unavailable"}
-	-- Draw a read-only, high-contrast status field beneath the action buttons.
+	-- Filename belongs to the exact imported draft, not a previous capture.
+	-- Neutralize PoB colour markup; preserve UTF-8 character boundaries when fitting.
+	local filename=draft:match("([^/\\]+)$") or ""
+	filename=filename:gsub("[%c%^]","?")
+	if filename=="" then filename="No file selected" end
+	local fitted=filename
+	if DrawStringWidth(16,"VAR",fitted)>width-20 then
+		repeat
+			local cut=#fitted
+			while cut>1 and fitted:byte(cut)>=128 and fitted:byte(cut)<192 do cut=cut-1 end
+			fitted=fitted:sub(1,cut-1)
+		until fitted=="" or DrawStringWidth(16,"VAR",fitted.."...")<=width-20
+		fitted=fitted.."..."
+	end
+	-- Draw a read-only, high-contrast two-line status field.
 	SetDrawColor(0.08,0.08,0.08)
-	DrawImage(nil,x,y+108,width,32)
+	DrawImage(nil,x,y+108,width,52)
 	if loaded then SetDrawColor(0.30,0.66,0.36)
 	elseif state=="failed" or state=="unavailable" then SetDrawColor(0.72,0.32,0.30)
 	else SetDrawColor(0.55,0.55,0.55) end
 	DrawImage(nil,x,y+108,width,1)
-	DrawImage(nil,x,y+139,width,1)
-	DrawImage(nil,x,y+108,1,32)
-	DrawImage(nil,x+width-1,y+108,1,32)
+	DrawImage(nil,x,y+159,width,1)
+	DrawImage(nil,x,y+108,1,52)
+	DrawImage(nil,x+width-1,y+108,1,52)
 	SetDrawColor(1,1,1)
 	DrawString(x+10,y+116,"LEFT",16,"VAR",(loaded and "^2" or "^7")..labels[state])
+	DrawString(x+10,y+137,"LEFT",16,"VAR","^7"..fitted)
 	local detail
 	if loaded then
-		detail=state=="verified" and "Reference bytes matched at last check; session only." or "Reference captured in this session; not the active build."
+		detail=state=="verified" and "Automatically verified at import; session only." or "Reference captured in this session; not the active build."
 	elseif state=="selected" then detail="Click Import XML to load the selected reference."
 	elseif state=="empty" then detail="Browse or enter an XML path to begin."
 	else detail=messages[self.referenceNotice or v.state] or "Reference action unavailable." end
-	drawWrapped(x,y+150,width,detail)
-	drawRow(x,y+198,width,"Windows / fallback checks",number(self.referenceWindowsFixture.passed).."/10 | "..number(self.referenceBrowserFixture.passed).."/16")
-	drawRow(x,y+218,width,"Reference checks",number(f.passed).."/"..number(f.total))
-	drawRow(x,y+238,width,"Level / XML bytes",loaded and (number(v.level).." / "..number(v.bytes)) or "Unknown")
-	drawRow(x,y+258,width,"Preservation (last action)",loaded and "7/7" or "Not established")
-	drawRow(x,y+278,width,"Damage target","Awaiting native evaluation")
-	drawRow(x,y+298,width,"EHP target","Awaiting native evaluation")
-	drawRow(x,y+318,width,"Target budget / league","Not supplied")
-	drawWrapped(x,y+346,width,"Isolated native evaluator not connected. Saved XML stats are not performance evidence. No trade, export or optimisation dispatched.")
+	drawWrapped(x,y+170,width,detail)
+	drawRow(x,y+218,width,"Windows / fallback checks",number(self.referenceWindowsFixture.passed).."/10 | "..number(self.referenceBrowserFixture.passed).."/16")
+	drawRow(x,y+238,width,"Reference checks",number(f.passed).."/"..number(f.total))
+	drawRow(x,y+258,width,"Level / XML bytes",loaded and (number(v.level).." / "..number(v.bytes)) or "Unknown")
+	drawRow(x,y+278,width,"Preservation (last action)",loaded and "7/7" or "Not established")
+	drawRow(x,y+298,width,"Damage target","Awaiting native evaluation")
+	drawRow(x,y+318,width,"EHP target","Awaiting native evaluation")
+	drawRow(x,y+338,width,"Target budget / league","Not supplied")
+	drawWrapped(x,y+366,width,"Isolated native evaluator not connected. Saved XML stats are not performance evidence. No trade, export or optimisation dispatched.")
 end
 function AIOptimiserTabClass:GetRecoveryView()
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
@@ -1420,7 +1436,7 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 			return wide and self.panelId=="workflow" and self.workflowPage=="copy"
 		end
 	end
-	for _,id in ipairs({"path","browse","capture","verify","clear"}) do
+	for _,id in ipairs({"path","browse","capture","clear"}) do
 		self.controls["reference_"..id].shown=function() return wide and self.panelId=="reference" end
 	end
 	self:ProcessControlsInput(inputEvents,viewPort)
