@@ -288,6 +288,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	local cok,cfp,cft=pcall(contribution.fixture)
 	local rok2,rp2,rt2=pcall(require("Modules.AIReferenceReplacement").fixture)
 	local iok2,ip2,it2=pcall(contribution.replacementFixture)
+	local pok,pfp,pft=pcall(require("Modules.AIReferenceCompensation").fixture)
+	self.referenceCompensationFixture={ok=pok and pfp==25 and pft==25}
 	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23
 		and rok2 and rp2==14 and rt2==14 and iok2 and ip2==12 and it2==12}
 	self.controls.reference_contribution=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
@@ -297,7 +299,18 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			and self:GetReferenceView().targets=="approved"
 	end
 	self.controls.reference_details=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
-		{640,185,170,26},"Reference details",function() self.referenceContributionPage=false end)
+		{640,185,170,26},"Reference details",function() self.referenceContributionPage=false;self.referenceCompensationPage=false end)
+	self.controls.reference_plan=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{620,149,190,26},function() return self.referenceCompensationPage and "Experiments" or "Compensation plan" end,
+		function() self.referenceCompensationPage=not self.referenceCompensationPage end)
+	self.controls.reference_plan.enabled=function()
+		return self.referenceCompensationFixture.ok and self.referenceContribution and self.referenceContribution.state=="complete"
+	end
+	self.controls.reference_prices=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{820,185,170,26},"Price estimates",function() self:ReferencePriceEstimates() end)
+	self.controls.reference_prices.enabled=function()
+		return self.referenceCompensationFixture.ok and self.referenceContribution and self.referenceContribution.state=="complete"
+	end
 	local copy=require("Modules.AIRecoveryCopy")
 	local copyOK,cp,cn=pcall(copy.fixture)
 	self.copyFixture={passed=copyOK and cp or 0,total=16,ok=copyOK and cp==16 and cn==16}
@@ -1161,7 +1174,7 @@ local function referenceLoadState(view,draft,imported,notice)
 	return draft~="" and "selected" or "empty"
 end
 function AIOptimiserTabClass:RevokeReferenceTargets()
-	self.referenceContribution=nil;self.referenceContributionPage=false
+	self.referenceContribution=nil;self.referenceContributionPage=false;self.referenceCompensationPage=false
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 	if trade then trade:AIRevokeReferenceTargets(true) end
 end
@@ -1175,7 +1188,7 @@ function AIOptimiserTabClass:ApproveReferenceTargets()
 	end
 end
 function AIOptimiserTabClass:ReferenceAction(action)
-	self.referenceContribution=nil;self.referenceContributionPage=false
+	self.referenceContribution=nil;self.referenceContributionPage=false;self.referenceCompensationPage=false
 	if not self.referenceFixture.ok and action~="clear" then return end
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 	if not trade then
@@ -1231,7 +1244,7 @@ function AIOptimiserTabClass:ReferenceContributionContext()
 	return t,snapshot,metrics
 end
 function AIOptimiserTabClass:OpenReferenceContribution()
-	self.referenceContributionPage=true
+	self.referenceContributionPage=true;self.referenceCompensationPage=false
 	if not self.referenceContributionFixture.ok then return end
 	local ok,target,snapshot,metrics=pcall(self.ReferenceContributionContext,self)
 	if not ok or not target then self.referenceContribution=nil;return end
@@ -1239,6 +1252,72 @@ function AIOptimiserTabClass:OpenReferenceContribution()
 	if prior and prior.target==target and prior.state~="blocked" then return end
 	local made,run=pcall(require("Modules.AIReferenceContribution").start,snapshot,target,metrics,liveTargetVersion,treeVersions,require("Modules.AIReferenceReplacement").nativeControl)
 	self.referenceContribution=made and run or nil
+end
+function AIOptimiserTabClass:ReferencePriceEstimates()
+	local run=self.referenceContribution
+	local league=self.replicationPreferences and self.replicationPreferences.league
+	if not run or run.state~="complete" then return end
+	if not league or league=="" then
+		run.priceNotice="Set and apply the replication league in Settings before entering estimates."
+		return
+	end
+	local controls={}
+	local current=run.manualPrices and run.manualPrices.league==league and run.manualPriceText or ""
+	local notice="Enter slot=amount currency, separated by semicolons. Blank clears estimates."
+	controls.help=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,18,0,16},"Manual estimates only; league: "..league)
+	controls.example=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,44,0,16},"Example: Weapon 1=12 divine; Ring 1=3 mirror")
+	controls.entry=new("EditControl"):EditControl({"TOPLEFT",nil,"TOPLEFT"},{20,76,620,workspaceFieldHeight},current,nil,"%c",2048)
+	controls.notice=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,108,0,16},function() return notice end)
+	controls.apply=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{20,144,140,26},"Apply estimates",function()
+		local ok,t=pcall(self.ReferenceContributionContext,self)
+		if not ok or t~=run.target or self.referenceContribution~=run
+			or not self.replicationPreferences or self.replicationPreferences.league~=league then
+			notice="Reference or league changed; close and reopen.";return
+		end
+		local valid,batch=pcall(require("Modules.AIReferenceCompensation").manualPrices,run,league,controls.entry.buf)
+		if not valid then notice="Invalid slot, duplicate, amount or currency; no estimates changed.";return end
+		run.manualPrices=batch;run.manualPriceText=controls.entry.buf;run.priceNotice="Manual estimates applied; market unverified."
+		main:ClosePopup()
+	end)
+	controls.cancel=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{170,144,120,26},"Cancel",function() main:ClosePopup() end)
+	main:OpenPopup(660,190,"Reference price estimates",controls,nil,nil,"cancel")
+end
+function AIOptimiserTabClass:DrawReferenceCompensation(x,y,width,run)
+	if not self.referenceCompensationFixture.ok or not run or run.state~="complete" then
+		drawWrapped(x,y+108,width,"Compensation plan unavailable; complete native experiments first.");return
+	end
+	local league=self.replicationPreferences and self.replicationPreferences.league
+	local ok,plan=pcall(require("Modules.AIReferenceCompensation").plan,run,league,run.manualPrices)
+	if not ok then drawWrapped(x,y+108,width,"Compensation evidence unavailable.");return end
+	local function bounded(s)
+		if DrawStringWidth(12,"VAR",s)<=width-12 then return s end
+		while #s>0 and DrawStringWidth(12,"VAR",s.."...")>width-12 do s=s:sub(1,-2) end
+		return s.."..."
+	end
+	drawWrapped(x,y+108,width,"Compensation hypotheses: restore measured functions; test alternatives with native PoB. No purchase or build change.")
+	drawRow(x,y+166,width,"Functional investigation / priced",number(#plan.rows).." / "..number(plan.priced).." | unverified estimates")
+	drawRow(x,y+186,width,"Market league",league or "Not selected")
+	drawRow(x,y+206,width,"Cost priority",plan.priced>0 and "Within currency only; no FX or savings claim" or "Unavailable: no estimates")
+	drawRow(x,y+226,width,"Plan status","Hypotheses only; sustained and replacement viability unverified")
+	if run.priceNotice then DrawString(x+8,y+247,"LEFT",12,"VAR","^8"..bounded(run.priceNotice)) end
+	for i,p in ipairs(plan.investigation) do
+		local yy=y+268+(i-1)*43
+		if yy>self.y+self.height-50 then break end
+		local o=p.primary
+		local price=p.price and (" | "..number(p.price.amount).." "..p.price.currency.." #"..number(p.priceRank)) or " | price unknown"
+		drawRow(x,yy,width,number(p.investigationRank)..". "..p.slot,o.classification..price)
+		local roles,actions,used,partners={},{},{},{}
+		for _,q in ipairs(o.requirements) do
+			roles[#roles+1]=q.role:gsub("_"," ")
+			for _,route in ipairs(q.routes or {}) do
+				if not used[route] then used[route]=true;actions[#actions+1]=route:gsub("_"," ") end
+			end
+		end
+		for partner in pairs(p.partners) do partners[#partners+1]=partner end;table.sort(partners)
+		local deficit=o.measured and string.format(" | deficits: DPS %.2f / EHP %.2f",o.dpsDeficit,o.ehpDeficit) or " | not measured"
+		DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..bounded(o.kind..": "..table.concat(roles,", ")..deficit))
+		DrawString(x+8,yy+27,"LEFT",12,"VAR","^8"..bounded("Investigate: "..table.concat(actions,", ")..(#partners>0 and (" | jointly with "..table.concat(partners,", ")) or "")))
+	end
 end
 function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 	local run=self.referenceContribution
@@ -1255,6 +1334,7 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 			if not advanced then run.state="blocked" end
 		end
 	end
+	if self.referenceCompensationPage then self:DrawReferenceCompensation(x,y,width,run);return end
 	drawWrapped(x,y+108,width,"Equipment contribution: removals and same-base weapon controls. No build changes, offers or recommendations.")
 	if not run then
 		drawWrapped(x,y+166,width,"Analysis unavailable. Confirm approved targets and equipment-analysis self-checks.")
@@ -1847,7 +1927,17 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 		self.controls["reference_"..id].shown=function() return wide and self.panelId=="reference" end
 	end
 	self.controls.reference_normalise.shown=function() return wide and self.panelId=="reference" and self.width>=824 and not self.referenceContributionPage end
-	self.controls.reference_contribution.shown=function() return wide and self.panelId=="reference" and self.width>=824 end
+	self.controls.reference_contribution.shown=function()
+		return wide and self.panelId=="reference" and self.width>=824 and not (self.referenceContributionPage
+			and self.referenceContribution and self.referenceContribution.state=="complete" and self.referenceCompensationFixture.ok)
+	end
+	self.controls.reference_plan.shown=function()
+		return wide and self.panelId=="reference" and self.width>=824 and self.referenceContributionPage
+			and self.referenceContribution and self.referenceContribution.state=="complete" and self.referenceCompensationFixture.ok
+	end
+	self.controls.reference_prices.shown=function()
+		return wide and self.panelId=="reference" and self.width>=1004 and self.referenceContributionPage and self.referenceCompensationPage
+	end
 	self.controls.reference_details.shown=function() return wide and self.panelId=="reference" and self.width>=824 and self.referenceContributionPage end
 	self:ProcessControlsInput(inputEvents,viewPort)
 	SetDrawColor(1,1,1)
