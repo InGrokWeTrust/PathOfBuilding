@@ -248,9 +248,12 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	local browser=require("Modules.AIReferenceBrowser")
 	local bok,bpassed,btotal=pcall(browser.fixture)
 	self.referenceBrowserFixture={passed=bok and bpassed or 0,total=16,ok=bok and bpassed==16 and btotal==16}
+	local windows=require("Modules.AIReferenceWindowsPicker")
+	local wok,wp,wn=pcall(windows.fixture)
+	self.referenceWindowsFixture={passed=wok and wp or 0,total=10,ok=wok and wp==10 and wn==10}
 	self.controls.reference_browse=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{506,149,102,26},"Browse...",function() self:ReferenceBrowse() end)
-	self.controls.reference_browse.enabled=function() return self.referenceBrowserFixture.ok end
+	self.controls.reference_browse.enabled=function() return self.referenceWindowsFixture.ok end
 	self.controls.reference_capture=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{196,185,132,26},"Import XML",function() self:ReferenceAction("capture") end)
 	self.controls.reference_capture.enabled=function() return self.referenceFixture.ok and self.controls.reference_path.buf~="" end
@@ -1012,6 +1015,25 @@ function AIOptimiserTabClass:GetReferenceView()
 	return {state="unavailable"}
 end
 function AIOptimiserTabClass:ReferenceBrowse()
+	if not self.referenceWindowsFixture.ok then return end
+	local picker=require("Modules.AIReferenceWindowsPicker")
+	local path,reason=picker.pick(main.buildPath)
+	if path then
+		self.controls.reference_path:SetText(path)
+		return
+	end
+	if reason=="cancelled" then return end
+	if reason=="cwd" then
+		main:OpenMessagePopup("Reference browse","Windows could not restore PoB's working directory. Close PoB normally and reopen before importing.")
+	elseif reason=="path" then
+		main:OpenMessagePopup("Reference browse","Choose a local drive XML file. Network paths and unsupported filenames are not accepted.")
+	elseif self.referenceBrowserFixture.ok then
+		self:ReferenceFolderBrowse()
+	else
+		main:OpenMessagePopup("Reference browse","Windows dialog unavailable. Enter the full XML path manually.")
+	end
+end
+function AIOptimiserTabClass:ReferenceFolderBrowse()
 	if not self.referenceBrowserFixture.ok then return end
 	local browser=require("Modules.AIReferenceBrowser")
 	local controls={}
@@ -1070,7 +1092,7 @@ function AIOptimiserTabClass:ReferenceBrowse()
 	-- Start at the configured Builds directory, never load or inspect a file.
 	controls.directory:SetText(type(main.buildPath)=="string" and main.buildPath or "")
 	reload(controls.directory.buf)
-	main:OpenPopup(592,248,"Browse reference XML",controls,nil,nil,"cancel")
+	main:OpenPopup(592,248,"Windows picker unavailable - folder list",controls,nil,nil,"cancel")
 end
 function AIOptimiserTabClass:ReferenceAction(action)
 	if not self.referenceFixture.ok and action~="clear" then return end
@@ -1104,7 +1126,7 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	else
 		drawWrapped(x,y+108,width,messages[state] or "Reference action unavailable.")
 	end
-	drawRow(x,y+132,width,"Browse checks",number(self.referenceBrowserFixture.passed).."/"..number(self.referenceBrowserFixture.total))
+	drawRow(x,y+132,width,"Windows / fallback checks",number(self.referenceWindowsFixture.passed).."/10 | "..number(self.referenceBrowserFixture.passed).."/16")
 	drawRow(x,y+152,width,"Reference checks",number(f.passed).."/"..number(f.total))
 	drawRow(x,y+172,width,"Level / XML bytes",v.level and (number(v.level).." / "..number(v.bytes)) or "Unknown")
 	drawRow(x,y+192,width,"Preservation (last action)",v.categories and "7/7" or "Not established")
