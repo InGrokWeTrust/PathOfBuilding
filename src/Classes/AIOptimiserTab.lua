@@ -267,7 +267,9 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		return self.referenceTargetFixture.ok and self.referenceImportedPath==self.controls.reference_path.buf
 			and self:GetReferenceView().targets=="ready"
 	end
-	local normOK,np,nt=pcall(require("Modules.AIReferenceNormalisation").fixture)
+	local normOK,np,nt=pcall(function()
+		return require("Modules.AIReferenceNormalisation").fixture()
+	end)
 	self.referenceNormalisationFixture={passed=normOK and np or 0,total=15,ok=normOK and np==15 and nt==15}
 	self.controls.reference_normalise=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{640,185,170,26},"Preview correction",function()

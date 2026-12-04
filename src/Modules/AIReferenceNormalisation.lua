@@ -61,7 +61,7 @@ local function socketLine(text)
 	if not value:match("^[RGBW]") or not value:match("[RGBW]$") or #value>11 then return nil end
 	for i=1,#value do
 		if i%2==0 then if value:sub(i,i)~="-" then return nil end
-		elseif not value:sub(i,i):match("[RGBW]") then return nil end end
+		elseif not value:sub(i,i):match("[RGBW]") then return nil end
 	end
 	return value,first+#"Sockets: ",last
 end
