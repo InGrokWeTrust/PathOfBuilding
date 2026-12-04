@@ -138,6 +138,8 @@ local function run()
 end
 local ok,result=pcall(run)
 if not ok then
+	-- Resolve the originating module for assessment errors too, not only load prompts.
+	if not nativeModule then captureLocation(result) end
 	-- Bounded error phase and source line; never print raw build content or paths.
 	local line=type(result)=="string" and tonumber(result:match(":(%d+):")) or 0
 	result={version=1,status="probe_failed",phase=phase,line=nativeLine or line or 0}

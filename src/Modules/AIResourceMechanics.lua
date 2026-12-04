@@ -118,7 +118,12 @@ end
 -- calculated with the real selected equipment/skills by the reference worker.
 function M.nativeFixture()
 	local passed,total=0,0
-	local function check(ok) total=total+1; if ok then passed=passed+1 end end
+	local function check(ok)
+		total=total+1
+		-- Preserve the failing assertion's source line in the bounded receipt.
+		if not ok then error("native resource integration assertion failed",2) end
+		passed=passed+1
+	end
 	local line="Insufficient Mana doesn't prevent your Melee Attacks"
 	local allies=line.." Allies within 3 metres have +50% to Critical Strike Multiplier"
 	local souls=line.." Eat 4 Souls when you Kill a Rare or Unique Enemy with this Weapon"
@@ -145,7 +150,11 @@ function M.nativeFixture()
 	end
 	local off={["Weapon 2"]=weapon}
 	local list=weapon.slotModList and weapon.slotModList[2]
-	local rows=list and list:Tabulate("FLAG",nil,flagName) or {}
+	-- Item slot lists are plain arrays, not ModList instances.
+	-- Exercise the same native database import as CalcSetup.
+	local db=new("ModDB"):ModDB()
+	if list then db:ScaleAddList(list,1) end
+	local rows=db:Tabulate("FLAG",nil,flagName)
 	check(#rows==1 and rows[1].value==true)
 	check(#rows==1 and rows[1].mod.source==weapon.modSource and rows[1].mod.sourceSlot=="Weapon 2")
 	local a,b=evaluate(weapon,2,"DualStrikeAltX",off); check(a==1 and b==2)
