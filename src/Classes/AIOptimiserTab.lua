@@ -1247,8 +1247,19 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	if not self.referenceTargetFixture.ok then status="Target self-check failed" end
 	drawRow(x,y+378,width,"Targets ("..number(self.referenceTargetFixture.passed).."/12 checks)",status)
 	-- Explicit configured target approval is not a sustained-performance claim.
-	if ready and self.height>=620 then
-		drawRow(x,y+458,width,"Sustained / burst uptime","Not validated")
+	if ready and self.height>=580 then
+		local r=metrics.resources
+		local function resource(k)
+			return r and type(r[k])=="number" and string.format("%.2f",r[k]) or "Unknown"
+		end
+		if metrics.manaGate~=1 then
+			drawRow(x,y+458,width,"Mana cost / payable pool",resource("ManaCost").." / "..resource("ManaCostPayablePool"))
+			if self.height>=620 then
+				drawRow(x,y+478,width,"Unreserved mana / mana cost per sec",resource("ManaUnreserved").." / "..resource("ManaPerSecondCost"))
+			end
+		else
+			drawRow(x,y+458,width,"Sustained / burst uptime","Not validated")
+		end
 	end
 	if ready then
 		local name=c.skill:gsub("%^","?")

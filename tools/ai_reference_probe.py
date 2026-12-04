@@ -158,6 +158,17 @@ def validate_context(value):
     return value
 
 
+RESOURCE_DIAGNOSTICS = frozenset(["ManaCost","ManaCostPayablePool","ManaUnreserved","ManaPerSecondCost","LifeCost","LifeUnreserved","ESCost","RageCost","SoulCost","AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin","AIGemResourceLifeBurstMargin","AIGemResourceUnsupportedCosts","AIGemResourceUnaffordableSkills","AIResourceManaComplete","AIResourceLifeComplete"])
+
+
+def validate_resources(value):
+    if not isinstance(value, dict) or not set(value).issubset(RESOURCE_DIAGNOSTICS):
+        raise ProbeError("report_schema")
+    if any(type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 1e15 for v in value.values()):
+        raise ProbeError("report_schema")
+    return value
+
+
 def validate_report(value):
     if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
         raise ProbeError("report_schema")
@@ -172,11 +183,12 @@ def validate_report(value):
         if type(value["line"]) is not int or not 0 <= value["line"] <= 1000000:
             raise ProbeError("report_schema")
         return value
-    if set(value) != {"version", "status", "mode", "level", "metrics", "context"} or value.get("status") != "probe_ok":
+    if set(value) != {"version", "status", "mode", "level", "metrics", "context", "resources"} or value.get("status") != "probe_ok":
         raise ProbeError("report_schema")
     if value["mode"] != "EFFECTIVE" or type(value["level"]) is not int or not 1 <= value["level"] <= 100:
         raise ProbeError("report_schema")
     validate_context(value["context"])
+    validate_resources(value["resources"])
     metrics = value["metrics"]
     if not isinstance(metrics, dict) or set(metrics) != METRICS:
         raise ProbeError("report_schema")

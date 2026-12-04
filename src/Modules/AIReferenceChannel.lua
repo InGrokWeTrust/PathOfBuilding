@@ -51,11 +51,19 @@ function M.validate(value,job)
 		if stats[key]<0 then return nil end
 	end
 	local captured=context(value.context)
+	local allowed={}
+	for _,key in ipairs({"ManaCost","ManaCostPayablePool","ManaUnreserved","ManaPerSecondCost","LifeCost","LifeUnreserved","ESCost","RageCost","SoulCost","AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin","AIGemResourceLifeBurstMargin","AIGemResourceUnsupportedCosts","AIGemResourceUnaffordableSkills","AIResourceManaComplete","AIResourceLifeComplete"}) do allowed[key]=true end
+	local resources={}
+	if type(value.resources)~="table" then return nil end
+	for key,v in pairs(value.resources) do
+		if not allowed[key] or not finite(v) or math.abs(v)>1e15 then return nil end
+		resources[key]=v
+	end
 	if not captured then return nil end
 	-- Diagnostic only. Keep context local, bound to the same job identity.
 	return {dps=stats.CombinedDPS,ehp=stats.TotalEHP,physical=stats.PhysicalMaximumHitTaken,
 		chaos=stats.ChaosMaximumHitTaken,mode=value.mode,context=captured,
-		stats=stats,sourceCommit=job.commit,hash=job.hash,bytes=job.bytes,level=job.level}
+		stats=stats,resources=resources,sourceCommit=job.commit,hash=job.hash,bytes=job.bytes,level=job.level}
 end
 local function reap()
 	if not pending then return end

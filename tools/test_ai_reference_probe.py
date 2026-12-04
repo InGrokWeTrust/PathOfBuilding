@@ -15,10 +15,19 @@ class ReferenceProbeTests(unittest.TestCase):
         stats = dict.fromkeys(METRICS, 1)
         stats["AIAssessmentPreservation"] = 7
         return {"version": 1, "status": "probe_ok", "mode": "EFFECTIVE", "level": 78, "metrics": stats,
-                "context": {"version": 1, "status": "unavailable"}}
+                "context": {"version": 1, "status": "unavailable"}, "resources": {}}
 
     def test_valid(self):
         self.assertEqual(validate_report(self.valid())["level"], 78)
+
+    def test_resource_diagnostics(self):
+        report = self.valid()
+        report["resources"] = {"ManaCost": 24, "ManaCostPayablePool": 12, "AIManaAllRatesCombatMargin": -4}
+        self.assertEqual(validate_report(report)["resources"]["ManaCost"], 24)
+        for invalid in ({"raw": 1}, {"ManaCost": math.inf}, {"ManaCost": True}, {"ManaCost": "24"}):
+            report["resources"] = invalid
+            with self.assertRaises(ProbeError):
+                validate_report(report)
 
     def test_context_contract(self):
         report = self.valid()

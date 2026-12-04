@@ -18,7 +18,7 @@ class ReferenceSessionTests(unittest.TestCase):
             metrics = dict.fromkeys(METRICS, 1)
             metrics["AIAssessmentPreservation"] = 7
             value = {"version": 1, "status": "probe_ok", "level": 78, "mode": "EFFECTIVE",
-                     "metrics": metrics, "context": {"version": 1, "status": "unavailable"},
+                     "metrics": metrics, "context": {"version": 1, "status": "unavailable"}, "resources": {},
                      "sourceCommit": commit, "inputBytes": len(raw),
                      "inputSHA256": hashlib.sha256(raw).hexdigest(), "authoritativeTargets": False}
             result = receipt(1, p, commit, lambda *_: value)

@@ -126,7 +126,8 @@ local function run()
 	-- Capture native assumptions independently; a missing context cannot
 	-- invalidate otherwise valid diagnostics or turn them into targets.
 	local context=report.referenceContext or {version=1,status="unavailable"}
-	return {version=1,status="probe_ok",mode="EFFECTIVE",level=meta.level,metrics=metrics,context=context}
+	return {version=1,status="probe_ok",mode="EFFECTIVE",level=meta.level,metrics=metrics,context=context,
+		resources=report.referenceResources or {}}
 end
 local ok,result=pcall(run)
 if not ok then

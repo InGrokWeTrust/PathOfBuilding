@@ -6152,7 +6152,11 @@ function TradeQueryClass:AIGetReferenceView(build)
 	-- UI gets the display projection only, not the canonical record or receipt.
 	if probeMetrics then
 		local c=probeMetrics.context
-		v.probeMetrics={dps=probeMetrics.dps,ehp=probeMetrics.ehp,physical=probeMetrics.physical,chaos=probeMetrics.chaos}
+		v.probeMetrics={dps=probeMetrics.dps,ehp=probeMetrics.ehp,physical=probeMetrics.physical,chaos=probeMetrics.chaos,
+			resources=probeMetrics.resources and copyTable(probeMetrics.resources),
+			manaGate=probeMetrics.stats and probeMetrics.stats.MainSkillManaAffordable,
+			activationGate=probeMetrics.stats and probeMetrics.stats.AIGemResourceActivationMet,
+			resourceGate=probeMetrics.stats and probeMetrics.stats.AIGemResourceStatus}
 		if c then v.probeMetrics.context={status=c.status,skill=c.skill,part=c.part,enemyLevel=c.enemyLevel,
 			enemyBoss=c.enemyBoss,flasks=c.flasks,power=c.power,frenzy=c.frenzy,endurance=c.endurance,rage=c.rage} end
 	end
@@ -6485,7 +6489,7 @@ end
 
 function TradeQueryClass:RunAIBuildAssessment(build,request,report,captureReferenceContext)
 	local progression=require("Modules.AIProgression")
-	local referenceContext
+	local referenceContext,referenceResources
 	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
 		if build.characterLevel~=request.expectedLevel then return nil,12 end
 		local _,base=build.calcsTab:GetMiscCalculator()
@@ -6496,6 +6500,15 @@ function TradeQueryClass:RunAIBuildAssessment(build,request,report,captureRefere
 		if match.AIProgressionReferenceMet~=1 then return nil,32 end
 		local ref=bridgeGemRankSnapshot(build,out,native,override,native)
 		local source=ref.stats
+		if captureReferenceContext then
+			-- Local isolated reference diagnostic only; do not extend mailbox baseline.
+			referenceResources={}
+			for _,key in ipairs({"ManaCost","ManaCostPayablePool","ManaUnreserved","ManaPerSecondCost","LifeCost","LifeUnreserved","ESCost","RageCost","SoulCost","AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIRecoveryLifeAllRatesCombatMargin","AIGemResourceLifeBurstMargin","AIGemResourceUnsupportedCosts","AIGemResourceUnaffordableSkills","AIResourceManaComplete","AIResourceLifeComplete"}) do
+				local v=bridgeRecoveryNumber(source[key])
+				if v==nil then v=bridgeRecoveryNumber(out[key]) end
+				if v~=nil then referenceResources[key]=v end
+			end
+		end
 		local used,asc,secondary=build.spec:CountAllocNodes()
 		local points=progression.points(build.characterLevel,used,asc,secondary,build:GetAIPassivePointCeiling(),
 			build.calcsTab.mainOutput.ExtraPoints or 0,native.extraPoints)
@@ -6531,7 +6544,10 @@ function TradeQueryClass:RunAIBuildAssessment(build,request,report,captureRefere
 	assert(result and audit.categories==7 and audit.unchanged==1,"assessment unavailable: "..tostring(reason))
 	result.AIAssessmentPreservation=audit.categories
 	report.baseline=result
-	if captureReferenceContext then report.referenceContext=referenceContext end
+	if captureReferenceContext then
+		report.referenceContext=referenceContext
+		report.referenceResources=referenceResources
+	end
 end
 
 -- Cross-request guard for locally staged workflow children. The snapshot
