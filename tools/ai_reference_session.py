@@ -7,7 +7,8 @@ import re
 import tempfile
 import threading
 
-from ai_reference_probe import MAX_REPORT, git, probe, read_xml, validate_report
+from ai_reference_probe import MAX_REPORT, ProbeError, git, probe, read_xml, validate_report
+import subprocess
 
 MAX_JOBS = 128
 
@@ -18,7 +19,18 @@ def receipt(job, path, commit, calculate=probe):
     try:
         raw = read_xml(path)
         result = calculate(path, commit)
-        if not isinstance(result, dict) or result.get("status") != "probe_ok":
+        if not isinstance(result, dict):
+            return failure
+        if result.get("status") == "probe_failed":
+            fields = {"version", "status", "phase", "line", "module"} & result.keys()
+            diagnostic = validate_report({key: result[key] for key in fields})
+            if (result.get("sourceCommit") == commit and result.get("inputBytes") == len(raw)
+                    and result.get("inputSHA256") == hashlib.sha256(raw).hexdigest()
+                    and result.get("authoritativeTargets") is False and read_xml(path) == raw):
+                return {**failure, "phase": diagnostic["phase"], "line": diagnostic["line"],
+                        **({"module": diagnostic["module"]} if "module" in diagnostic else {})}
+            return failure
+        if result.get("status") != "probe_ok":
             return failure
         if (result.get("sourceCommit") != commit or result.get("inputBytes") != len(raw)
                 or result.get("inputSHA256") != hashlib.sha256(raw).hexdigest()
@@ -30,6 +42,12 @@ def receipt(job, path, commit, calculate=probe):
         return {**report, "job": job, "sourceCommit": commit,
                 "inputBytes": len(raw), "inputSHA256": result["inputSHA256"],
                 "authoritativeTargets": False}
+    except ProbeError as exc:
+        codes = {"source_dirty", "source_commit", "source_changed", "scratch_space", "worker_failed",
+                 "report_schema", "archive_limit", "reference_input", "runtime_missing", "reference_path"}
+        return {**failure, "phase": str(exc) if str(exc) in codes else "host_unavailable", "line": 0}
+    except subprocess.TimeoutExpired:
+        return {**failure, "phase": "timeout", "line": 0}
     except Exception:
         return failure
 

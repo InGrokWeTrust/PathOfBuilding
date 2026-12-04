@@ -35,6 +35,21 @@ class ReferenceSessionTests(unittest.TestCase):
                 return value
             self.assertEqual(receipt(1, p, commit, changed)["status"], "failed")
 
+    def test_native_failure_location(self):
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "job-1.xml"
+            raw = b"<PathOfBuilding/>"
+            p.write_bytes(raw)
+            commit = "a"*40
+            value = {"version": 1, "status": "probe_failed", "phase": "load_prompt", "line": 123,
+                     "module": "Build.lua", "sourceCommit": commit, "inputBytes": len(raw),
+                     "inputSHA256": hashlib.sha256(raw).hexdigest(), "authoritativeTargets": False}
+            self.assertEqual(receipt(1, p, commit, lambda *_: value),
+                             {"version": 1, "job": 1, "status": "failed", "phase": "load_prompt",
+                              "line": 123, "module": "Build.lua"})
+            value["module"] = "C:/private/Build.lua"
+            self.assertEqual(receipt(1, p, commit, lambda *_: value)["phase"], "report_schema")
+
     def test_exception_is_bounded(self):
         with tempfile.TemporaryDirectory() as directory:
             p = Path(directory) / "job-1.xml"

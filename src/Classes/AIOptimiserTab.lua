@@ -1193,11 +1193,16 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 		busy="Previous job busy; re-import later",unavailable="Calculator unavailable; use PoB AI Quiet",
 		failed="Failed; re-import to retry",changed="Source changed; re-import",timeout="Timed out; restart if unresolved"}
 	drawRow(x,y+298,width,"Native calculation",calcLabels[calc] or "Unavailable")
+	if loaded and calc=="failed" and v.probeDiagnostic then
+		drawWrapped(x,y+402,width,"Failure: "..v.probeDiagnostic)
+	end
 	drawRow(x,y+318,width,"Reference DPS (diagnostic)",metrics and string.format("%.2f",metrics.dps) or "Pending")
 	drawRow(x,y+338,width,"Reference EHP (diagnostic)",metrics and string.format("%.2f",metrics.ehp) or "Pending")
 	drawRow(x,y+358,width,"Physical / chaos max hit",metrics and (string.format("%.0f / %.0f",metrics.physical,metrics.chaos)) or "Pending")
 	drawRow(x,y+378,width,"Target budget / league","Not supplied")
-	drawWrapped(x,y+402,width,"Native diagnostics only. Matched calculation context required before setting targets.")
+	if not (loaded and calc=="failed" and v.probeDiagnostic) then
+		drawWrapped(x,y+402,width,"Native diagnostics only. Matched calculation context required before setting targets.")
+	end
 end
 function AIOptimiserTabClass:GetRecoveryView()
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery

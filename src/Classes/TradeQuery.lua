@@ -6031,6 +6031,7 @@ function TradeQueryClass:AIReferenceAction(build,action,path)
 	self.aiReplicationReference=nil
 	self.aiReplicationReferenceJob=nil
 	self.aiReplicationProbeState=nil
+	self.aiReplicationProbeDiagnostic=nil
 	self.aiReplicationProbeMetrics=nil
 	self.aiReplicationReferenceState="unavailable"
 	if self.itemsTab.build~=build or build.buildFlag or self.aiBridgeBusy
@@ -6077,7 +6078,8 @@ end
 function TradeQueryClass:AIReferenceCalculationView(build)
 	local job=self.aiReplicationReferenceJob
 	if job then
-		local ok,state,metrics=pcall(require("Modules.AIReferenceChannel").poll,job)
+		local ok,state,metrics,diagnostic=pcall(require("Modules.AIReferenceChannel").poll,job)
+		self.aiReplicationProbeDiagnostic=ok and diagnostic or nil
 		if not ok then state="failed" end
 		if state=="calculated" then
 			if build.buildFlag or self.aiBridgeBusy or not build.calcsTab or not build.calcsTab.mainOutput
@@ -6108,7 +6110,7 @@ function TradeQueryClass:AIGetReferenceView(build)
 	local probeState,probeMetrics=self:AIReferenceCalculationView(build)
 	local saved=self.aiReplicationReference
 	local v={state=self.aiReplicationReferenceState or "not_captured",targets="context_required",
-		probeState=probeState,probeMetrics=probeMetrics}
+		probeState=probeState,probeMetrics=probeMetrics,probeDiagnostic=self.aiReplicationProbeDiagnostic}
 	if saved then
 		v.level=saved.meta.level; v.bytes=saved.meta.bytes; v.categories=7
 		v.treeVersion=saved.meta.treeVersion; v.targetVersion=saved.meta.targetVersion

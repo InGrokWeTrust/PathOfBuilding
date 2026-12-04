@@ -55,6 +55,21 @@ local function reap()
 	if not ok or type(raw)~="string" or #raw>maxReport then return end
 	local decoded,value,pos,err=pcall(require("dkjson").decode,raw)
 	if not decoded or err or type(value)~="table" or (pos and raw:sub(pos):find("%S")) then return end
+	if value.version==1 and value.job==job.id and value.status=="failed" then
+		local allowed={bootstrap=true,engine_init=true,input=true,load=true,assessment=true,
+			load_prompt=true,load_mode=true,load_transition=true,load_popup=true,
+			source_dirty=true,source_commit=true,source_changed=true,scratch_space=true,worker_failed=true,
+			report_schema=true,archive_limit=true,reference_input=true,runtime_missing=true,reference_path=true,
+			host_unavailable=true,timeout=true}
+		if allowed[value.phase] and type(value.line)=="number" and value.line%1==0 and value.line>=0 and value.line<=1000000 then
+			job.diagnostic=value.phase
+			if type(value.module)=="string" and #value.module<=64 and value.module:match("^[%w_]+%.lua$") then
+				job.diagnostic=job.diagnostic.." / "..value.module
+			end
+			if value.line>0 then job.diagnostic=job.diagnostic..":"..value.line end
+		end
+		return
+	end
 	job.metrics=M.validate(value,job)
 	if job.metrics then job.state="calculated" end
 end
@@ -91,6 +106,6 @@ function M.poll(job)
 	if job.state=="calculating" and GetTime()-job.started>900000 then
 		return "timeout"
 	end
-	return job.state,job.metrics
+	return job.state,job.metrics,job.diagnostic
 end
 return M

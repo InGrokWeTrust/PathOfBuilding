@@ -28,7 +28,8 @@ AIResourceSkillCount AIResourceCalculatedCount AttributeRequirementsMet MainSkil
 AIGemRequirementsMet AIGemSocketsMet AIGemSupportsMet AIGemActiveSkillsMet AIGemTriggersMet
 AIGemMainSkillMet AIGemItemsMet AIGemResourceActivationMet AIGemResourceReservationMet
 AIGemResourceStatus AIProgressionPointCeilingMet""".split())
-PHASES = {"bootstrap", "engine_init", "input", "load", "assessment"}
+PHASES = {"bootstrap", "engine_init", "input", "load", "assessment",
+          "load_prompt", "load_mode", "load_transition", "load_popup"}
 
 
 class ProbeError(Exception):
@@ -47,7 +48,12 @@ def validate_report(value):
     if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
         raise ProbeError("report_schema")
     if value.get("status") == "probe_failed":
-        if set(value) != {"version", "status", "phase", "line"} or value["phase"] not in PHASES:
+        if (set(value) not in ({"version", "status", "phase", "line"},
+                               {"version", "status", "phase", "line", "module"})
+                or value["phase"] not in PHASES):
+            raise ProbeError("report_schema")
+        if "module" in value and (not isinstance(value["module"], str)
+                or not re.fullmatch(r"[A-Za-z0-9_]{1,60}\.lua", value["module"])):
             raise ProbeError("report_schema")
         if type(value["line"]) is not int or not 0 <= value["line"] <= 1000000:
             raise ProbeError("report_schema")

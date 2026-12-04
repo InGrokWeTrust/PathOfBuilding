@@ -2,6 +2,15 @@
 -- may run this module. No connection to the live UI or mailbox.
 assert(AI_REFERENCE_ISOLATED_WORKER=="reference-probe-v1","isolated host required")
 local phase="bootstrap"
+local nativeModule,nativeLine
+local function captureLocation(message)
+	if type(message)~="string" then return end
+	-- Only source filename/line, never raw errors, XML or local paths.
+	local name,line=message:match("([%w_]+%.lua):(%d+):")
+	if name and #name<=64 and tonumber(line)<=1000000 then
+		nativeModule,nativeLine=name,tonumber(line)
+	end
+end
 local function run()
 	arg={}
 	__callbackTable__={}
@@ -61,7 +70,12 @@ local function run()
 	main:SetMode("BUILD",false,"Isolated reference probe",raw)
 	launch:OnFrame()
 	local build=main.modes.BUILD
-	assert(main.mode=="BUILD" and not main.newMode and not launch.promptMsg and #main.popups==0)
+	if launch.promptMsg then
+		phase="load_prompt"; captureLocation(launch.promptMsg); error("native prompt")
+	end
+	if main.mode~="BUILD" then phase="load_mode"; error("native mode") end
+	if main.newMode then phase="load_transition"; error("native transition") end
+	if #main.popups~=0 then phase="load_popup"; error("native popup") end
 	assert(build and not build.dbFileName and not build.buildFlag and build.calcsTab.mainOutput)
 	assert(build.characterLevel==meta.level and build.targetVersion==meta.targetVersion and build.spec.treeVersion==meta.treeVersion)
 	assert(build.treeTab.activeSpec==meta.activeSpec and build.itemsTab.activeItemSetId==meta.itemSet)
@@ -93,7 +107,8 @@ local ok,result=pcall(run)
 if not ok then
 	-- Bounded error phase and source line; never print raw build content or paths.
 	local line=type(result)=="string" and tonumber(result:match(":(%d+):")) or 0
-	result={version=1,status="probe_failed",phase=phase,line=line or 0}
+	result={version=1,status="probe_failed",phase=phase,line=nativeLine or line or 0}
+	if nativeModule then result.module=nativeModule end
 end
 -- Encoding is available before main startup through the committed runtime.
 package.path="./?.lua;./?/init.lua;../runtime/lua/?.lua;../runtime/lua/?/init.lua"
