@@ -6033,6 +6033,8 @@ function TradeQueryClass:AIReferenceAction(build,action,path)
 	self.aiReplicationProbeState=nil
 	self.aiReplicationProbeDiagnostic=nil
 	self.aiReplicationProbeMetrics=nil
+	self.aiReplicationTargets=nil
+	self.aiReplicationTargetState=nil
 	self.aiReplicationReferenceState="unavailable"
 	if self.itemsTab.build~=build or build.buildFlag or self.aiBridgeBusy
 		or not build.calcsTab or not build.calcsTab.mainOutput
@@ -6073,6 +6075,8 @@ function TradeQueryClass:AIStartReferenceCalculation(build)
 	self.aiReplicationReferenceJob=ok and job or nil
 	self.aiReplicationProbeState=ok and state or "failed"
 	self.aiReplicationProbeMetrics=nil
+	self.aiReplicationTargets=nil
+	self.aiReplicationTargetState=nil
 	return self.aiReplicationProbeState
 end
 function TradeQueryClass:AIReferenceCalculationView(build)
@@ -6092,6 +6096,8 @@ function TradeQueryClass:AIReferenceCalculationView(build)
 			end,self.AIProgressionPreservationSnapshot)
 			if current and audit and audit.categories==7 and audit.unchanged==1 and ref.identity(saved,current) then
 				self.aiReplicationProbeMetrics=metrics
+				local target,why=ref.configuredTargets(saved,current,metrics,os.getenv("POB_AI_REFERENCE_COMMIT"))
+				self.aiReplicationTargetState=target and "ready" or why
 			else
 				state="changed"
 				self.aiReplicationReference=nil
@@ -6105,12 +6111,51 @@ function TradeQueryClass:AIReferenceCalculationView(build)
 	end
 	return self.aiReplicationProbeState or "not_started",self.aiReplicationProbeMetrics
 end
+function TradeQueryClass:AIRevokeReferenceTargets()
+	self.aiReplicationTargets=nil
+	if self.aiReplicationTargetState=="approved" then self.aiReplicationTargetState="ready" end
+end
+function TradeQueryClass:AIApproveReferenceTargets(build,path)
+	self:AIRevokeReferenceTargets()
+	local saved=self.aiReplicationReference
+	if self.itemsTab.build~=build or not saved or path~=saved.path or self.aiReplicationReferenceState~="verified"
+		or self.aiReplicationProbeState~="calculated" or build.buildFlag or self.aiBridgeBusy
+		or not build.calcsTab or not build.calcsTab.mainOutput
+		or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext and self.tradeQueryGenerator.calcContext.co) then
+		return "unavailable"
+	end
+	local ref=require("Modules.AIReferenceReplication")
+	local failure
+	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+		local current,why=ref.verify(saved,build.dbFileName,liveTargetVersion,treeVersions)
+		if not current then failure=why;return nil,99 end
+		local target,code=ref.configuredTargets(saved,current,self.aiReplicationProbeMetrics,os.getenv("POB_AI_REFERENCE_COMMIT"))
+		if not target then failure=code;return nil,99 end
+		return target
+	end,self.AIProgressionPreservationSnapshot)
+	if not audit or audit.categories~=7 or audit.unchanged~=1 then
+		self.aiReplicationTargetState="preservation"
+	elseif not result then
+		self.aiReplicationTargetState=failure or "unavailable"
+	else
+		self.aiReplicationTargets=result
+		self.aiReplicationTargetState="approved"
+	end
+	return self.aiReplicationTargetState
+end
 function TradeQueryClass:AIGetReferenceView(build)
 	if self.itemsTab.build~=build then return {state="unavailable"} end
 	local probeState,probeMetrics=self:AIReferenceCalculationView(build)
 	local saved=self.aiReplicationReference
-	local v={state=self.aiReplicationReferenceState or "not_captured",targets="context_required",
-		probeState=probeState,probeMetrics=probeMetrics,probeDiagnostic=self.aiReplicationProbeDiagnostic}
+	local v={state=self.aiReplicationReferenceState or "not_captured",targets=self.aiReplicationTargetState or "context_required",
+		probeState=probeState,probeDiagnostic=self.aiReplicationProbeDiagnostic}
+	-- UI gets the display projection only, not the canonical record or receipt.
+	if probeMetrics then
+		local c=probeMetrics.context
+		v.probeMetrics={dps=probeMetrics.dps,ehp=probeMetrics.ehp,physical=probeMetrics.physical,chaos=probeMetrics.chaos}
+		if c then v.probeMetrics.context={status=c.status,skill=c.skill,part=c.part,enemyLevel=c.enemyLevel,
+			enemyBoss=c.enemyBoss,flasks=c.flasks,power=c.power,frenzy=c.frenzy,endurance=c.endurance,rage=c.rage} end
+	end
 	if saved then
 		v.level=saved.meta.level; v.bytes=saved.meta.bytes; v.categories=7
 		v.treeVersion=saved.meta.treeVersion; v.targetVersion=saved.meta.targetVersion
@@ -6438,13 +6483,15 @@ function TradeQueryClass:AIStoreDashboardAssessment(build,report)
 	self.aiDashboardAssessment=cached
 end
 
-function TradeQueryClass:RunAIBuildAssessment(build,request,report)
+function TradeQueryClass:RunAIBuildAssessment(build,request,report,captureReferenceContext)
 	local progression=require("Modules.AIProgression")
+	local referenceContext
 	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
 		if build.characterLevel~=request.expectedLevel then return nil,12 end
 		local _,base=build.calcsTab:GetMiscCalculator()
-		local out,native,override=build.calcsTab.calcs.getAIProgressionLevelOutput(build,request.expectedLevel)
+		local out,native,override=build.calcsTab.calcs.getAIProgressionLevelOutput(build,request.expectedLevel,captureReferenceContext)
 		if not out or not native or type(base)~="table" then return nil,32 end
+		if captureReferenceContext then referenceContext=native.referenceContext end
 		local match=progression.reference(base,out,bridgePassiveScore(base,out))
 		if match.AIProgressionReferenceMet~=1 then return nil,32 end
 		local ref=bridgeGemRankSnapshot(build,out,native,override,native)
@@ -6484,6 +6531,7 @@ function TradeQueryClass:RunAIBuildAssessment(build,request,report)
 	assert(result and audit.categories==7 and audit.unchanged==1,"assessment unavailable: "..tostring(reason))
 	result.AIAssessmentPreservation=audit.categories
 	report.baseline=result
+	if captureReferenceContext then report.referenceContext=referenceContext end
 end
 
 -- Cross-request guard for locally staged workflow children. The snapshot

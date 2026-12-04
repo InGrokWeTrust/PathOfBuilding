@@ -104,7 +104,10 @@ local function run()
 	phase="assessment"
 	local report={}
 	local trade=assert(build.itemsTab.tradeQuery)
-	trade:RunAIBuildAssessment(build,{id="reference-probe",expectedLevel=meta.level},report)
+	local ctx=require("Modules.AIReferenceContext")
+	local passed,total=ctx.fixture()
+	trade:RunAIBuildAssessment(build,{id="reference-probe",expectedLevel=meta.level},report,
+		passed==total and ctx.capture or nil)
 	local stats=assert(report.baseline)
 	assert(stats.AIAssessmentPreservation==7 and stats.AIAssessmentReferenceMet==1)
 	local keys={"CombinedDPS","TotalEHP","PhysicalMaximumHitTaken","ChaosMaximumHitTaken",
@@ -122,10 +125,7 @@ local function run()
 	assert(metrics.CombinedDPS>0 and metrics.TotalEHP>0)
 	-- Capture native assumptions independently; a missing context cannot
 	-- invalidate otherwise valid diagnostics or turn them into targets.
-	local ctx=require("Modules.AIReferenceContext")
-	local passed,total=ctx.fixture()
-	local good,captured=pcall(ctx.capture,build)
-	local context=passed==total and good and captured or {version=1,status="unavailable"}
+	local context=report.referenceContext or {version=1,status="unavailable"}
 	return {version=1,status="probe_ok",mode="EFFECTIVE",level=meta.level,metrics=metrics,context=context}
 end
 local ok,result=pcall(run)

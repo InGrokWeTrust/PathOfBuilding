@@ -244,7 +244,7 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	local rok,rp,rn=pcall(reference.fixture)
 	self.referenceFixture={passed=rok and rp or 0,total=27,ok=rok and rp==27 and rn==27}
 	self.controls.reference_path=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
-		{196,152,300,workspaceFieldHeight},"",nil,"%c",4096)
+		{196,152,300,workspaceFieldHeight},"",nil,"%c",4096,function() self:RevokeReferenceTargets() end)
 	local browser=require("Modules.AIReferenceBrowser")
 	local bok,bpassed,btotal=pcall(browser.fixture)
 	self.referenceBrowserFixture={passed=bok and bpassed or 0,total=16,ok=bok and bpassed==16 and btotal==16}
@@ -259,6 +259,14 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.controls.reference_capture.enabled=function() return self.referenceFixture.ok and self.controls.reference_path.buf~="" end
 	self.controls.reference_clear=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{336,185,132,26},"Clear",function() self:ReferenceAction("clear") end)
+	local targetOK,tp,tn=pcall(require("Modules.AIReferenceReplication").configuredFixture)
+	self.referenceTargetFixture={passed=targetOK and tp or 0,total=12,ok=targetOK and tp==12 and tn==12}
+	self.controls.reference_targets=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{476,185,156,26},"Set targets",function() self:ApproveReferenceTargets() end)
+	self.controls.reference_targets.enabled=function()
+		return self.referenceTargetFixture.ok and self.referenceImportedPath==self.controls.reference_path.buf
+			and self:GetReferenceView().targets=="ready"
+	end
 	local copy=require("Modules.AIRecoveryCopy")
 	local copyOK,cp,cn=pcall(copy.fixture)
 	self.copyFixture={passed=copyOK and cp or 0,total=16,ok=copyOK and cp==16 and cn==16}
@@ -1032,7 +1040,7 @@ function AIOptimiserTabClass:ReferenceBrowse()
 	local picker=require("Modules.AIReferenceWindowsPicker")
 	local path,reason=picker.pick(main.buildPath)
 	if path then
-		self.controls.reference_path:SetText(path)
+		self.controls.reference_path:SetText(path,true)
 		return
 	end
 	if reason=="cancelled" then return end
@@ -1097,7 +1105,7 @@ function AIOptimiserTabClass:ReferenceFolderBrowse()
 		local row=selected()
 		if not row then return end
 		if row.folder then reload(row.path); return end
-		self.controls.reference_path:SetText(row.path)
+		self.controls.reference_path:SetText(row.path,true)
 		main:ClosePopup()
 	end)
 	controls.choose.enabled=function() return selected()~=nil end
@@ -1120,6 +1128,19 @@ local function referenceLoadState(view,draft,imported,notice)
 	if state=="unavailable" then return "unavailable" end
 	if state~="not_captured" and state~="captured" and state~="verified" then return "failed" end
 	return draft~="" and "selected" or "empty"
+end
+function AIOptimiserTabClass:RevokeReferenceTargets()
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	if trade then trade:AIRevokeReferenceTargets() end
+end
+function AIOptimiserTabClass:ApproveReferenceTargets()
+	if not self.referenceTargetFixture.ok or self.referenceImportedPath~=self.controls.reference_path.buf
+		or self:GetReferenceView().targets~="ready" then return end
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	if trade then
+		local ok,why=pcall(trade.AIApproveReferenceTargets,trade,self.build,self.controls.reference_path.buf)
+		if not ok then self:RevokeReferenceTargets() end
+	end
 end
 function AIOptimiserTabClass:ReferenceAction(action)
 	if not self.referenceFixture.ok and action~="clear" then return end
@@ -1220,7 +1241,15 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	drawRow(x,y+358,width,"Physical / chaos max hit",metrics and (string.format("%.0f / %.0f",metrics.physical,metrics.chaos)) or "Pending")
 	local c=metrics and metrics.context
 	local ready=c and c.status=="captured"
-	drawRow(x,y+378,width,"Calculation assumptions",ready and "Captured (EFFECTIVE)" or "Not established")
+	local targetState=loaded and v.targets or "context_required"
+	local status=targetState=="approved" and "Set (configured only)" or targetState=="ready" and "Ready - Set targets"
+		or targetState=="context_required" and "Not established" or ("Blocked: "..tostring(targetState))
+	if not self.referenceTargetFixture.ok then status="Target self-check failed" end
+	drawRow(x,y+378,width,"Targets ("..number(self.referenceTargetFixture.passed).."/12 checks)",status)
+	-- Explicit configured target approval is not a sustained-performance claim.
+	if ready and self.height>=620 then
+		drawRow(x,y+458,width,"Sustained / burst uptime","Not validated")
+	end
 	if ready then
 		local name=c.skill:gsub("%^","?")
 		if #name>42 then name=name:sub(1,39).."..." end
@@ -1481,7 +1510,7 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 			return wide and self.panelId=="workflow" and self.workflowPage=="copy"
 		end
 	end
-	for _,id in ipairs({"path","browse","capture","clear"}) do
+	for _,id in ipairs({"path","browse","capture","clear","targets"}) do
 		self.controls["reference_"..id].shown=function() return wide and self.panelId=="reference" end
 	end
 	self:ProcessControlsInput(inputEvents,viewPort)

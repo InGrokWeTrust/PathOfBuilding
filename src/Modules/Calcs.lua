@@ -584,7 +584,7 @@ end
 
 
 -- One isolated native calculation for the entire override, never a sum of deltas.
-local function aiPassiveOutput(build, override, captureReservation)
+local function aiPassiveOutput(build, override, captureReservation, captureReferenceContext)
 	local priorCache = GlobalCache.cachedData["CALCULATOR"]
 	local phase = 51
 	local ok, output, extra, native = pcall(function()
@@ -625,7 +625,13 @@ local function aiPassiveOutput(build, override, captureReservation)
 			env.player.output.FullDotDPS = full.TotalDotDPS
 		end
 		phase = 57
+		local referenceContext
+		if captureReferenceContext then
+			local captured,value=pcall(captureReferenceContext,build,env)
+			if captured then referenceContext=value end
+		end
 		return env.player.output, extra, {
+			referenceContext=referenceContext,
 			effectiveItems = env.player.itemList, mainSkill = env.player.mainSkill,
 			activeSkills = env.player.activeSkillList, reservation = reservation,
 			playerLevel = env.player.level, enemyLevel = env.enemyLevel,
@@ -649,12 +655,12 @@ end
 -- Future levels are calculator-only. Do not edit the saved level or
 -- derive stats from estimated per-level gains. Return the identical override
 -- for subsequent native per-skill resource probes.
-function calcs.getAIProgressionLevelOutput(build, level)
+function calcs.getAIProgressionLevelOutput(build, level, captureReferenceContext)
 	if type(level) ~= "number" or type(build.characterLevel) ~= "number"
 		or level < build.characterLevel or level > 100 or level % 1 ~= 0 then return nil,11 end
 	local groups = aiDetachedSkillGroups(build)
 	local override = { aiSkillGroups = groups, aiCharacterLevel = level }
-	local output, reason, extra, native = aiPassiveOutput(build, override)
+	local output, reason, extra, native = aiPassiveOutput(build, override, nil, captureReferenceContext)
 	if not output then return nil,reason end
 	if native.playerLevel ~= level then return nil,12 end
 	native.skillGroups, native.extraPoints = groups, extra

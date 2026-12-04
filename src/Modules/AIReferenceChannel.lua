@@ -54,7 +54,8 @@ function M.validate(value,job)
 	if not captured then return nil end
 	-- Diagnostic only. Keep context local, bound to the same job identity.
 	return {dps=stats.CombinedDPS,ehp=stats.TotalEHP,physical=stats.PhysicalMaximumHitTaken,
-		chaos=stats.ChaosMaximumHitTaken,mode=value.mode,context=captured}
+		chaos=stats.ChaosMaximumHitTaken,mode=value.mode,context=captured,
+		stats=stats,sourceCommit=job.commit,hash=job.hash,bytes=job.bytes,level=job.level}
 end
 local function reap()
 	if not pending then return end

@@ -34,15 +34,15 @@ local function text(v)
 	assert(type(v)=="string" and #v>0 and #v<=160 and not v:find("[%c]"),"context label")
 	return v
 end
-function M.capture(build)
-	local env=assert(build.calcsTab.mainEnv)
-	assert(env.mode=="MAIN" and env.mode_buffs and env.mode_combat and env.mode_effective)
+function M.capture(build,nativeEnv)
+	local env=assert(nativeEnv or build.calcsTab.mainEnv)
+	assert((env.mode=="MAIN" or env.mode=="CALCULATOR") and env.mode_buffs and env.mode_combat and env.mode_effective)
 	local output=assert(env.player.output)
 	local skill=assert(env.player.mainSkill)
 	local effect=assert(skill.activeEffect)
 	local granted=assert(effect.grantedEffect)
 	local instance=effect.srcInstance or {}
-	local group=assert(build.skillsTab.socketGroupList[build.mainSocketGroup])
+	local group=assert(skill.socketGroup or build.skillsTab.socketGroupList[build.mainSocketGroup])
 	local config=build.configTab
 	local set=assert(config.configSets[config.activeConfigSetId])
 	local selected={}
@@ -74,7 +74,7 @@ function M.capture(build)
 	if boss==nil then boss="default" end
 	boss=text(tostring(boss))
 	local assumptions=canonical({gameVersion=build.targetVersion,treeVersion=build.spec.treeVersion,
-		level=build.characterLevel,mode="EFFECTIVE",enemyLevel=env.enemyLevel,
+		level=env.player.level,mode="EFFECTIVE",enemyLevel=env.enemyLevel,
 		input=config.input,placeholder=config.placeholder,customMods=set.customModsList or {},
 		skill={name=skillName,id=granted.id or skillName,group=build.mainSocketGroup,
 			active=group.mainActiveSkill or 1,selection=selected},

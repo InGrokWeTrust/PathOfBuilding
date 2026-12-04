@@ -131,6 +131,63 @@ function M.targets(snapshot,current,evidence)
 		chaosMaxHit=s.ChaosMaximumHitTaken,life=s.Life,freeLife=s.LifeUnreserved,mana=s.Mana,
 		freeMana=s.ManaUnreserved,context=context}
 end
+-- Configured reference targets are a distinct contract. EFFECTIVE is a
+-- calculation mode, not proof of uptime. Never coerce it to sustained/burst.
+-- Only the local, identity-checked isolated receipt producer may supply evidence.
+function M.configuredTargets(snapshot,current,evidence,commit)
+	if not M.identity(snapshot,current) then return nil,"identity" end
+	if type(snapshot.meta)~="table" or type(evidence)~="table" or evidence.mode~="EFFECTIVE"
+		or type(commit)~="string" or #commit~=40 or commit:find("[^0-9a-f]")
+		or evidence.sourceCommit~=commit or evidence.level~=snapshot.meta.level
+		or evidence.bytes~=#snapshot.raw then return nil,"evidence" end
+	local ok,hash=pcall(function() return require("sha2").sha256(snapshot.raw) end)
+	if not ok or hash~=evidence.hash then return nil,"identity" end
+	local c=evidence.context
+	if type(c)~="table" or c.status~="captured" or type(c.assumptions)~="string"
+		or #c.assumptions<1 or #c.assumptions>65536 then return nil,"context" end
+	local s=evidence.stats
+	if type(s)~="table" or s.AIAssessmentPreservation~=7 or s.AIAssessmentReferenceMet~=1 then return nil,"assessment" end
+	for _,key in ipairs(gates) do if s[key]~=1 then return nil,key end end
+	if not integer(s.AIResourceSkillCount) or s.AIResourceCalculatedCount~=s.AIResourceSkillCount then return nil,"coverage" end
+	for _,key in ipairs({"CombinedDPS","TotalEHP"}) do
+		if not finite(s[key]) or s[key]<=0 then return nil,"metric" end
+	end
+	for _,key in ipairs({"PhysicalMaximumHitTaken","ChaosMaximumHitTaken","Life","LifeUnreserved","Mana","ManaUnreserved"}) do
+		if not finite(s[key]) or s[key]<0 then return nil,"metric" end
+	end
+	return {version=1,mode="configured",uptime="unverified",minimumDPS=s.CombinedDPS,minimumEHP=s.TotalEHP,
+		physicalMaxHit=s.PhysicalMaximumHitTaken,chaosMaxHit=s.ChaosMaximumHitTaken,
+		life=s.Life,freeLife=s.LifeUnreserved,mana=s.Mana,freeMana=s.ManaUnreserved,
+		sourceCommit=commit,inputSHA256=hash,targetVersion=snapshot.meta.targetVersion,treeVersion=snapshot.meta.treeVersion,
+		assumptions=c.assumptions,level=snapshot.meta.level}
+end
+function M.configuredFixture()
+	local raw="disposable fixture"
+	local snap={path="C:/fixture.xml",raw=raw,meta={level=100,targetVersion="3_0",treeVersion="3_30"}}
+	local sha=string.rep("a",40)
+	local stats={AIAssessmentPreservation=7,AIAssessmentReferenceMet=1,CombinedDPS=100,TotalEHP=200,
+		PhysicalMaximumHitTaken=10,ChaosMaximumHitTaken=20,Life=100,LifeUnreserved=50,Mana=100,ManaUnreserved=50,
+		AIResourceSkillCount=2,AIResourceCalculatedCount=2}
+	for _,k in ipairs(gates) do stats[k]=1 end
+	local e={mode="EFFECTIVE",sourceCommit=sha,level=100,bytes=#raw,hash=require("sha2").sha256(raw),
+		context={status="captured",assumptions="fixture"},stats=stats}
+	local function targets() return M.configuredTargets(snap,snap,e,sha) end
+	local t=targets()
+	local checks={t and t.minimumDPS==100 and t.minimumEHP==200,t and t.mode=="configured" and t.uptime=="unverified",
+		M.configuredTargets(snap,{raw=raw.."x",path=snap.path},e,sha)==nil,
+		M.configuredTargets(snap,snap,e,string.rep("b",40))==nil}
+	local function reject(key,value)
+		local previous=e[key];e[key]=value;checks[#checks+1]=targets()==nil;e[key]=previous
+	end
+	reject("hash",string.rep("0",64));reject("level",99);reject("context",{status="unavailable"});reject("mode","sustained")
+	stats.AIGemResourceStatus=0;checks[#checks+1]=targets()==nil;stats.AIGemResourceStatus=1
+	stats.AIResourceCalculatedCount=1;checks[#checks+1]=targets()==nil;stats.AIResourceCalculatedCount=2
+	stats.TotalEHP=0;checks[#checks+1]=targets()==nil;stats.TotalEHP=200
+	stats.CombinedDPS=math.huge;checks[#checks+1]=targets()==nil;stats.CombinedDPS=100
+	local count=0
+	for i=1,12 do if checks[i] then count=count+1 end end
+	return count,12
+end
 function M.fixture()
 	local raw='<PathOfBuilding><Build level="78" targetVersion="3_0" mainSocketGroup="1"><PlayerStat stat="CombinedDPS" value="999999999"/></Build><Items activeItemSet="1"><ItemSet id="1"/></Items><Skills activeSkillSet="1"><SkillSet id="1"><Skill/></SkillSet></Skills><Tree activeSpec="1"><Spec treeVersion="3_30"/></Tree><Config activeConfigSet="1"><ConfigSet id="1"/></Config></PathOfBuilding>'
 	local versions={["3_30"]=true}
