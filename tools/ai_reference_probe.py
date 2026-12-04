@@ -22,7 +22,7 @@ import zlib
 
 MAX_XML = 8 * 1024 * 1024
 MAX_ARCHIVE = 2 * 1024 * 1024 * 1024
-MAX_REPORT = 16384
+MAX_REPORT = 512 * 1024
 MAX_COMPRESSED = 64 * 1024 * 1024
 MAX_INFLATED = 512 * 1024 * 1024
 MAX_JEWEL_TOTAL = 2 * 1024 * 1024 * 1024
@@ -133,6 +133,31 @@ def read_xml(path):
     return data
 
 
+def validate_context(value):
+    if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
+        raise ProbeError("report_schema")
+    if value.get("status") == "unavailable" and set(value) == {"version", "status"}:
+        return value
+    fields = {"version", "status", "assumptions", "skill", "part", "enemyLevel",
+              "enemyBoss", "flasks", "power", "frenzy", "endurance", "rage"}
+    if set(value) != fields or value.get("status") != "captured":
+        raise ProbeError("report_schema")
+    for key, limit in (("assumptions", 65536), ("skill", 160), ("enemyBoss", 160)):
+        v = value[key]
+        if not isinstance(v, str) or not 0 < len(v.encode("utf-8")) <= limit:
+            raise ProbeError("report_schema")
+        if key != "assumptions" and any(ord(c) < 32 or ord(c) == 127 for c in v):
+            raise ProbeError("report_schema")
+    for key, lo, hi in (("part", 1, 1000), ("enemyLevel", 1, 100), ("flasks", 0, 5)):
+        if type(value[key]) is not int or not lo <= value[key] <= hi:
+            raise ProbeError("report_schema")
+    for key in ("power", "frenzy", "endurance", "rage"):
+        v = value[key]
+        if type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1000000:
+            raise ProbeError("report_schema")
+    return value
+
+
 def validate_report(value):
     if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
         raise ProbeError("report_schema")
@@ -147,10 +172,11 @@ def validate_report(value):
         if type(value["line"]) is not int or not 0 <= value["line"] <= 1000000:
             raise ProbeError("report_schema")
         return value
-    if set(value) != {"version", "status", "mode", "level", "metrics"} or value.get("status") != "probe_ok":
+    if set(value) != {"version", "status", "mode", "level", "metrics", "context"} or value.get("status") != "probe_ok":
         raise ProbeError("report_schema")
     if value["mode"] != "EFFECTIVE" or type(value["level"]) is not int or not 1 <= value["level"] <= 100:
         raise ProbeError("report_schema")
+    validate_context(value["context"])
     metrics = value["metrics"]
     if not isinstance(metrics, dict) or set(metrics) != METRICS:
         raise ProbeError("report_schema")

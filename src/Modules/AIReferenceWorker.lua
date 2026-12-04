@@ -120,8 +120,13 @@ local function run()
 		metrics[key]=v
 	end
 	assert(metrics.CombinedDPS>0 and metrics.TotalEHP>0)
-	-- Diagnostic only: no canonical context or authoritative target yet.
-	return {version=1,status="probe_ok",mode="EFFECTIVE",level=meta.level,metrics=metrics}
+	-- Capture native assumptions independently; a missing context cannot
+	-- invalidate otherwise valid diagnostics or turn them into targets.
+	local ctx=require("Modules.AIReferenceContext")
+	local passed,total=ctx.fixture()
+	local good,captured=pcall(ctx.capture,build)
+	local context=passed==total and good and captured or {version=1,status="unavailable"}
+	return {version=1,status="probe_ok",mode="EFFECTIVE",level=meta.level,metrics=metrics,context=context}
 end
 local ok,result=pcall(run)
 if not ok then

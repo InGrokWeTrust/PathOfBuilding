@@ -309,6 +309,21 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.controls.settings_reset=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{374,252,156,28},"Reset preferences",function() self:ResetSettings() end)
 	self.controls.settings_reset.enabled=function() return self.settingsFixturePassed end
+	-- Separate replication planning inputs; never reuse the old 10c launcher limit.
+	self.controls.settings_replication_budget=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
+		{374,426,156,workspaceFieldHeight},"","No cap","%D",9)
+	self.controls.settings_replication_league=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
+		{374,460,156,workspaceFieldHeight},"","Not set","%c",80)
+	self.controls.settings_replication_apply=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{196,494,156,26},"Apply replication",function()
+			local raw=self.controls.settings_replication_budget.buf
+			local budget=tonumber(raw)
+			local league=self.controls.settings_replication_league.buf:match("^%s*(.-)%s*$")
+			if (raw=="" or integer(budget,1,999999999)) and #league<=80 and not league:find("[%c%^]") then
+				self.replicationPreferences={maxChaos=budget,league=league~="" and league or nil}
+				self.replicationPreferenceStatus="Replication preferences applied (session only)."
+			else self.replicationPreferenceStatus="Invalid replication preferences." end
+		end)
 	-- Build.lua constructs this tab before loading character level; initialise
 	-- defaults lazily on first entry to Settings.
 	return self
@@ -474,6 +489,10 @@ function AIOptimiserTabClass:DrawSettings(x,y,width)
 	drawWrapped(x,y+210,width,"^7Planning only. Launcher limits and approval still apply.")
 	SetDrawColor(1,1,1)
 	drawWrapped(x,y+252,width,"^7Focus is a preference, not a change to scoring or safety checks.")
+	DrawString(x,y+286,"LEFT",16,"VAR","Reference replication - lowest achievable cost")
+	DrawString(x,y+312,"LEFT",14,"VAR","Optional cap (chaos)")
+	DrawString(x,y+346,"LEFT",14,"VAR","Market league")
+	drawWrapped(x,y+414,width,self.replicationPreferenceStatus or "Optional planning inputs; no market search or budget dispatch.")
 end
 
 function AIOptimiserTabClass:GetEquipmentView()
@@ -1199,9 +1218,19 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	drawRow(x,y+318,width,"Reference DPS (diagnostic)",metrics and string.format("%.2f",metrics.dps) or "Pending")
 	drawRow(x,y+338,width,"Reference EHP (diagnostic)",metrics and string.format("%.2f",metrics.ehp) or "Pending")
 	drawRow(x,y+358,width,"Physical / chaos max hit",metrics and (string.format("%.0f / %.0f",metrics.physical,metrics.chaos)) or "Pending")
-	drawRow(x,y+378,width,"Target budget / league","Not supplied")
+	local c=metrics and metrics.context
+	local ready=c and c.status=="captured"
+	drawRow(x,y+378,width,"Calculation assumptions",ready and "Captured (EFFECTIVE)" or "Not established")
+	if ready then
+		local name=c.skill:gsub("%^","?")
+		if #name>42 then name=name:sub(1,39).."..." end
+		drawRow(x,y+398,width,"Main skill / part",name.." / "..number(c.part))
+		drawRow(x,y+418,width,"Enemy level / active flasks",number(c.enemyLevel).." / "..number(c.flasks))
+		drawRow(x,y+438,width,"Power / frenzy / endurance / rage",
+			number(c.power).." / "..number(c.frenzy).." / "..number(c.endurance).." / "..number(c.rage))
+	end
 	if not (loaded and calc=="failed" and v.probeDiagnostic) then
-		drawWrapped(x,y+402,width,"Native diagnostics only. Matched calculation context required before setting targets.")
+		if not ready then drawWrapped(x,y+402,width,"Native diagnostics only. Matched context required before setting targets.") end
 	end
 end
 function AIOptimiserTabClass:GetRecoveryView()
@@ -1412,7 +1441,7 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	for _,id in ipairs({"overview","checks","integration"}) do
 		self.controls["dashboard_"..id].shown=wide and self.panelId=="dashboard"
 	end
-	for _,id in ipairs({"budget","target","focus","apply","reset"}) do
+	for _,id in ipairs({"budget","target","focus","apply","reset","replication_budget","replication_league","replication_apply"}) do
 		self.controls["settings_"..id].shown=function() return wide and self.panelId=="settings" end
 	end
 	for _,id in ipairs({"results","approval","previous","next"}) do

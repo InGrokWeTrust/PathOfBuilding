@@ -14,10 +14,24 @@ class ReferenceProbeTests(unittest.TestCase):
     def valid(self):
         stats = dict.fromkeys(METRICS, 1)
         stats["AIAssessmentPreservation"] = 7
-        return {"version": 1, "status": "probe_ok", "mode": "EFFECTIVE", "level": 78, "metrics": stats}
+        return {"version": 1, "status": "probe_ok", "mode": "EFFECTIVE", "level": 78, "metrics": stats,
+                "context": {"version": 1, "status": "unavailable"}}
 
     def test_valid(self):
         self.assertEqual(validate_report(self.valid())["level"], 78)
+
+    def test_context_contract(self):
+        report = self.valid()
+        report["context"] = {"version": 1, "status": "captured", "assumptions": "{fixture}",
+                             "skill": "Smite", "part": 1, "enemyLevel": 84, "enemyBoss": "Pinnacle",
+                             "flasks": 3, "power": 2, "frenzy": 3, "endurance": 4, "rage": 20}
+        self.assertEqual(validate_report(report)["context"]["skill"], "Smite")
+        for key, invalid in (("assumptions", ""), ("enemyLevel", 101), ("flasks", 6), ("rage", math.inf)):
+            previous = report["context"][key]
+            report["context"][key] = invalid
+            with self.assertRaises(ProbeError):
+                validate_report(report)
+            report["context"][key] = previous
 
     def test_missing_metric(self):
         report = self.valid()

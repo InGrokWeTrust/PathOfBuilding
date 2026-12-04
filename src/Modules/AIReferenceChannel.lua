@@ -1,7 +1,7 @@
 -- Session-local exact-byte handoff to the quiet launcher's isolated calculator.
 -- No remote mailbox, trade API, source path, or authoritative target publication.
 local M={}
-local maxJobs,maxXML,maxReport=128,8*1024*1024,16384
+local maxJobs,maxXML,maxReport=128,8*1024*1024,512*1024
 local pending,sequence=nil,0
 local function finite(v) return type(v)=="number" and v==v and math.abs(v)<math.huge end
 local function digest(v,n) return type(v)=="string" and #v==n and not v:find("[^0-9a-f]") end
@@ -21,6 +21,20 @@ local keys={"CombinedDPS","TotalEHP","PhysicalMaximumHitTaken","ChaosMaximumHitT
 	"AIGemRequirementsMet","AIGemSocketsMet","AIGemSupportsMet","AIGemActiveSkillsMet","AIGemTriggersMet",
 	"AIGemMainSkillMet","AIGemItemsMet","AIGemResourceActivationMet","AIGemResourceReservationMet",
 	"AIGemResourceStatus","AIProgressionPointCeilingMet"}
+local function context(value)
+	if type(value)~="table" or value.version~=1 then return nil end
+	if value.status=="unavailable" then return {status="unavailable"} end
+	if value.status~="captured" or type(value.assumptions)~="string" or #value.assumptions<1 or #value.assumptions>65536 then return nil end
+	for _,k in ipairs({"skill","enemyBoss"}) do
+		if type(value[k])~="string" or #value[k]<1 or #value[k]>160 or value[k]:find("[%c]") then return nil end
+	end
+	for _,k in ipairs({"part","enemyLevel","flasks","power","frenzy","endurance","rage"}) do
+		if not finite(value[k]) or value[k]<0 or value[k]>1000000 then return nil end
+	end
+	if value.part%1~=0 or value.part<1 or value.part>1000 or value.enemyLevel%1~=0 or value.enemyLevel<1
+		or value.enemyLevel>100 or value.flasks%1~=0 or value.flasks>5 then return nil end
+	return value
+end
 function M.validate(value,job)
 	if type(value)~="table" or value.version~=1 or value.job~=job.id or value.status~="probe_ok"
 		or value.sourceCommit~=job.commit or value.inputBytes~=job.bytes or value.inputSHA256~=job.hash
@@ -36,9 +50,11 @@ function M.validate(value,job)
 	for _,key in ipairs({"PhysicalMaximumHitTaken","ChaosMaximumHitTaken","Life","LifeUnreserved","Mana","ManaUnreserved"}) do
 		if stats[key]<0 then return nil end
 	end
-	-- Diagnostic only. Do not promote to the reference target contract.
+	local captured=context(value.context)
+	if not captured then return nil end
+	-- Diagnostic only. Keep context local, bound to the same job identity.
 	return {dps=stats.CombinedDPS,ehp=stats.TotalEHP,physical=stats.PhysicalMaximumHitTaken,
-		chaos=stats.ChaosMaximumHitTaken,mode=value.mode}
+		chaos=stats.ChaosMaximumHitTaken,mode=value.mode,context=captured}
 end
 local function reap()
 	if not pending then return end

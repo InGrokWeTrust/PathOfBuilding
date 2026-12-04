@@ -37,7 +37,7 @@ def receipt(job, path, commit, calculate=probe):
                 or result.get("authoritativeTargets") is not False
                 or read_xml(path) != raw):
             return failure
-        fields = {"version", "status", "mode", "level", "metrics"}
+        fields = {"version", "status", "mode", "level", "metrics", "context"}
         report = validate_report({key: result[key] for key in fields})
         return {**report, "job": job, "sourceCommit": commit,
                 "inputBytes": len(raw), "inputSHA256": result["inputSHA256"],
