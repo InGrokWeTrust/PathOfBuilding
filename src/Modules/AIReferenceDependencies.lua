@@ -6,6 +6,9 @@ local slots = {"Weapon 1", "Weapon 2", "Helmet", "Body Armour", "Gloves", "Boots
 local slotSet = {}
 for _, slot in ipairs(slots) do slotSet[slot] = true end
 local registry = {mana_exception = "MeleeAttacksUsableWithoutMana", socket_quality = "MatchingSocketQualityBonus"}
+local socketReasons={mapping_unavailable=true,position_unmatched=true,source_disabled=true,item_unmatched=true,
+    socket_missing=true,gem_config_missing=true,gem_colour_unknown=true,bonus_unavailable=true,
+    native_quality_missing=true,quality_mismatch=true,non_gem_zero=true}
 local function integer(v, lo, hi)
     return type(v) == "number" and v % 1 == 0 and v >= lo and v <= hi
 end
@@ -98,6 +101,22 @@ function M.capture(env, resource)
                 add("socket_quality", i, j, q > 0 and "applied" or "absent", "unknown", slot, q, p.position, p.group)
             else
                 add("socket_quality", i, j, disabled and "disabled" or "unresolved", "unknown")
+                if not disabled then
+                    local reason
+                    if q==0 and not cfg and effect.srcInstance and not effect.srcInstance.gemData
+                        and not effect.gemData then reason="non_gem_zero"
+                    elseif not positions then reason="mapping_unavailable"
+                    elseif not p then reason="position_unmatched"
+                    elseif not p.enabled then reason="source_disabled"
+                    elseif not slotSet[slot] or not items[slot] then reason="item_unmatched"
+                    elseif not socket then reason="socket_missing"
+                    elseif not cfg or cfg.slotName~=slot then reason="gem_config_missing"
+                    elseif not colour then reason="gem_colour_unknown"
+                    elseif not finite(bonus) or bonus<=0 then reason="bonus_unavailable"
+                    elseif not finite(q) then reason="native_quality_missing"
+                    else reason="quality_mismatch" end
+                    result.edges[#result.edges].reason=reason
+                end
             end
         end
         if disabled then
@@ -162,7 +181,10 @@ function M.validate(v)
     end
     if mains ~= 1 or #v.edges ~= expected then return false end
     for _, e in ipairs(v.edges) do
-        if not fields(e, {kind=true, skill=true, effect=true, state=true, role=true, slot=true, itemId=true, value=true, position=true, group=true, pool=true})
+        local basic=fields(e,{kind=true,skill=true,effect=true,state=true,role=true,slot=true,itemId=true,value=true,position=true,group=true,pool=true})
+        local diagnostic=fields(e,{kind=true,skill=true,effect=true,state=true,role=true,slot=true,itemId=true,value=true,position=true,group=true,pool=true,reason=true})
+        if diagnostic and (e.kind~="socket_quality" or e.state~="unresolved" or not socketReasons[e.reason]) then return false end
+        if (not basic and not diagnostic)
             or not registry[e.kind] or not integer(e.skill, 1, #v.skills) or not finite(e.value)
             or not integer(e.itemId, 0, 1000000) or not integer(e.position, 0, 12) or not integer(e.group, 0, 100) or not finite(e.pool) then return false end
         local skill = v.skills[e.skill]
@@ -229,9 +251,9 @@ function M.fixture()
     env,r=scenario(); env.player.mainSkill.effectList[2].gemCfg.slotName='Helmet'; check(capture().edges[2].state=='unresolved')
     env,r=scenario(); env.player.itemList['Body Armour'].sockets[2].color='W'; check(capture().edges[2].state=='unresolved')
     env.player.mainSkill.effectList[2].socketQuality=0; check(capture().edges[2].state=='absent')
-    env,r=scenario(); env.override.aiSkillGroups=nil; check(capture().edges[1].state=='unresolved')
+    env,r=scenario(); env.override.aiSkillGroups=nil; v=capture(); check(v.edges[1].state=='unresolved' and v.edges[1].reason=='mapping_unavailable')
     env,r=scenario(); env.player.itemList['Body Armour'].modSource='Item:99:wrong'; check(capture().edges[1].state=='unresolved')
-    env,r=scenario(); env.player.mainSkill.effectList[2].socketQuality=999; check(capture().edges[2].state=='unresolved')
+    env,r=scenario(); env.player.mainSkill.effectList[2].socketQuality=999; v=capture(); check(v.edges[2].state=='unresolved' and v.edges[2].reason=='quality_mismatch')
     env,r=scenario(); v=capture(); v.edges[2]=v.edges[1]; check(not M.validate(v))
     v=capture(); v.edges[3].pool=100; check(not M.validate(v))
     v=capture(); v.edges[3].itemId=9; check(not M.validate(v))

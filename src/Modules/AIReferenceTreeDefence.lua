@@ -165,6 +165,7 @@ function M.capture(build,env,graph)
                     local src=sources[source]
                     local id=type(source)=="string" and tonumber(source:match("^Tree:(%d+)$"))
                     if not src and id and treeIds[id] then src={source="tree",id=id,slot=""} end
+                    if source=="Base" then src={source="base",id=0,slot=""} end
                     src=src or {source="unattributed",id=0,slot=""}
                     assert(#v.modifiers<512)
                     v.modifiers[#v.modifiers+1]={kind=q.name,type=q.type,value=value,source=src.source,id=src.id,slot=src.slot}
@@ -222,7 +223,7 @@ function M.validate(v,g)
         if e.source=="equipment" then if e.id==0 or items[e.slot]~=e.id then return false end
         elseif e.source=="tree" then if e.slot~="" or not nodes[e.id] then return false end
         elseif e.source=="jewel" then if e.slot~="" or not jewels[e.id] then return false end
-        elseif e.source=="unattributed" then if e.slot~="" or e.id~=0 then return false end
+        elseif e.source=="unattributed" or e.source=="base" then if e.slot~="" or e.id~=0 then return false end
         else return false end
     end
     return true

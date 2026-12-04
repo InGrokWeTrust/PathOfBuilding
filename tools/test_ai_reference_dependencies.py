@@ -115,6 +115,63 @@ class ReferenceDependencyTests(unittest.TestCase):
         with self.assertRaises(ProbeError):
             validate_dependencies(*partial)
 
+    def test_socket_diagnostic_is_bounded(self):
+        args = self.fixture()
+        edge = args[0]["graph"]["edges"][0]
+        edge["reason"] = "non_gem_zero"
+        self.assertEqual(validate_dependencies(*args), args[0])
+        for reason in ("raw private text", None, 42, "not_applicable"):
+            broken = copy.deepcopy(args)
+            broken[0]["graph"]["edges"][0]["reason"] = reason
+            with self.assertRaises(ProbeError):
+                validate_dependencies(*broken)
+        broken = copy.deepcopy(args)
+        broken[0]["graph"]["edges"][1]["reason"] = "non_gem_zero"
+        with self.assertRaises(ProbeError):
+            validate_dependencies(*broken)
+
+    def test_source_attribution_exact_namespace(self):
+        args = self.fixture()
+        types = ("Physical", "Fire", "Cold", "Lightning", "Chaos")
+        args[0]["treeDefence"] = {
+            "version": 1, "status": "partial", "uptime": "unverified", "fixturePassed": 24, "fixtureTotal": 24,
+            "nodes": [{"id": 2, "kind": "Normal", "ascendancy": "none", "granted": 0, "clusterSocket": 0,
+                       "mastery": 0, "tattoo": 0, "runegraft": 0, "conquered": 0},
+                      {"id": 3, "kind": "Socket", "ascendancy": "none", "granted": 0, "clusterSocket": 0,
+                       "mastery": 0, "tattoo": 0, "runegraft": 0, "conquered": 0}],
+            "jewels": [{"socket": 3, "itemId": 9, "kind": "ordinary"}],
+            "defence": [{"kind": "ChaosResist", "value": -10}],
+            "shifts": [{"mode": mode, "from": a, "to": b, "value": 100 if a == b else 0}
+                       for mode in ("hit", "dot") for a in types for b in types],
+            "modifiers": [{"kind": "FireResistMax", "type": "BASE", "value": 75, "source": "base", "id": 0, "slot": ""}],
+            "issues": []}
+        row = dict(kind="strength_flat", scope="actor", value=10, divisor=0, slot="", itemId=0)
+        args[0]["expansion"] = {
+            "version": 1, "status": "partial", "uptime": "unverified", "fixturePassed": 36, "fixtureTotal": 36,
+            "strength": 30, "issues": [],
+            "rows": [dict(row, sourceKind="tree", sourceId=2), dict(row, sourceKind="jewel", sourceId=3),
+                     dict(row, sourceKind="base", sourceId=0)],
+            "links": [],
+            "resources": [{"skill": 1, "row": 1, "state": "applied", "slot": "Weapon 2",
+                           "itemId": 7, "role": "build_enabling_provisional"}]}
+        self.assertEqual(validate_dependencies(*args), args[0])
+        changes = (
+            lambda v: v["expansion"]["rows"][0].update(sourceId=99),
+            lambda v: v["expansion"]["rows"][1].update(sourceId=9),
+            lambda v: v["expansion"]["rows"][2].update(sourceId=1),
+            lambda v: v["expansion"]["rows"][0].update(sourceKind="raw"),
+            lambda v: v["expansion"]["rows"][0].update(sourceId=True),
+            lambda v: v["expansion"]["rows"][0].update(slot="Weapon 2", itemId=7),
+            lambda v: v["expansion"]["rows"][0].pop("sourceId"),
+            lambda v: v["expansion"]["rows"][0].update(kind="strength_attack_transfer", scope="main"),
+            lambda v: v["treeDefence"]["modifiers"][0].update(id=2),
+            lambda v: v.update(treeDefence={"version": 1, "status": "unavailable", "reason": "not_captured"}))
+        for i, change in enumerate(changes):
+            broken = copy.deepcopy(args)
+            change(broken[0])
+            with self.subTest(case=i), self.assertRaises(ProbeError):
+                validate_dependencies(*broken)
+
     def test_tree_defence_inventory(self):
         args = self.fixture()
         types = ("Physical", "Fire", "Cold", "Lightning", "Chaos")

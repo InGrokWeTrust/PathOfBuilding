@@ -11,7 +11,7 @@ local function usable(v) return type(v)=="table" and v.status=="partial" end
 local function project(v)
     assert(v.status=="captured")
     local g,x,t,c=v.graph,v.expansion,v.treeDefence,v.conditions
-    local out={version=1,coverage="partial",uptime="unverified",entities={},edges={},gaps={}}
+    local out={version=1,coverage="partial",uptime="unverified",entities={},edges={},gaps={},socketDiagnostics={}}
     local known,seen,items,skills,jewels,clusters,conquests,grants={},{},{},{},{},{},{},{}
     local function entity(id,kind)
         if known[id] then assert(known[id]==kind);return id end
@@ -115,12 +115,27 @@ local function project(v)
             end
             edge(key("socket_quality",e.skill,e.effect),"socket_quality",src,target,e.state,"native_inventory",refs,
                 e.state=="applied" and {"observed_application"} or {})
+            if e.state=="unresolved" then
+                out.socketDiagnostics[#out.socketDiagnostics+1]={skill=e.skill,effect=e.effect,reason=e.reason or "not_recorded"}
+            end
         end
     end
     if sx then
         for i,e in ipairs(x.rows) do
-            edge(evidence("scaling",i),"scaling_evidence",source(e.slot),subsystem(key("scaling",e.scope,e.kind)),
-                "observed","native_evaluated",{evidence("expansion.rows",i)},{"scaling"})
+            local src=source(e.slot)
+            local kind,level="scaling_evidence","native_evaluated"
+            if e.sourceKind=="tree" then src={node(e.sourceId)}
+            elseif e.sourceKind=="jewel" then src={assert(jewels[e.sourceId])}
+            elseif e.sourceKind=="base" then
+                assert(e.sourceId==0);src={subsystem("native_base")};level="native_base"
+            elseif e.sourceKind~=nil then error("invalid attribution") end
+            if e.kind=="strength_attack_transfer" or e.kind:match("^convert_") or e.kind:match("^gain_") then
+                assert(#src==0)
+                kind,level="scaling_aggregate","derived_aggregate"
+                if e.kind=="strength_attack_transfer" then src={subsystem("Strength")} end
+            end
+            edge(evidence("scaling",i),kind,src,subsystem(key("scaling",e.scope,e.kind)),
+                "observed",level,{evidence("expansion.rows",i)},{"scaling"})
         end
         for i,e in ipairs(x.links) do
             -- Reflector depends on reflected partner; no causal DPS claim.
@@ -131,12 +146,13 @@ local function project(v)
     end
     if st then
         for i,e in ipairs(t.modifiers) do
-            local src={}
+            local src,level={},"native_evaluated"
             if e.source=="equipment" then src=source(e.slot)
             elseif e.source=="tree" then src={node(e.id)}
-            elseif e.source=="jewel" then src={assert(jewels[e.id])} end
+            elseif e.source=="jewel" then src={assert(jewels[e.id])}
+            elseif e.source=="base" then assert(e.id==0);src={subsystem("native_base")};level="native_base" end
             edge(evidence("defence_modifier",i),"defence_evidence",src,subsystem(key("defence",e.kind,e.type)),
-                "observed","native_evaluated",{evidence("treeDefence.modifiers",i)},{"defensive_scaling"})
+                "observed",level,{evidence("treeDefence.modifiers",i)},{"defensive_scaling"})
         end
         for i,e in ipairs(t.defence) do
             edge(evidence("defence_total",i),"defence_total",{},subsystem(key("defence_total",e.kind)),
@@ -204,7 +220,13 @@ end
 function M.summary(v)
     if not v then return {status="unavailable"} end
     local s={status="partial",entities=#v.entities,edges=#v.edges,gaps=#v.gaps,unknown=0,conflicts=0,
-        reconciledMana=0,appliedMana=0,provisional=0,unattributedRows=0,observedRows=0}
+        reconciledMana=0,appliedMana=0,provisional=0,unattributedRows=0,observedRows=0,
+        attributedRows=0,baseRows=0,aggregateRows=0,socketUnknowns=#v.socketDiagnostics,grantGaps=0,auraGaps=0,socketReasons={}}
+    for _,d in ipairs(v.socketDiagnostics) do s.socketReasons[d.reason]=(s.socketReasons[d.reason] or 0)+1 end
+    for _,id in ipairs(v.gaps) do
+        if id:match("^grant_source:") then s.grantGaps=s.grantGaps+1 end
+        if id:match("^aura_flag_source:") then s.auraGaps=s.auraGaps+1 end
+    end
     for _,e in ipairs(v.edges) do
         if e.state=="unresolved" then s.unknown=s.unknown+1 end
         if e.state=="conflict" then s.conflicts=s.conflicts+1 end
@@ -212,9 +234,12 @@ function M.summary(v)
             if e.evidenceLevel=="reconciled_native" then s.reconciledMana=s.reconciledMana+1 end
             if e.state=="applied" then s.appliedMana=s.appliedMana+1 end
         end
-        if e.kind=="scaling_evidence" or e.kind=="defence_evidence" then
+        if e.kind=="scaling_evidence" or e.kind=="defence_evidence" or e.kind=="scaling_aggregate" then
             s.observedRows=s.observedRows+1
-            if #e.sources==0 then s.unattributedRows=s.unattributedRows+1 end
+            if e.evidenceLevel=="derived_aggregate" then s.aggregateRows=s.aggregateRows+1
+            elseif e.evidenceLevel=="native_base" then s.baseRows=s.baseRows+1
+            elseif #e.sources==0 then s.unattributedRows=s.unattributedRows+1
+            else s.attributedRows=s.attributedRows+1 end
         end
         for _,role in ipairs(e.roles) do if role=="build_enabling_provisional" then s.provisional=s.provisional+1 end end
     end
@@ -248,6 +273,24 @@ function M.fixture()
     v=scenario();v.treeDefence={status="partial",issues={},nodes={{id=1,mastery=0,tattoo=0,runegraft=0,clusterSocket=0,conquered=0,granted=1}},jewels={},modifiers={},defence={},shifts={}}
     s=M.summary(M.build(v));check(s.gaps==2)
     check(M.summary(nil).status=="unavailable")
+    v=scenario()
+    v.treeDefence={status="partial",issues={},nodes={{id=3,mastery=0,tattoo=0,runegraft=0,clusterSocket=0,conquered=0,granted=0}},
+        jewels={{socket=3,itemId=9}},modifiers={{source="base",id=0,slot="",kind="FireResistMax",type="BASE"}},defence={},shifts={}}
+    v.expansion.rows={
+        {kind="strength_flat",scope="actor",slot="",sourceKind="tree",sourceId=3},
+        {kind="strength_inc",scope="actor",slot="",sourceKind="jewel",sourceId=3},
+        {kind="strength_flat",scope="actor",slot="",sourceKind="base",sourceId=0},
+        {kind="strength_attack_transfer",scope="main",slot=""},
+        {kind="gain_physical",scope="main",slot=""},
+        {kind="strength_flat",scope="actor",slot=""}}
+    v.graph.edges[3].reason="gem_config_missing"
+    p=M.build(v);s=M.summary(p)
+    check(s.observedRows==7 and s.attributedRows==2 and s.baseRows==2 and s.aggregateRows==2 and s.unattributedRows==1)
+    check(s.socketUnknowns==1 and s.socketReasons.gem_config_missing==1 and s.unknown==1)
+    check(s.grantGaps==0 and s.auraGaps==0)
+    v.expansion.rows[1].sourceId=99;check(M.build(v)==nil);v.expansion.rows[1].sourceId=3
+    v.expansion.rows[2].sourceId=99;check(M.build(v)==nil);v.expansion.rows[2].sourceId=3
+    v.expansion.rows[4].sourceKind="base";v.expansion.rows[4].sourceId=0;check(M.build(v)==nil)
     return count,count
 end
 return M

@@ -50,8 +50,8 @@ function M.validate(v,stats,context,mechanics,resources)
             elseif edge.state=="absent" and (independent.manaException~=0 or independent.sourceSlot~=0) then return false end
         end
     end
-    return require("Modules.AIReferenceScaling").validate(v.expansion,g,mechanics)
-        and require("Modules.AIReferenceTreeDefence").validate(v.treeDefence,g)
+    return require("Modules.AIReferenceTreeDefence").validate(v.treeDefence,g)
+        and require("Modules.AIReferenceScaling").validate(v.expansion,g,mechanics,v.treeDefence)
         and require("Modules.AIReferenceConditions").validate(v.conditions,g,v.treeDefence,context)
 end
 function M.finish(v,stats,context,mechanics,resources)

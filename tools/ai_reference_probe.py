@@ -425,10 +425,10 @@ def validate_tree_defence(value, graph):
         require((src == "equipment" and e["id"] > 0 and items.get(e["slot"]) == e["id"])
                 or (src == "tree" and not e["slot"] and e["id"] in nodes)
                 or (src == "jewel" and not e["slot"] and e["id"] in jewels)
-                or (src == "unattributed" and not e["slot"] and e["id"] == 0))
+                or (src in ("base", "unattributed") and not e["slot"] and e["id"] == 0))
 
 
-def validate_scaling(value, graph, mechanics):
+def validate_scaling(value, graph, mechanics, tree_defence=None):
     """Validate the fixed native-evidence projection; never infer contribution or uptime."""
     def require(ok):
         if not ok:
@@ -477,7 +477,8 @@ def validate_scaling(value, graph, mechanics):
     kinds = {name: group for group, names in groups.items() for name in names}
     items = {item["slot"]: item["itemId"] for item in graph["items"]}
     for e in value["rows"]:
-        require(fields(e, "kind scope value divisor slot itemId") and isinstance(e["kind"], str)
+        require((fields(e, "kind scope value divisor slot itemId")
+                 or fields(e, "kind scope value divisor slot itemId sourceKind sourceId")) and isinstance(e["kind"], str)
                 and e["kind"] in kinds and row_section(e["kind"]) not in failed
                 and e["scope"] in ("actor", "main", "hand1", "hand2")
                 and num(e["value"]) and e["value"] != 0 and num(e["divisor"])
@@ -485,6 +486,15 @@ def validate_scaling(value, graph, mechanics):
                 and ((e["slot"] == "" and e["itemId"] == 0)
                      or (e["slot"] != "" and e["itemId"] > 0 and items.get(e["slot"]) == e["itemId"])))
         k, scope = kinds[e["kind"]], e["scope"]
+        if "sourceKind" in e:
+            source, ident = e["sourceKind"], e["sourceId"]
+            require(e["slot"] == "" and e["itemId"] == 0
+                    and k not in ("conversion", "gain", "derived")
+                    and integer(ident, 0, 1000000000))
+            td = tree_defence if isinstance(tree_defence, dict) and tree_defence.get("status") == "partial" else {}
+            require((source == "base" and ident == 0)
+                    or (source == "tree" and ident > 0 and any(n["id"] == ident for n in td.get("nodes", [])))
+                    or (source == "jewel" and ident > 0 and any(j["socket"] == ident for j in td.get("jewels", []))))
         require((e["divisor"] > 0 if k == "per" else e["divisor"] == 0)
                 and (k != "actor" or scope == "actor")
                 and (k != "flag" or (scope == "main" and e["value"] == 1))
@@ -589,7 +599,13 @@ def validate_dependencies(value, metrics, context, mechanics, resources):
             and g["skills"][main - 1]["part"] == context["part"])
     row = independent[0]
     for e in g["edges"]:
-        require(fields(e, "kind skill effect state role slot itemId value position group pool")
+        require((fields(e, "kind skill effect state role slot itemId value position group pool")
+                 or (fields(e, "kind skill effect state role slot itemId value position group pool reason")
+                     and e["kind"] == "socket_quality" and e["state"] == "unresolved"
+                     and e["reason"] in ("mapping_unavailable", "position_unmatched", "source_disabled",
+                                          "item_unmatched", "socket_missing", "gem_config_missing",
+                                          "gem_colour_unknown", "bonus_unavailable", "native_quality_missing",
+                                          "quality_mismatch", "non_gem_zero")))
                 and e["kind"] in ("mana_exception", "socket_quality")
                 and integer(e["skill"], 1, len(g["skills"])) and number(e["value"]) and number(e["pool"])
                 and integer(e["itemId"], 0, 1000000) and integer(e["position"], 0, 12)
@@ -617,8 +633,8 @@ def validate_dependencies(value, metrics, context, mechanics, resources):
                     and (e["state"] != "absent" or (skill["main"] == 1 and row["manaException"] == 0 and row["sourceSlot"] == 0))
                     and e["slot"] == "" and e["itemId"] == e["value"] == e["position"] == e["group"] == e["pool"] == 0
                     and e["role"] == "unknown")
-    validate_scaling(value["expansion"], g, mechanics)
     validate_tree_defence(value["treeDefence"], g)
+    validate_scaling(value["expansion"], g, mechanics, value["treeDefence"])
     validate_conditions(value["conditions"], g, value["treeDefence"], context)
     return value
 

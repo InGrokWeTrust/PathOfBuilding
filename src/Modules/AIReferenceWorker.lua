@@ -118,7 +118,8 @@ local function run()
 	local dependencies=dep.unavailable(ready and "not_captured" or "fixture")
 	local scaling=require("Modules.AIReferenceScaling")
 	local sx,sp,st=pcall(scaling.fixture)
-	local scalingReady=sx and sp==36 and st==36
+	local ax,ap,at=pcall(function() return require("Modules.AIReferenceAttribution").fixture() end)
+	local scalingReady=sx and sp==36 and st==36 and ax and ap==14 and at==14
 	local capturedScaling,captureReason
 	local td=require("Modules.AIReferenceTreeDefence")
 	local tx,tp,tt=pcall(td.fixture)
@@ -146,7 +147,7 @@ local function run()
 			dependencies.conditions=checked and valid and c or conditions.unavailable("validation")
 		end
 		if dependencies.status=="captured" and scalingReady then
-			local ok,result,reason=pcall(scaling.capture,env,dependencies.graph,uuid)
+			local ok,result,reason=pcall(scaling.capture,env,dependencies.graph,uuid,nil,build,dependencies.treeDefence)
 			if ok then capturedScaling=result;captureReason=reason else captureReason="capture" end
 		end
 		return value
@@ -181,7 +182,7 @@ local function run()
 		if capturedScaling then
 			local ok,value=pcall(scaling.finish,capturedScaling,identities,dependencies.graph,mechanics)
 			if ok then
-				local checked,valid=pcall(scaling.validate,value,dependencies.graph,mechanics)
+				local checked,valid=pcall(scaling.validate,value,dependencies.graph,mechanics,dependencies.treeDefence)
 				if checked and valid then expansion=value else expansion=scaling.unavailable("validation") end
 			else expansion=scaling.unavailable("reconciliation") end
 		end

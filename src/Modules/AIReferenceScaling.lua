@@ -2,6 +2,7 @@
 -- not additive DPS/EHP deltas, replacement locks or proof of uptime.
 local M={}
 local band=require("bit").band
+local attribution=require("Modules.AIReferenceAttribution")
 local kinds={
     strength_flat="actor",strength_inc="actor",strength_more="actor",strength_ratio="actor",
     strength_damage="per",strength_block="per",chaos_min_per_str="per",chaos_max_per_str="per",
@@ -63,7 +64,7 @@ local function identity(skill,env,uuid)
         main=skill==env.player.mainSkill and 1 or 0}
 end
 M.identity=identity
-function M.capture(env,graph,uuid,fixtureAttackFlag)
+function M.capture(env,graph,uuid,fixtureAttackFlag,build,td)
     local actor=type(env)=="table" and env.player
     local main=actor and actor.mainSkill
     local strength=actor and actor.output and actor.output.Str
@@ -73,6 +74,7 @@ function M.capture(env,graph,uuid,fixtureAttackFlag)
     end
     local rows,ids,links,issues={}, {}, {}, {}
     local sources=sourceMap(graph,actor)
+    local nativeSources=attribution.index(build,env,graph,td)
     -- A failed query cannot leak raw error text or leave a half-captured section.
     -- Keep other verified evidence and the configured target independent.
     local function section(name,fn)
@@ -87,8 +89,11 @@ function M.capture(env,graph,uuid,fixtureAttackFlag)
     end
     local function add(kind,scope,value,div,src)
         assert(kinds[kind] and scopes[scope] and num(value) and value~=0 and #rows<256)
-        rows[#rows+1]={kind=kind,scope=scope,value=value,divisor=div or 0,
-            slot=src and src.slot or "",itemId=src and src.id or 0}
+        local equipment=src and src.kind=="equipment"
+        local row={kind=kind,scope=scope,value=value,divisor=div or 0,
+            slot=equipment and src.slot or "",itemId=equipment and src.id or 0}
+        if src and not equipment then row.sourceKind,row.sourceId=src.kind,src.id end
+        rows[#rows+1]=row
     end
     local function scan(db,cfg,scope,typ,name,kind,per,derived)
         for _,entry in ipairs(db:Tabulate(typ,cfg,name)) do
@@ -96,11 +101,11 @@ function M.capture(env,graph,uuid,fixtureAttackFlag)
             local v=typ=="FLAG" and (entry.value==true and 1 or 0) or entry.value
             local d=0
             if per then d=strDiv(mod) end
-            local src=sources[mod.source]
+            local src=not derived and attribution.resolve(nativeSources,mod.source) or nil
             if num(v) and v~=0 and (not per or d) and (not derived or mod.source=="Strength")
                 and (not derived or band(mod.flags,fixtureAttackFlag or ModFlag.Attack)~=0) then
-                -- Attribute totals include other sources; only exact ordinary
-                -- item sources are attributed here. Others stay unattributed.
+                -- Source identity is exact and separate from evaluated value.
+                -- Derived values never acquire an equipment attribution.
                 add(kind,scope,v,d,src)
             end
         end
@@ -223,7 +228,7 @@ function M.finish(captured,identities,g,mechanics)
     return {version=1,status="partial",uptime="unverified",fixturePassed=36,fixtureTotal=36,
         strength=captured.strength,rows=captured.rows,links=captured.links,resources=resources,issues=issues}
 end
-function M.validate(v,g,m)
+function M.validate(v,g,m,td)
     if type(v)~="table" or v.version~=1 then return false end
     if v.status=="unavailable" then
         return fields(v,{version=true,status=true,reason=true}) and reasons[v.reason]==true
@@ -242,8 +247,12 @@ function M.validate(v,g,m)
     if failed.ring_copy and #v.links~=0 then return false end
     for _,e in ipairs(g.items) do items[e.slot]=e.itemId end
     for _,e in ipairs(v.rows) do
-        if not fields(e,{kind=true,scope=true,value=true,divisor=true,slot=true,itemId=true}) then return false end
+        local basic=fields(e,{kind=true,scope=true,value=true,divisor=true,slot=true,itemId=true})
+        local extra=fields(e,{kind=true,scope=true,value=true,divisor=true,slot=true,itemId=true,sourceKind=true,sourceId=true})
+        if not basic and not extra then return false end
         local k=kinds[e.kind]
+        if extra and (e.slot~="" or e.itemId~=0 or not attribution.validExtra(e.sourceKind,e.sourceId,td)
+            or k=="conversion" or k=="gain" or k=="derived") then return false end
         if not k or failed[rowSection(e.kind)] or not scopes[e.scope] or not num(e.value) or e.value==0 or not num(e.divisor)
             or not int(e.itemId,0,1000000)
             or (e.slot=="" and e.itemId~=0) or (e.slot~="" and (e.itemId==0 or items[e.slot]~=e.itemId))
