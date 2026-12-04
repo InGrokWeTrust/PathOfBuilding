@@ -17,7 +17,8 @@ class ReferenceDependencyTests(unittest.TestCase):
                             "role": "build_enabling_provisional", "slot": "Weapon 2", "itemId": 7,
                             "value": 73, "position": 0, "group": 0, "pool": 46}]}
         return ({"version": 1, "status": "captured", "fixturePassed": 34, "fixtureTotal": 34, "graph": graph,
-                 "expansion": {"version": 1, "status": "unavailable", "reason": "not_captured"}},
+                 "expansion": {"version": 1, "status": "unavailable", "reason": "not_captured"},
+                 "treeDefence": {"version": 1, "status": "unavailable", "reason": "not_captured"}},
                 {"AIResourceSkillCount": 1, "AIResourceCalculatedCount": 1},
                 {"status": "captured", "skill": "Fixture", "part": 1},
                 {"complete": 1, "rows": [{"main": 1, "skill": "Fixture", "manaException": 1,
@@ -112,6 +113,38 @@ class ReferenceDependencyTests(unittest.TestCase):
         e["issues"].remove("resource_identity")
         with self.assertRaises(ProbeError):
             validate_dependencies(*partial)
+
+    def test_tree_defence_inventory(self):
+        args = self.fixture()
+        types = ("Physical", "Fire", "Cold", "Lightning", "Chaos")
+        value = {"version": 1, "status": "partial", "uptime": "unverified", "fixturePassed": 24, "fixtureTotal": 24,
+                 "nodes": [{"id": 1, "kind": "Socket", "ascendancy": "none", "granted": 0, "clusterSocket": 0,
+                            "mastery": 0, "tattoo": 0, "runegraft": 0, "conquered": 0}],
+                 "jewels": [{"socket": 1, "itemId": 9, "kind": "cluster"}],
+                 "defence": [{"kind": "ChaosResist", "value": -10}],
+                 "shifts": [{"mode": mode, "from": a, "to": b, "value": 100 if a == b else 0}
+                            for mode in ("hit", "dot") for a in types for b in types],
+                 "modifiers": [{"kind": "BlockChance", "type": "BASE", "value": 3, "source": "jewel", "id": 1, "slot": ""}],
+                 "issues": []}
+        args[0]["treeDefence"] = value
+        self.assertEqual(validate_dependencies(*args), args[0])
+        for change in (lambda v: v["nodes"][0].update(raw="private"),
+                       lambda v: v["nodes"][0].update(runegraft=True),
+                       lambda v: v["jewels"][0].update(socket=2),
+                       lambda v: v["shifts"].pop(),
+                       lambda v: v["shifts"][0].update(value=-1),
+                       lambda v: v["modifiers"][0].update(id=2),
+                       lambda v: v["modifiers"][0].update(kind="private"),
+                       lambda v: v.update(issues=["nodes"]),
+                       lambda v: v.update(issues=["private"]),
+                       lambda v: v.update(uptime="sustained")):
+            broken = copy.deepcopy(args)
+            change(broken[0]["treeDefence"])
+            with self.assertRaises(ProbeError):
+                validate_dependencies(*broken)
+        value["shifts"] = []
+        value["issues"] = ["shifts"]
+        self.assertEqual(validate_dependencies(*args), args[0])
 
     def test_socket_quality_attributed_to_effect(self):
         args = self.fixture()

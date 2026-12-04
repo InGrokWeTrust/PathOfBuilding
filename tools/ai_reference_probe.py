@@ -238,6 +238,97 @@ def validate_mechanics(value, metrics):
     return value
 
 
+def validate_tree_defence(value, graph):
+    """Strict bounded inventory, not causal contribution or a viability gate."""
+    def require(ok):
+        if not ok:
+            raise ProbeError("report_schema")
+    def fields(v, names):
+        return isinstance(v, dict) and set(v) == set(names.split())
+    def integer(v, lo, hi):
+        return type(v) is int and lo <= v <= hi
+    def num(v):
+        return type(v) in (int, float) and -1e12 < v < 1e12
+    def array(v, cap):
+        return isinstance(v, list) and len(v) <= cap
+    require(isinstance(value, dict) and integer(value.get("version"), 1, 1))
+    if value.get("status") == "unavailable":
+        require(fields(value, "version status reason") and value["reason"] in
+                ("fixture", "capture", "context", "validation", "not_captured"))
+        return
+    require(fields(value, "version status uptime fixturePassed fixtureTotal nodes jewels defence shifts modifiers issues")
+            and value["status"] == "partial" and value["uptime"] == "unverified"
+            and integer(value["fixturePassed"], 24, 24) and integer(value["fixtureTotal"], 24, 24))
+    caps = {"nodes": 512, "jewels": 64, "defence": 18, "shifts": 50, "modifiers": 512}
+    require(all(array(value[k], cap) for k, cap in caps.items()) and array(value["issues"], 5)
+            and all(isinstance(k, str) and k in caps and not value[k] for k in value["issues"])
+            and len(set(value["issues"])) == len(value["issues"]))
+    failed = set(value["issues"])
+    require(("nodes" in failed or value["nodes"]) and ("defence" in failed or value["defence"])
+            and ("shifts" in failed or len(value["shifts"]) == 50))
+    nodes, jewels = set(), set()
+    prev = 0
+    for e in value["nodes"]:
+        require(fields(e, "id kind ascendancy granted clusterSocket mastery tattoo runegraft conquered")
+                and integer(e["id"], prev + 1, 1000000000)
+                and e["kind"] in ("ClassStart", "AscendClassStart", "Normal", "Notable", "Keystone", "Mastery", "Socket", "unknown")
+                and e["ascendancy"] in ("none", "primary", "bloodline")
+                and all(integer(e[k], 0, 1) for k in ("granted", "tattoo", "runegraft", "conquered"))
+                and integer(e["clusterSocket"], 0, 1000000000) and integer(e["mastery"], 0, 1000000000)
+                and e["tattoo"] + e["runegraft"] <= 1
+                and (not e["mastery"] or (e["kind"] == "Mastery" and not e["runegraft"])))
+        nodes.add(e["id"])
+        prev = e["id"]
+    prev = 0
+    for e in value["jewels"]:
+        require(fields(e, "socket itemId kind") and integer(e["socket"], prev + 1, 1000000000)
+                and integer(e["itemId"], 1, 1000000) and ("nodes" in failed or e["socket"] in nodes)
+                and e["kind"] in ("ordinary", "cluster", "unique", "timeless_or_abyss_conquest"))
+        jewels.add(e["socket"])
+        prev = e["socket"]
+    totals = ("Armour", "Evasion", "Ward", "BlockChance", "BlockChanceMax", "SpellBlockChance", "SpellBlockChanceMax",
+              "SpellSuppressionChance", "SpellSuppressionEffect", "DamageReductionMax", "FireResist", "ColdResist",
+              "LightningResist", "ChaosResist", "Life", "EnergyShield", "PhysicalMaximumHitTaken", "ChaosMaximumHitTaken")
+    seen = set()
+    for e in value["defence"]:
+        require(fields(e, "kind value") and isinstance(e["kind"], str) and e["kind"] in totals
+                and e["kind"] not in seen and num(e["value"]))
+        seen.add(e["kind"])
+    types = ("Physical", "Fire", "Cold", "Lightning", "Chaos")
+    seen = set()
+    for e in value["shifts"]:
+        require(fields(e, "mode from to value") and e["mode"] in ("hit", "dot")
+                and e["from"] in types and e["to"] in types and num(e["value"]) and e["value"] >= 0)
+        key = (e["mode"], e["from"], e["to"])
+        require(key not in seen)
+        seen.add(key)
+    names = ("BlockChance", "BlockChanceMax", "SpellBlockChance", "SpellBlockChanceMax", "SpellSuppressionChance",
+             "SpellSuppressionEffect", "PhysicalDamageReduction", "DamageReductionMax", "FireResist", "ColdResist", "LightningResist",
+             "ChaosResist", "FireResistMax", "ColdResistMax", "LightningResistMax", "ChaosResistMax", "ElementalResistMax",
+             "Life", "EnergyShield", "Armour", "Evasion", "Ward", "LifeRecoup", "LifeRegen", "LifeRegenPercent", "DamageTaken",
+             "DamageTakenWhenHit", "ElementalDamageTaken", "ElementalDamageTakenWhenHit")
+    queries = {(name, typ) for name in names for typ in ("BASE", "INC", "MORE")}
+    tags = ("DamageTakenAs", "DamageFromHitsTakenAs", "DamageTakenOverTimeAs")
+    queries.update((src + tag + dst, "BASE") for src in types for dst in types if src != dst for tag in tags)
+    queries.update(("Elemental" + tag + dst, "BASE") for dst in types for tag in tags)
+    queries.update(("ArmourAppliesTo" + dst + "DamageTaken", "BASE") for dst in types)
+    queries.update(("ArmourDoesNotApplyTo" + dst + "DamageTaken", "FLAG") for dst in types)
+    queries.update((src + tag, typ) for src in types for tag in ("DamageTaken", "DamageTakenWhenHit") for typ in ("INC", "MORE"))
+    queries.update((name, "FLAG") for name in ("SpellBlockChanceIsBlockChance", "SpellBlockChanceMaxIsBlockChanceMax",
+                                              "ElementalResistMaxIsHighestResistMax"))
+    items = {item["slot"]: item["itemId"] for item in graph["items"]}
+    for e in value["modifiers"]:
+        require(fields(e, "kind type value source id slot") and isinstance(e["kind"], str) and isinstance(e["type"], str)
+                and (e["kind"], e["type"]) in queries and num(e["value"]) and e["value"] != 0
+                and (e["type"] != "FLAG" or e["value"] == 1) and integer(e["id"], 0, 1000000000)
+                and isinstance(e["slot"], str))
+        src = e["source"]
+        require((src == "equipment" and e["id"] > 0 and items.get(e["slot"]) == e["id"])
+                or (src == "tree" and not e["slot"] and e["id"] in nodes)
+                or (src == "jewel" and not e["slot"] and e["id"] in jewels)
+                or (src == "unattributed" and not e["slot"] and e["id"] == 0))
+
+
 def validate_scaling(value, graph, mechanics):
     """Validate the fixed native-evidence projection; never infer contribution or uptime."""
     def require(ok):
@@ -363,7 +454,7 @@ def validate_dependencies(value, metrics, context, mechanics, resources):
         require(fields(value, "version status reason") and value["reason"] in
                 ("fixture", "capture", "validation", "reconciliation", "not_captured"))
         return value
-    require(fields(value, "version status fixturePassed fixtureTotal graph expansion") and value["status"] == "captured"
+    require(fields(value, "version status fixturePassed fixtureTotal graph expansion treeDefence") and value["status"] == "captured"
             and integer(value["fixturePassed"], 34, 34) and integer(value["fixtureTotal"], 34, 34))
     g = value["graph"]
     require(fields(g, "version coverage uptime items skills edges") and integer(g["version"], 1, 1)
@@ -428,6 +519,7 @@ def validate_dependencies(value, metrics, context, mechanics, resources):
                     and e["slot"] == "" and e["itemId"] == e["value"] == e["position"] == e["group"] == e["pool"] == 0
                     and e["role"] == "unknown")
     validate_scaling(value["expansion"], g, mechanics)
+    validate_tree_defence(value["treeDefence"], g)
     return value
 
 

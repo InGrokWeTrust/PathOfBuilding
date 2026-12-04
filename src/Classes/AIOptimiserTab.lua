@@ -1383,6 +1383,24 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 				end
 			end
 		end
+		if v.targets=="approved" and v.dependencies and v.dependencies.status=="partial" then
+			local t=v.dependencies.treeDefence
+			local rows={{label="Tree / defensive inventory",detail=t and t.status=="partial" and ("Partial: "..number(t.nodes).." nodes / "..number(t.jewels).." jewels") or ("Unavailable ("..(t and t.reason or "not_captured")..")")}}
+			if t and t.status=="partial" then
+				rows[#rows+1]={label="Primary / bloodline / granted nodes",detail=number(t.ascendancy).." / "..number(t.bloodline).." / "..number(t.granted)}
+				rows[#rows+1]={label="Masteries / tattoos / runegrafts",detail=number(t.masteries).." / "..number(t.tattoos).." / "..number(t.runegrafts)}
+				rows[#rows+1]={label="Cluster / conquered nodes",detail=number(t.cluster).." / "..number(t.conquered)}
+				rows[#rows+1]={label="Cluster / conquest jewels",detail=number(t.clusterJewels).." / "..number(t.conquestJewels)}
+				rows[#rows+1]={label="Defence modifiers / tree / jewel",detail=number(t.modifiers).." / "..number(t.treeMods).." / "..number(t.jewelMods)}
+				rows[#rows+1]={label="Native hit / DoT damage shifts",detail=number(t.hitShifts).." / "..number(t.dotShifts)}
+				rows[#rows+1]={label="Tree / defence diagnostics",detail=t.issues~="" and t.issues or "No section failures"}
+			end
+			for _,row in ipairs(rows) do
+				if self.height<680+extra*20 then break end
+				drawRow(x,y+538+extra*20,width,row.label,row.detail)
+				extra=extra+1
+			end
+		end
 		-- Show individual candidate results when vertical space permits.
 		for _,row in ipairs(n and n.results or {}) do
 			if self.height<680+extra*20 then break end

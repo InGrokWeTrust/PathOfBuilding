@@ -120,9 +120,21 @@ local function run()
 	local sx,sp,st=pcall(scaling.fixture)
 	local scalingReady=sx and sp==36 and st==36
 	local capturedScaling,captureReason
+	local td=require("Modules.AIReferenceTreeDefence")
+	local tx,tp,tt=pcall(td.fixture)
+	local treeReady=tx and tp==24 and tt==24
 	local function capture(build,env,uuid)
 		local value=ctx.capture(build,env)
 		dependencies=dep.capture(env,ready)
+		if dependencies.status=="captured" then
+			local evidence=td.unavailable("fixture")
+			if treeReady then
+				local ok,result=pcall(td.capture,build,env,dependencies.graph)
+				if ok then evidence=result else evidence=td.unavailable("capture") end
+			end
+			local ok,valid=pcall(td.validate,evidence,dependencies.graph)
+			dependencies.treeDefence=ok and valid and evidence or td.unavailable("validation")
+		end
 		if dependencies.status=="captured" and scalingReady then
 			local ok,result,reason=pcall(scaling.capture,env,dependencies.graph,uuid)
 			if ok then capturedScaling=result;captureReason=reason else captureReason="capture" end
