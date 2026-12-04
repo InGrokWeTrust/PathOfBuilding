@@ -6014,6 +6014,53 @@ end
 
 -- Read bounded local observations only. No status file can authorize a
 -- calculation, approval, dispatch, saved-build change or recommendation.
+-- Explicit local UI action only, with the existing seven-category guard.
+-- A saved-file snapshot is NOT proof of matching live/unsaved build state.
+function TradeQueryClass:AIRecoveryAction(build,action)
+	if self.itemsTab.build~=build or build.buildFlag or self.aiBridgeBusy
+		or not build.calcsTab or not build.calcsTab.mainOutput
+		or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext
+			and self.tradeQueryGenerator.calcContext.co) then return "unavailable" end
+	if action~="capture" and action~="compare" then return "unavailable" end
+	local recovery=require("Modules.AIRecoverySnapshot")
+	local old=self.aiRecoverySnapshot
+	if action=="capture" and old then return "already_captured" end
+	if action=="compare" and (not old or old.path~=build.dbFileName) then return "identity" end
+	local failure
+	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+		local saved,why=recovery.read(build.dbFileName)
+		if not saved then failure=why; return nil,99 end
+		if action=="capture" then return saved end
+		local comparison,compareReason=recovery.compare(old,build.dbFileName,saved)
+		if not comparison then failure=compareReason; return nil,99 end
+		return comparison
+	end,self.AIProgressionPreservationSnapshot)
+	if not result or not audit or audit.categories~=7 or audit.unchanged~=1 then
+		if not audit or audit.categories~=7 or audit.unchanged~=1 then
+			self.aiRecoverySnapshot=nil; self.aiRecoveryCheck=nil
+			return "preservation"
+		end
+		return failure or "unavailable"
+	end
+	if action=="capture" then
+		self.aiRecoverySnapshot=result
+		self.aiRecoveryCheck={state="captured",at=os.time(),categories=7}
+	else
+		self.aiRecoveryCheck={state=result,at=os.time(),categories=7}
+	end
+	return self.aiRecoveryCheck.state
+end
+
+function TradeQueryClass:AIGetRecoveryView(build)
+	if self.itemsTab.build~=build then return {state="unavailable"} end
+	local snapshot=self.aiRecoverySnapshot
+	if not snapshot then return {state="not_captured"} end
+	if snapshot.path~=build.dbFileName then return {state="identity"} end
+	local check=self.aiRecoveryCheck
+	return {state=check.state,level=snapshot.meta.level,bytes=snapshot.meta.bytes,
+		sections=snapshot.meta.sections,at=check.at,categories=check.categories}
+end
+
 function TradeQueryClass:AIGetWorkflowView(build)
 	if self.itemsTab.build~=build then return {state="unavailable"} end
 	local root=os.getenv("LOCALAPPDATA")

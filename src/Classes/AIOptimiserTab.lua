@@ -64,6 +64,7 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.build = build
 	self.panelId = "dashboard"
 	self.dashboardPage = "overview"
+	self.workflowPage = "status"
 	self.equipmentPage = "results"
 	self.equipmentIndex = 1
 	self.passiveIndex = 1
@@ -194,6 +195,25 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		end
 		self.controls[delta<0 and "budget_previous" or "budget_next"]=button
 	end
+	for index,page in ipairs({{"status","Status"},{"recovery","Recovery"}}) do
+		local id=page[1]
+		local button=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+			{196+(index-1)*140,110,132,22},page[2],function() self.workflowPage=id end)
+		button.locked=function() return self.workflowPage==id end
+		self.controls["workflow_"..id]=button
+	end
+	self.controls.recovery_capture=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{196,140,156,26},"Capture saved file",function() self:RecoveryAction("capture") end)
+	self.controls.recovery_capture.enabled=function() return self:GetRecoveryView().state=="not_captured" end
+	self.controls.recovery_compare=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{362,140,156,26},"Verify saved file",function() self:RecoveryAction("compare") end)
+	self.controls.recovery_compare.enabled=function()
+		local state=self:GetRecoveryView().state
+		return state=="captured" or state=="identical" or state=="changed"
+	end
+	local recovery=require("Modules.AIRecoverySnapshot")
+	local good,p,n=pcall(recovery.fixture)
+	self.recoveryFixture={passed=good and p or 0,total=12,ok=good and p==12 and n==12}
 	local ok,passed,total=pcall(self.SettingsFixture)
 	self.settingsFixturePassed=ok and passed==total and total==14
 	self.integrationChecks={}
@@ -913,6 +933,44 @@ function AIOptimiserTabClass:DrawBudget(x,y,width)
 	DrawString(x,offset+18,"LEFT",14,"VAR","^8"..(historical and "Previous preservation " or "Preservation ")..number(result.preservation).."/7 | No currency spent")
 end
 
+function AIOptimiserTabClass:GetRecoveryView()
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	if trade then
+		local ok,v=pcall(trade.AIGetRecoveryView,trade,self.build)
+		if ok and type(v)=="table" then return v end
+	end
+	return {state="unavailable"}
+end
+function AIOptimiserTabClass:RecoveryAction(action)
+	if not self.recoveryFixture.ok then self.recoveryNotice="fixture"; return end
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	if not trade then self.recoveryNotice="unavailable"; return end
+	local ok,result=pcall(trade.AIRecoveryAction,trade,self.build,action)
+	self.recoveryNotice=ok and result or "unavailable"
+end
+function AIOptimiserTabClass:DrawRecovery(x,y,width)
+	local view=self:GetRecoveryView()
+	local f=self.recoveryFixture
+	drawRow(x,y,width,"Snapshot self-check", (f.ok and "^2" or "^1")..number(f.passed).."/"..number(f.total))
+	local messages={not_captured="No saved-file snapshot in this session.",captured="Snapshot captured in memory.",
+		identical="Saved file matches captured bytes.",changed="Saved file differs from captured bytes.",
+		identity="Build identity changed; snapshot unavailable.",unavailable="Snapshot unavailable.",
+		path="No supported saved XML path.",read="Saved file could not be read.",size="Saved file exceeds bounds or is empty.",
+		format="Saved file XML format rejected.",sections="Required XML sections missing or duplicated.",
+		level="Saved character level invalid.",fixture="Snapshot self-check failed.",
+		preservation="Preservation check failed; snapshot discarded.",already_captured="Existing snapshot retained."}
+	DrawString(x,y+24,"LEFT",14,"VAR","^7"..(messages[self.recoveryNotice or view.state] or messages.unavailable))
+	if view.bytes then
+		drawRow(x,y+48,width,"Saved level / XML bytes",number(view.level).." / "..number(view.bytes))
+		drawRow(x,y+68,width,"Required sections",number(view.sections).."/5")
+		drawRow(x,y+88,width,"Last action preservation",number(view.categories).."/7")
+		drawRow(x,y+108,width,"Last check age (seconds)",number(os.time()-view.at))
+	end
+	drawWrapped(x,y+142,width,"^xFFD080Saved file only - not proof of live or unsaved build state.")
+	drawWrapped(x,y+194,width,"^7Session memory only. No backup file, restore, save or automatic changes.")
+	drawWrapped(x,y+246,width,"^7Verify saved file compares exact bytes without loading or modifying the character.")
+end
+
 function AIOptimiserTabClass:DrawWorkflow(x,y,width)
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 	local view={state="unavailable"}
@@ -1007,6 +1065,14 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	for _,id in ipairs({"allocations","marginal","frontier","previous","next"}) do
 		self.controls["budget_"..id].shown=function() return wide and self.panelId=="budget" and self.height>=540 and self.width>=640 end
 	end
+	for _,id in ipairs({"status","recovery"}) do
+		self.controls["workflow_"..id].shown=function() return wide and self.panelId=="workflow" end
+	end
+	for _,id in ipairs({"capture","compare"}) do
+		self.controls["recovery_"..id].shown=function()
+			return wide and self.panelId=="workflow" and self.workflowPage=="recovery"
+		end
+	end
 	self:ProcessControlsInput(inputEvents,viewPort)
 	SetDrawColor(1,1,1)
 	if not wide then
@@ -1023,7 +1089,8 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	DrawString(self.x+196,self.y+84,"LEFT",18,"VAR",panel.label)
 	if panel.id=="workflow" then
 		if self.height<560 or self.width<660 then drawWrapped(self.x+196,self.y+116,self.width-220,"Enlarge the window to view workflow status.")
-		else self:DrawWorkflow(self.x+196,self.y+116,self.width-220) end
+		elseif self.workflowPage=="recovery" then self:DrawRecovery(self.x+196,self.y+180,self.width-220)
+		else self:DrawWorkflow(self.x+196,self.y+140,self.width-220) end
 		self:DrawControls(viewPort)
 		return
 	end
