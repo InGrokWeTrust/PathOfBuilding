@@ -284,6 +284,17 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		return self.referenceNormalisationFixture.ok and self.referenceImportedPath==self.controls.reference_path.buf
 			and v.normalisation and v.normalisation.eligible
 	end
+	local contribution=require("Modules.AIReferenceContribution")
+	local cok,cfp,cft=pcall(contribution.fixture)
+	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23}
+	self.controls.reference_contribution=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{620,149,190,26},"Equipment analysis",function() self:OpenReferenceContribution() end)
+	self.controls.reference_contribution.enabled=function()
+		return self.referenceContributionFixture.ok and self.referenceImportedPath==self.controls.reference_path.buf
+			and self:GetReferenceView().targets=="approved"
+	end
+	self.controls.reference_details=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{640,185,170,26},"Reference details",function() self.referenceContributionPage=false end)
 	local copy=require("Modules.AIRecoveryCopy")
 	local copyOK,cp,cn=pcall(copy.fixture)
 	self.copyFixture={passed=copyOK and cp or 0,total=16,ok=copyOK and cp==16 and cn==16}
@@ -1147,6 +1158,7 @@ local function referenceLoadState(view,draft,imported,notice)
 	return draft~="" and "selected" or "empty"
 end
 function AIOptimiserTabClass:RevokeReferenceTargets()
+	self.referenceContribution=nil;self.referenceContributionPage=false
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 	if trade then trade:AIRevokeReferenceTargets(true) end
 end
@@ -1160,6 +1172,7 @@ function AIOptimiserTabClass:ApproveReferenceTargets()
 	end
 end
 function AIOptimiserTabClass:ReferenceAction(action)
+	self.referenceContribution=nil;self.referenceContributionPage=false
 	if not self.referenceFixture.ok and action~="clear" then return end
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 	if not trade then
@@ -1189,7 +1202,90 @@ function AIOptimiserTabClass:ReferenceAction(action)
 		self.controls.reference_path:SetText("")
 	end
 end
+-- Read-only reference analysis: never pass a live build to the calculator.
+-- All native work goes through the same private session channel as import.
+function AIOptimiserTabClass:ReferenceContributionContext()
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	local t=trade and trade.aiReplicationTargets
+	local saved=trade and trade.aiReplicationReference
+	if not t or not saved or trade.aiReplicationTargetState~="approved" or trade.aiReplicationReferenceState~="verified"
+		or self.referenceImportedPath~=self.controls.reference_path.buf or saved.path~=self.referenceImportedPath
+		or t.sourceCommit~=os.getenv("POB_AI_REFERENCE_COMMIT") then return nil end
+	if self.build.buildFlag or trade.aiBridgeBusy
+		or (trade.tradeQueryGenerator and trade.tradeQueryGenerator.calcContext and trade.tradeQueryGenerator.calcContext.co) then return nil,"busy" end
+	local ref=require("Modules.AIReferenceReplication")
+	local current=ref.verify(saved,self.build.dbFileName,liveTargetVersion,treeVersions)
+	if not current then return nil end
+	local hash=require("sha2").sha256
+	if hash(current.raw)~=(t.referenceInputSHA256 or t.inputSHA256) then return nil end
+	local snapshot,metrics=current,trade.aiReplicationProbeMetrics
+	if t.normalisation then
+		local preview=trade.aiReplicationNormalisation
+		if not preview or preview.originalHash~=hash(current.raw) or preview.candidateHash~=t.inputSHA256 then return nil end
+		snapshot,metrics=preview.snapshot,trade.aiReplicationNormalisationMetrics
+	end
+	if not snapshot or not metrics or hash(snapshot.raw)~=t.inputSHA256 then return nil end
+	return t,snapshot,metrics
+end
+function AIOptimiserTabClass:OpenReferenceContribution()
+	self.referenceContributionPage=true
+	if not self.referenceContributionFixture.ok then return end
+	local ok,target,snapshot,metrics=pcall(self.ReferenceContributionContext,self)
+	if not ok or not target then self.referenceContribution=nil;return end
+	local prior=self.referenceContribution
+	if prior and prior.target==target and prior.state~="blocked" then return end
+	local made,run=pcall(require("Modules.AIReferenceContribution").start,snapshot,target,metrics,liveTargetVersion,treeVersions)
+	self.referenceContribution=made and run or nil
+end
+function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
+	local run=self.referenceContribution
+	-- Throttle exact-file checks to the established receipt polling cadence.
+	if run and (not run.nextPoll or GetTime()>=run.nextPoll) then
+		run.nextPoll=GetTime()+1000
+		local ok,target,why=pcall(self.ReferenceContributionContext,self)
+		if ok and not target and why=="busy" then
+			-- Do not dispatch or accept while another native operation is busy.
+		elseif not ok or target~=run.target then
+			self.referenceContribution=nil;run=nil
+		elseif run.state=="ready" or run.state=="calculating" then
+			local advanced=pcall(require("Modules.AIReferenceContribution").advance,run,require("Modules.AIReferenceChannel"))
+			if not advanced then run.state="blocked" end
+		end
+	end
+	drawWrapped(x,y+108,width,"Equipment contribution: isolated single-slot removal against the approved reference. No build changes or recommendations.")
+	if not run then
+		drawWrapped(x,y+166,width,"Analysis unavailable. Confirm approved targets and equipment-analysis self-checks.")
+		return
+	end
+	local measured,priced=0,0
+	for _,row in ipairs(run.results) do if row.dps then measured=measured+1 end end
+	for _,row in ipairs(run.candidates) do if row.cost.status=="saved_note" then priced=priced+1 end end
+	drawRow(x,y+166,width,"Native experiments",number(#run.results).."/"..number(#run.candidates).." | "..run.state)
+	drawRow(x,y+186,width,"Measured / saved price hints",number(measured).." / "..number(priced).." (market unverified)")
+	drawRow(x,y+206,width,"Approved minimum DPS / EHP",string.format("%.2f / %.2f",run.target.minimumDPS,run.target.minimumEHP))
+	drawRow(x,y+226,width,"Scope","Ordinary equipment only; not sustained or replacement validation")
+	local names={mana_exception="mana activation",socket_quality="socket quality",scaling_evidence="scaling",
+		defence_evidence="defence",ordinary_grant="passive grant",aura_flag="aura restriction",ring_reflection="ring reflection"}
+	for i,candidate in ipairs(run.candidates) do
+		local yy=y+252+(i-1)*30
+		if yy>self.y+self.height-50 then break end
+		local row=run.results[i]
+		local detail=row and row.status or (i==run.index and run.state=="calculating" and "Calculating" or "Pending")
+		if row and row.dps then detail=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",row.dpsPct,row.ehpPct,row.status) end
+		drawRow(x,yy,width,candidate.slot,detail)
+		local f={}
+		for _,entry in ipairs(candidate.functions) do f[#f+1]=(names[entry.kind] or entry.kind).." ("..number(entry.count)..")" end
+		local cost=candidate.cost.status=="saved_note" and (number(candidate.cost.amount).." "..candidate.cost.currency.." (saved note)") or "Price unknown"
+		local text=(#f>0 and table.concat(f,", ") or "No direct classified source links").." | "..cost
+		if DrawStringWidth(12,"VAR",text)>width-12 then
+			while #text>0 and DrawStringWidth(12,"VAR",text.."...")>width-12 do text=text:sub(1,-2) end
+			text=text.."..."
+		end
+		DrawString(x+8,yy+15,"LEFT",12,"VAR","^8"..text)
+	end
+end
 function AIOptimiserTabClass:DrawReference(x,y,width)
+	if self.referenceContributionPage then self:DrawReferenceContribution(x,y,width);return end
 	local v=self:GetReferenceView()
 	local f=self.referenceFixture
 	drawWrapped(x,y,width,"Browse or enter a separate saved PoB XML file. Click Import XML to read it.")
@@ -1721,7 +1817,9 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	for _,id in ipairs({"path","browse","capture","clear","targets"}) do
 		self.controls["reference_"..id].shown=function() return wide and self.panelId=="reference" end
 	end
-	self.controls.reference_normalise.shown=function() return wide and self.panelId=="reference" and self.width>=824 end
+	self.controls.reference_normalise.shown=function() return wide and self.panelId=="reference" and self.width>=824 and not self.referenceContributionPage end
+	self.controls.reference_contribution.shown=function() return wide and self.panelId=="reference" and self.width>=824 end
+	self.controls.reference_details.shown=function() return wide and self.panelId=="reference" and self.width>=824 and self.referenceContributionPage end
 	self:ProcessControlsInput(inputEvents,viewPort)
 	SetDrawColor(1,1,1)
 	if not wide then
