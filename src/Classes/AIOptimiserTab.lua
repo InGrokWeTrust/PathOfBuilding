@@ -244,13 +244,22 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	local rok,rp,rn=pcall(reference.fixture)
 	self.referenceFixture={passed=rok and rp or 0,total=27,ok=rok and rp==27 and rn==27}
 	self.controls.reference_path=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
-		{196,152,420,workspaceFieldHeight},"",nil,"%c",4096)
+		{196,152,300,workspaceFieldHeight},"",nil,"%c",4096)
+	local browser=require("Modules.AIReferenceBrowser")
+	local bok,bpassed,btotal=pcall(browser.fixture)
+	self.referenceBrowserFixture={passed=bok and bpassed or 0,total=16,ok=bok and bpassed==16 and btotal==16}
+	self.controls.reference_browse=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{506,149,102,26},"Browse...",function() self:ReferenceBrowse() end)
+	self.controls.reference_browse.enabled=function() return self.referenceBrowserFixture.ok end
 	self.controls.reference_capture=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{196,185,132,26},"Import XML",function() self:ReferenceAction("capture") end)
 	self.controls.reference_capture.enabled=function() return self.referenceFixture.ok and self.controls.reference_path.buf~="" end
 	self.controls.reference_verify=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{336,185,132,26},"Verify XML",function() self:ReferenceAction("verify") end)
-	self.controls.reference_verify.enabled=function() return self.referenceFixture.ok and self:GetReferenceView().level~=nil end
+	self.controls.reference_verify.enabled=function()
+		return self.referenceFixture.ok and self:GetReferenceView().level~=nil
+			and self.referenceImportedPath==self.controls.reference_path.buf
+	end
 	self.controls.reference_clear=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{476,185,132,26},"Clear",function() self:ReferenceAction("clear") end)
 	local copy=require("Modules.AIRecoveryCopy")
@@ -1002,18 +1011,86 @@ function AIOptimiserTabClass:GetReferenceView()
 	end
 	return {state="unavailable"}
 end
+function AIOptimiserTabClass:ReferenceBrowse()
+	if not self.referenceBrowserFixture.ok then return end
+	local browser=require("Modules.AIReferenceBrowser")
+	local controls={}
+	local current,notice
+	local function reload(path)
+		current=nil
+		local result,reason=browser.list(path,NewFileSearch)
+		controls.entries:ResetSearch()
+		if result then
+			current=result
+			controls.directory:SetText(result.directory)
+			local entries={{label="Select a folder or XML file"}}
+			for _,entry in ipairs(result.entries) do entries[#entries+1]=entry end
+			controls.entries:SetList(entries)
+			notice=result.limited and "Listing limited: refine the folder." or
+				(#result.entries==0 and "No matching entries, or folder unavailable." or "Select a folder or XML file.")
+		else
+			controls.entries:SetList({{label="No entries"}})
+			notice=reason=="path" and "Enter an absolute drive folder path." or "Folder listing unavailable."
+		end
+		controls.entries.selIndex=1
+	end
+	local function selected()
+		if not current or browser.directory(controls.directory.buf)~=current.directory then return nil end
+		local row=controls.entries:GetSelValue()
+		return row and row.path and row or nil
+	end
+	controls.directory=new("EditControl"):EditControl({"TOPLEFT"},{20,48,446,workspaceFieldHeight},"",nil,"%c",4096)
+	controls.go=workspaceButton({"TOPLEFT"},{476,45,96,26},"Go",function() reload(controls.directory.buf) end)
+	controls.up=workspaceButton({"TOPLEFT"},{20,86,110,26},"Up",function()
+		local parent=browser.parent(controls.directory.buf)
+		if parent then reload(parent) end
+	end)
+	controls.up.enabled=function() return browser.parent(controls.directory.buf)~=nil end
+	controls.builds=workspaceButton({"TOPLEFT"},{140,86,140,26},"PoB Builds",function() reload(main.buildPath) end)
+	controls.entries=new("DropDownControl"):DropDownControl({"TOPLEFT"},{20,126,552,workspaceFieldHeight},
+		{{label="No entries"}},function() end)
+	controls.entries.enabled=function() return current~=nil and browser.directory(controls.directory.buf)==current.directory end
+	controls.notice=new("LabelControl"):LabelControl({"TOPLEFT"},{20,164,0,16},function()
+		if current and browser.directory(controls.directory.buf)~=current.directory then return "Click Go to list the entered folder." end
+		return notice or "Folder listing unavailable."
+	end)
+	controls.help=new("LabelControl"):LabelControl({"TOPLEFT"},{20,22,0,16},"Choose a saved XML file; selection does not import it.")
+	controls.choose=workspaceButton({"TOPLEFT"},{20,202,164,26},function()
+		local row=selected()
+		return row and row.folder and "Open folder" or "Select XML"
+	end,function()
+		local row=selected()
+		if not row then return end
+		if row.folder then reload(row.path); return end
+		self.controls.reference_path:SetText(row.path)
+		main:ClosePopup()
+	end)
+	controls.choose.enabled=function() return selected()~=nil end
+	controls.cancel=workspaceButton({"TOPLEFT"},{194,202,112,26},"Cancel",function() main:ClosePopup() end)
+	-- Start at the configured Builds directory, never load or inspect a file.
+	controls.directory:SetText(type(main.buildPath)=="string" and main.buildPath or "")
+	reload(controls.directory.buf)
+	main:OpenPopup(592,248,"Browse reference XML",controls,nil,nil,"cancel")
+end
 function AIOptimiserTabClass:ReferenceAction(action)
 	if not self.referenceFixture.ok and action~="clear" then return end
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 	if not trade then self.referenceNotice="unavailable"; return end
 	local ok,result=pcall(trade.AIReferenceAction,trade,self.build,action,self.controls.reference_path.buf)
 	self.referenceNotice=ok and result or "unavailable"
-	if action=="clear" then self.controls.reference_path:SetText("") end
+	if action=="capture" then
+		self.referenceImportedPath=ok and result=="captured" and self.controls.reference_path.buf or nil
+	elseif action=="verify" and (not ok or result~="verified") then
+		self.referenceImportedPath=nil
+	elseif action=="clear" then
+		self.referenceImportedPath=nil
+		self.controls.reference_path:SetText("")
+	end
 end
 function AIOptimiserTabClass:DrawReference(x,y,width)
 	local v=self:GetReferenceView()
 	local f=self.referenceFixture
-	drawWrapped(x,y,width,"Enter the full path of a separate saved PoB XML file. Import reads only.")
+	drawWrapped(x,y,width,"Browse or enter a separate saved PoB XML file. Click Import XML to read it.")
 	local messages={not_captured="No reference captured.",captured="Reference captured (session only).",
 		verified="Reference bytes matched at last check.",changed="Reference changed; import again.",
 		active_build="Select a separate reference file, not the active build.",path="Use an absolute local XML path.",
@@ -1022,7 +1099,12 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 		read="Cannot read reference file.",size="Reference exceeds file size limit or is empty.",level="Invalid saved character level.",
 		preservation="Preservation failed; reference discarded.",identity="No matching reference.",unavailable="Reference action unavailable."}
 	local state=self.referenceNotice or v.state
-	drawWrapped(x,y+108,width,messages[state] or "Reference action unavailable.")
+	if self.referenceImportedPath and self.referenceImportedPath~=self.controls.reference_path.buf then
+		drawWrapped(x,y+108,width,"Path changed; previous capture only. Import the selected XML.")
+	else
+		drawWrapped(x,y+108,width,messages[state] or "Reference action unavailable.")
+	end
+	drawRow(x,y+132,width,"Browse checks",number(self.referenceBrowserFixture.passed).."/"..number(self.referenceBrowserFixture.total))
 	drawRow(x,y+152,width,"Reference checks",number(f.passed).."/"..number(f.total))
 	drawRow(x,y+172,width,"Level / XML bytes",v.level and (number(v.level).." / "..number(v.bytes)) or "Unknown")
 	drawRow(x,y+192,width,"Preservation (last action)",v.categories and "7/7" or "Not established")
@@ -1279,7 +1361,7 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 			return wide and self.panelId=="workflow" and self.workflowPage=="copy"
 		end
 	end
-	for _,id in ipairs({"path","capture","verify","clear"}) do
+	for _,id in ipairs({"path","browse","capture","verify","clear"}) do
 		self.controls["reference_"..id].shown=function() return wide and self.panelId=="reference" end
 	end
 	self:ProcessControlsInput(inputEvents,viewPort)
