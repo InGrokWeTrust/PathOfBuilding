@@ -1,0 +1,251 @@
+"""Local-only, disposable reference calculation probe; not a mailbox request.
+
+Uses the checkout's committed Windows LuaJIT DLL in a separate Python process.
+Never writes to the source checkout, reference file, or real PoB user directory.
+This is not an OS security sandbox and must only run trusted PoB source.
+"""
+import argparse
+import ctypes
+import hashlib
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+MAX_XML = 8 * 1024 * 1024
+MAX_ARCHIVE = 2 * 1024 * 1024 * 1024
+MAX_REPORT = 16384
+METRICS = frozenset("""CombinedDPS TotalEHP PhysicalMaximumHitTaken ChaosMaximumHitTaken
+Life LifeUnreserved Mana ManaUnreserved AIAssessmentPreservation AIAssessmentReferenceMet
+AIResourceSkillCount AIResourceCalculatedCount AttributeRequirementsMet MainSkillManaAffordable
+AIGemRequirementsMet AIGemSocketsMet AIGemSupportsMet AIGemActiveSkillsMet AIGemTriggersMet
+AIGemMainSkillMet AIGemItemsMet AIGemResourceActivationMet AIGemResourceReservationMet
+AIGemResourceStatus AIProgressionPointCeilingMet""".split())
+PHASES = {"bootstrap", "engine_init", "input", "load", "assessment"}
+
+
+class ProbeError(Exception):
+    pass
+
+
+def read_xml(path):
+    with path.open("rb") as handle:
+        data = handle.read(MAX_XML + 1)
+    if not data or len(data) > MAX_XML or b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
+        raise ProbeError("reference_input")
+    return data
+
+
+def validate_report(value):
+    if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
+        raise ProbeError("report_schema")
+    if value.get("status") == "probe_failed":
+        if set(value) != {"version", "status", "phase", "line"} or value["phase"] not in PHASES:
+            raise ProbeError("report_schema")
+        if type(value["line"]) is not int or not 0 <= value["line"] <= 1000000:
+            raise ProbeError("report_schema")
+        return value
+    if set(value) != {"version", "status", "mode", "level", "metrics"} or value.get("status") != "probe_ok":
+        raise ProbeError("report_schema")
+    if value["mode"] != "EFFECTIVE" or type(value["level"]) is not int or not 1 <= value["level"] <= 100:
+        raise ProbeError("report_schema")
+    metrics = value["metrics"]
+    if not isinstance(metrics, dict) or set(metrics) != METRICS:
+        raise ProbeError("report_schema")
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in metrics.values()):
+        raise ProbeError("report_schema")
+    if metrics["CombinedDPS"] <= 0 or metrics["TotalEHP"] <= 0:
+        raise ProbeError("report_schema")
+    if metrics["AIAssessmentPreservation"] != 7 or metrics["AIAssessmentReferenceMet"] != 1:
+        raise ProbeError("report_schema")
+    return value
+
+
+def git(root, *args):
+    return subprocess.run(
+        ["git", "-C", str(root), *args], check=True, capture_output=True,
+        timeout=30, stdin=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ).stdout
+
+
+def stage_checkout(root, scratch, commit):
+    archive = scratch / "source.tar"
+    # Export the exact committed source/runtime; ignore untracked live settings.
+    subprocess.run(
+        ["git", "-C", str(root), "archive", "--format=tar", "-o", str(archive),
+         commit, "src", "runtime", "manifest.xml"],
+        check=True, timeout=240, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if archive.stat().st_size > MAX_ARCHIVE:
+        raise ProbeError("archive_limit")
+    total = 0
+    seen = set()
+    with tarfile.open(archive, "r:") as source:
+        for member in source:
+            p = PurePosixPath(member.name)
+            if not p.parts or p.is_absolute() or any(x in ("", ".", "..") or ":" in x or "\\" in x for x in p.parts):
+                raise ProbeError("archive_path")
+            if p.parts[0] not in {"src", "runtime", "manifest.xml"}:
+                raise ProbeError("archive_path")
+            key = str(p).casefold()
+            if key in seen or not (member.isdir() or member.isfile()):
+                raise ProbeError("archive_entry")
+            seen.add(key)
+            target = scratch.joinpath(*p.parts)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            total += member.size
+            if total > MAX_ARCHIVE:
+                raise ProbeError("archive_limit")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source.extractfile(member) as inp, target.open("xb") as out:
+                shutil.copyfileobj(inp, out)
+    archive.unlink()
+    # Never allow a tracked first-run marker to trigger updater execution.
+    if (scratch / "src" / "first.run").exists():
+        raise ProbeError("first_run_marker")
+    (scratch / "private" / "Builds").mkdir(parents=True)
+    (scratch / "private" / "Path of Building" / "Builds").mkdir(parents=True)
+    if not (scratch / "runtime" / "lua51.dll").is_file():
+        raise ProbeError("runtime_missing")
+
+
+def lua_worker():
+    # Parent launches this fixed entry point with cwd set to disposable src.
+    src = Path.cwd()
+    scratch = src.parent
+    runtime = scratch / "runtime"
+    if src.name != "src" or not (scratch / "reference-input.xml").is_file() or not (scratch / "private").is_dir():
+        raise ProbeError("worker_directory")
+    # Check architecture before loading a DLL.
+    dllpath = runtime / "lua51.dll"
+    with dllpath.open("rb") as handle:
+        if handle.read(2) != b"MZ":
+            raise ProbeError("runtime_format")
+        handle.seek(0x3C)
+        offset = struct.unpack("<I", handle.read(4))[0]
+        handle.seek(offset)
+        if handle.read(4) != b"PE\0\0":
+            raise ProbeError("runtime_format")
+        machine = struct.unpack("<H", handle.read(2))[0]
+    if machine != (0x8664 if ctypes.sizeof(ctypes.c_void_p) == 8 else 0x014C):
+        raise ProbeError("runtime_architecture")
+    with os.add_dll_directory(str(runtime)):
+        dll = ctypes.CDLL(str(dllpath))
+        def bind(name, result, *params):
+            fn = getattr(dll, name)
+            fn.restype, fn.argtypes = result, params
+            return fn
+        ptr, integer = ctypes.c_void_p, ctypes.c_int
+        new = bind("luaL_newstate", ptr)
+        libs = bind("luaL_openlibs", None, ptr)
+        close = bind("lua_close", None, ptr)
+        push = bind("lua_pushlstring", None, ptr, ctypes.c_char_p, ctypes.c_size_t)
+        setfield = bind("lua_setfield", None, ptr, integer, ctypes.c_char_p)
+        load = bind("luaL_loadfile", integer, ptr, ctypes.c_char_p)
+        call = bind("lua_pcall", integer, ptr, integer, integer, integer)
+        string = bind("lua_tolstring", ptr, ptr, integer, ctypes.POINTER(ctypes.c_size_t))
+        state = new()
+        if not state:
+            raise ProbeError("runtime_state")
+        try:
+            libs(state)
+            marker = b"reference-probe-v1"
+            push(state, marker, len(marker))
+            setfield(state, -10002, b"AI_REFERENCE_ISOLATED_WORKER")
+            if load(state, b"Modules/AIReferenceWorker.lua") or call(state, 0, 1, 0):
+                raise ProbeError("lua_execution")
+            length = ctypes.c_size_t()
+            result = string(state, -1, ctypes.byref(length))
+            if not result or not 0 < length.value <= MAX_REPORT:
+                raise ProbeError("report_size")
+            report = validate_report(json.loads(ctypes.string_at(result, length.value)))
+        finally:
+            close(state)
+    with (scratch / "reference-result.json").open("x", encoding="utf-8") as out:
+        json.dump(report, out, allow_nan=False)
+
+
+def probe(reference, expected_commit):
+    if os.name != "nt":
+        raise ProbeError("windows_required")
+    root = Path(__file__).resolve().parent.parent
+    commit = git(root, "rev-parse", "HEAD").decode("ascii").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or not commit.startswith(expected_commit.lower()):
+        raise ProbeError("source_commit")
+    if git(root, "status", "--porcelain", "--untracked-files=no"):
+        raise ProbeError("source_dirty")
+    path = Path(reference).resolve(strict=True)
+    if path.suffix.lower() != ".xml" or not path.is_file() or str(path).startswith("\\\\"):
+        raise ProbeError("reference_path")
+    raw = read_xml(path)
+    with tempfile.TemporaryDirectory(prefix="pob-reference-") as directory:
+        scratch = Path(directory)
+        if shutil.disk_usage(scratch).free < 3 * 1024**3:
+            raise ProbeError("scratch_space")
+        stage_checkout(root, scratch, commit)
+        (scratch / "reference-input.xml").write_bytes(raw)
+        # Child receives no mailbox, account, proxy or user-specific variables.
+        env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
+        env.update({"TEMP": str(scratch), "TMP": str(scratch), "LOCALAPPDATA": str(scratch / "private"),
+                    "APPDATA": str(scratch / "private"), "USERPROFILE": str(scratch / "private"),
+                    "PATH": str(scratch / "runtime")})
+        child = subprocess.run(
+            [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--worker"],
+            cwd=scratch / "src", env=env, timeout=240,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        output = scratch / "reference-result.json"
+        if child.returncode or not output.is_file():
+            raise ProbeError("worker_failed")
+        if not 0 < output.stat().st_size <= MAX_REPORT:
+            raise ProbeError("report_size")
+        report = validate_report(json.loads(output.read_text(encoding="utf-8")))
+        if read_xml(path) != raw or git(root, "rev-parse", "HEAD").decode("ascii").strip() != commit:
+            raise ProbeError("source_changed")
+        # Local diagnostics only, no path, raw XML, upload, or performance targets.
+        report["sourceCommit"] = commit
+        report["inputBytes"] = len(raw)
+        report["inputSHA256"] = hashlib.sha256(raw).hexdigest()
+        report["authoritativeTargets"] = False
+        return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reference")
+    parser.add_argument("--expected-commit")
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    try:
+        if args.worker and not args.reference and not args.expected_commit:
+            lua_worker()
+            return 0
+        if args.worker or not args.reference or not re.fullmatch(r"[0-9a-fA-F]{7,40}", args.expected_commit or ""):
+            parser.error("--reference and --expected-commit required")
+        result = probe(args.reference, args.expected_commit)
+        print(json.dumps(result, allow_nan=False, indent=2))
+        return 0 if result["status"] == "probe_ok" else 1
+    except ProbeError as exc:
+        print(json.dumps({"status": "probe_failed", "code": str(exc)}))
+    except subprocess.TimeoutExpired:
+        print('{"status":"probe_failed","code":"timeout"}')
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError, struct.error):
+        print('{"status":"probe_failed","code":"host_unavailable"}')
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

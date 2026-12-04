@@ -1,0 +1,100 @@
+-- Isolated reference calculation probe. Only the dedicated Lua DLL host
+-- may run this module. No connection to the live UI or mailbox.
+assert(AI_REFERENCE_ISOLATED_WORKER=="reference-probe-v1","isolated host required")
+local phase="bootstrap"
+local function run()
+	arg={}
+	__callbackTable__={}
+	dofile("_SimpleGraphic.def.lua")
+	function GetVirtualScreenSize() return 1920,1080 end
+	-- Settings and any generated cache remain in the disposable source copy.
+	function GetScriptPath() return "../private" end
+	function GetRuntimePath() return "../runtime" end
+	function GetUserPath() return "../private" end
+	function GetWorkDir() return "." end
+	function GetTime() return math.floor(os.clock()*1000) end
+	-- Never silently use dummy compression results.
+	function Inflate() error("compression unavailable") end
+	function Deflate() error("compression unavailable") end
+	function LaunchSubScript() return nil end
+	function SpawnProcess() error("process disabled") end
+	function OpenURL() error("network disabled") end
+	function Exit() error("exit disabled") end
+	function Restart() error("restart disabled") end
+	-- Disable all real environment access, including the live AI mailbox.
+	os.getenv=function() return nil end
+	os.execute=function() error("process disabled") end
+	io.popen=function() error("process disabled") end
+	local nativeRequire=require
+	function require(name)
+		if name=="lcurl.safe" then return nil end
+		if name:match("^socket") or name:match("^lcurl") or name:match("^ssl") then
+			error("network disabled")
+		end
+		return nativeRequire(name)
+	end
+	-- No external Lua search locations.
+	package.path="./?.lua;./?/init.lua;../runtime/lua/?.lua;../runtime/lua/?/init.lua"
+	package.cpath="../runtime/?.dll"
+	function runCallback(name,...)
+		if __callbackTable__[name] then return __callbackTable__[name](...) end
+		if __mainObject__ and __mainObject__[name] then return __mainObject__[name](__mainObject__,...) end
+	end
+	dofile("Launch.lua")
+	launch.CheckForUpdate=function() end
+	launch.continuousIntegrationMode=true
+	phase="engine_init"
+	launch:OnInit()
+	assert(launch.main and not launch.promptMsg)
+	main.disableDevAutoSave=true
+	main.allowTreeDownload=false
+	assert(main.userPath and main.userPath:match("^%.%./private/"))
+	launch:OnFrame()
+	assert(not launch.promptMsg and #main.popups==0)
+	phase="input"
+	local input=assert(io.open("../reference-input.xml","rb"))
+	local raw=input:read(8*1024*1024+1)
+	input:close()
+	local replication=require("Modules.AIReferenceReplication")
+	local meta=assert(replication.inspect(raw,liveTargetVersion,treeVersions))
+	phase="load"
+	main:SetMode("BUILD",false,"Isolated reference probe",raw)
+	launch:OnFrame()
+	local build=main.modes.BUILD
+	assert(main.mode=="BUILD" and not main.newMode and not launch.promptMsg and #main.popups==0)
+	assert(build and not build.dbFileName and not build.buildFlag and build.calcsTab.mainOutput)
+	assert(build.characterLevel==meta.level and build.targetVersion==meta.targetVersion and build.spec.treeVersion==meta.treeVersion)
+	assert(build.treeTab.activeSpec==meta.activeSpec and build.itemsTab.activeItemSetId==meta.itemSet)
+	assert(build.skillsTab.activeSkillSetId==meta.skillSet and build.configTab.activeConfigSetId==meta.configSet)
+	assert(build.mainSocketGroup==meta.mainGroup)
+	phase="assessment"
+	local report={}
+	local trade=assert(build.itemsTab.tradeQuery)
+	trade:RunAIBuildAssessment(build,{id="reference-probe",expectedLevel=meta.level},report)
+	local stats=assert(report.baseline)
+	assert(stats.AIAssessmentPreservation==7 and stats.AIAssessmentReferenceMet==1)
+	local keys={"CombinedDPS","TotalEHP","PhysicalMaximumHitTaken","ChaosMaximumHitTaken",
+		"Life","LifeUnreserved","Mana","ManaUnreserved","AIAssessmentPreservation","AIAssessmentReferenceMet",
+		"AIResourceSkillCount","AIResourceCalculatedCount","AttributeRequirementsMet","MainSkillManaAffordable",
+		"AIGemRequirementsMet","AIGemSocketsMet","AIGemSupportsMet","AIGemActiveSkillsMet","AIGemTriggersMet",
+		"AIGemMainSkillMet","AIGemItemsMet","AIGemResourceActivationMet","AIGemResourceReservationMet",
+		"AIGemResourceStatus","AIProgressionPointCeilingMet"}
+	local metrics={}
+	for _,key in ipairs(keys) do
+		local v=stats[key]
+		assert(type(v)=="number" and v==v and math.abs(v)<math.huge)
+		metrics[key]=v
+	end
+	assert(metrics.CombinedDPS>0 and metrics.TotalEHP>0)
+	-- Diagnostic only: no canonical context or authoritative target yet.
+	return {version=1,status="probe_ok",mode="EFFECTIVE",level=meta.level,metrics=metrics}
+end
+local ok,result=pcall(run)
+if not ok then
+	-- Bounded error phase and source line; never print raw build content or paths.
+	local line=type(result)=="string" and tonumber(result:match(":(%d+):")) or 0
+	result={version=1,status="probe_failed",phase=phase,line=line or 0}
+end
+-- Encoding is available before main startup through the committed runtime.
+package.path="./?.lua;./?/init.lua;../runtime/lua/?.lua;../runtime/lua/?/init.lua"
+return require("dkjson").encode(result)
