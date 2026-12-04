@@ -6058,6 +6058,7 @@ local function bridgeRecoveryDirty(build)
 end
 -- Explicit local read only. Every import/verify attempt revokes old evidence.
 function TradeQueryClass:AIReferenceAction(build,action,path)
+	self:AIRevokeReferenceTargets(true)
 	local old=self.aiReplicationReference
 	self.aiReplicationReference=nil
 	self.aiReplicationReferenceJob=nil
@@ -6101,6 +6102,7 @@ end
 function TradeQueryClass:AIStartReferenceCalculation(build)
 	if self.itemsTab.build~=build or self.aiReplicationReferenceState~="verified"
 		or not self.aiReplicationReference then return "unavailable" end
+	self:AIRevokeReferenceTargets(true)
 	local channel=require("Modules.AIReferenceChannel")
 	local ok,job,state=pcall(channel.submit,self.aiReplicationReference)
 	self.aiReplicationReferenceJob=ok and job or nil
@@ -6142,9 +6144,79 @@ function TradeQueryClass:AIReferenceCalculationView(build)
 	end
 	return self.aiReplicationProbeState or "not_started",self.aiReplicationProbeMetrics
 end
-function TradeQueryClass:AIRevokeReferenceTargets()
+function TradeQueryClass:AIRevokeReferenceTargets(discardPreview)
 	self.aiReplicationTargets=nil
 	if self.aiReplicationTargetState=="approved" then self.aiReplicationTargetState="ready" end
+	if discardPreview then
+		if self.aiReplicationNormalisationState then self.aiReplicationTargetState="context_required" end
+		self.aiReplicationNormalisation=nil
+		self.aiReplicationNormalisationJob=nil
+		self.aiReplicationNormalisationMetrics=nil
+		self.aiReplicationNormalisationState=nil
+		self.aiReplicationNormalisationDiagnostic=nil
+	end
+end
+-- Separate private calculation job: original reference evidence is immutable.
+function TradeQueryClass:AIStartReferenceNormalisation(build,path)
+	local saved=self.aiReplicationReference
+	if self.itemsTab.build~=build or not saved or saved.path~=path
+		or self.aiReplicationReferenceState~="verified" or self.aiReplicationProbeState~="calculated"
+		or self.aiReplicationNormalisationJob or build.buildFlag or self.aiBridgeBusy
+		or not build.calcsTab or not build.calcsTab.mainOutput
+		or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext and self.tradeQueryGenerator.calcContext.co) then
+		return "unavailable"
+	end
+	self:AIRevokeReferenceTargets(true)
+	local ref=require("Modules.AIReferenceReplication")
+	local normal=require("Modules.AIReferenceNormalisation")
+	local failure
+	local preview,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+		local current,why=ref.verify(saved,build.dbFileName,liveTargetVersion,treeVersions)
+		if not current then failure=why;return nil,99 end
+		local value,code=normal.propose(current,self.aiReplicationProbeMetrics,liveTargetVersion,treeVersions)
+		if not value then failure=code;return nil,99 end
+		return value
+	end,self.AIProgressionPreservationSnapshot)
+	if not audit or audit.categories~=7 or audit.unchanged~=1 then
+		self.aiReplicationNormalisationState="preservation"
+	elseif not preview then self.aiReplicationNormalisationState=failure or "unavailable"
+	else
+		local ok,job,state=pcall(require("Modules.AIReferenceChannel").submit,preview.snapshot)
+		self.aiReplicationNormalisation=preview
+		self.aiReplicationNormalisationJob=ok and job or nil
+		self.aiReplicationNormalisationState=ok and state or "failed"
+	end
+	return self.aiReplicationNormalisationState
+end
+function TradeQueryClass:AIReferenceNormalisationView(build)
+	local job=self.aiReplicationNormalisationJob
+	if not job then return end
+	local ok,state,metrics,diagnostic=pcall(require("Modules.AIReferenceChannel").poll,job)
+	if not ok then state="failed" end
+	if state=="calculated" then
+		if build.buildFlag or self.aiBridgeBusy or not build.calcsTab or not build.calcsTab.mainOutput
+			or (self.tradeQueryGenerator and self.tradeQueryGenerator.calcContext and self.tradeQueryGenerator.calcContext.co) then return end
+		local ref=require("Modules.AIReferenceReplication")
+		local saved=self.aiReplicationReference
+		local failure
+		local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
+			local current,why=ref.verify(saved,build.dbFileName,liveTargetVersion,treeVersions)
+			if not current then failure=why;return nil,99 end
+			local target,code=require("Modules.AIReferenceNormalisation").targets(saved,current,
+				self.aiReplicationProbeMetrics,self.aiReplicationNormalisation,metrics,
+				os.getenv("POB_AI_REFERENCE_COMMIT"),liveTargetVersion,treeVersions)
+			if not target then failure=code;return nil,99 end
+			return target
+		end,self.AIProgressionPreservationSnapshot)
+		if not audit or audit.categories~=7 or audit.unchanged~=1 then state="preservation"
+		elseif not result then state=failure or "unavailable"
+		else state="ready";self.aiReplicationTargetState="ready" end
+		-- Metrics from a valid receipt remain diagnostic even if a gate fails.
+		if audit and audit.categories==7 and audit.unchanged==1 then self.aiReplicationNormalisationMetrics=metrics end
+		self.aiReplicationNormalisationJob=nil
+	elseif state~="calculating" and state~="timeout" then self.aiReplicationNormalisationJob=nil end
+	self.aiReplicationNormalisationDiagnostic=diagnostic
+	self.aiReplicationNormalisationState=state
 end
 function TradeQueryClass:AIApproveReferenceTargets(build,path)
 	self:AIRevokeReferenceTargets()
@@ -6160,7 +6232,14 @@ function TradeQueryClass:AIApproveReferenceTargets(build,path)
 	local result,reason,audit=bridgeGuardGemEvaluation(build,nil,function()
 		local current,why=ref.verify(saved,build.dbFileName,liveTargetVersion,treeVersions)
 		if not current then failure=why;return nil,99 end
-		local target,code=ref.configuredTargets(saved,current,self.aiReplicationProbeMetrics,os.getenv("POB_AI_REFERENCE_COMMIT"))
+		local target,code
+		if self.aiReplicationNormalisationState=="ready" then
+			target,code=require("Modules.AIReferenceNormalisation").targets(saved,current,self.aiReplicationProbeMetrics,
+				self.aiReplicationNormalisation,self.aiReplicationNormalisationMetrics,
+				os.getenv("POB_AI_REFERENCE_COMMIT"),liveTargetVersion,treeVersions)
+		else
+			target,code=ref.configuredTargets(saved,current,self.aiReplicationProbeMetrics,os.getenv("POB_AI_REFERENCE_COMMIT"))
+		end
 		if not target then failure=code;return nil,99 end
 		return target
 	end,self.AIProgressionPreservationSnapshot)
@@ -6177,9 +6256,23 @@ end
 function TradeQueryClass:AIGetReferenceView(build)
 	if self.itemsTab.build~=build then return {state="unavailable"} end
 	local probeState,probeMetrics=self:AIReferenceCalculationView(build)
+	self:AIReferenceNormalisationView(build)
 	local saved=self.aiReplicationReference
 	local v={state=self.aiReplicationReferenceState or "not_captured",targets=self.aiReplicationTargetState or "context_required",
 		probeState=probeState,probeDiagnostic=self.aiReplicationProbeDiagnostic}
+	local p,m=self.aiReplicationNormalisation,self.aiReplicationNormalisationMetrics
+	v.normalisation={state=self.aiReplicationNormalisationState or "not_started",
+		diagnostic=self.aiReplicationNormalisationDiagnostic,
+		eligible=probeState=="calculated" and probeMetrics and probeMetrics.stats.AIGemSocketsMet==0
+			and not self.aiReplicationNormalisationJob and self.aiReplicationTargetState~="approved"}
+	if p then
+		v.normalisation.slot=p.slot;v.normalisation.before=p.before;v.normalisation.after=p.after
+	end
+	if m then
+		v.normalisation.dps=m.dps;v.normalisation.ehp=m.ehp
+		v.normalisation.preservation=m.stats.AIAssessmentPreservation
+		v.normalisation.sockets=m.stats.AIGemSocketsMet
+	end
 	-- UI gets the display projection only, not the canonical record or receipt.
 	if probeMetrics then
 		local c=probeMetrics.context

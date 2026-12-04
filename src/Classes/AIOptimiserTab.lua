@@ -267,6 +267,21 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		return self.referenceTargetFixture.ok and self.referenceImportedPath==self.controls.reference_path.buf
 			and self:GetReferenceView().targets=="ready"
 	end
+	local normOK,np,nt=pcall(require("Modules.AIReferenceNormalisation").fixture)
+	self.referenceNormalisationFixture={passed=normOK and np or 0,total=15,ok=normOK and np==15 and nt==15}
+	self.controls.reference_normalise=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{640,185,170,26},"Preview correction",function()
+			local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+			if trade and self.referenceNormalisationFixture.ok
+				and self.referenceImportedPath==self.controls.reference_path.buf then
+				pcall(trade.AIStartReferenceNormalisation,trade,self.build,self.controls.reference_path.buf)
+			end
+		end)
+	self.controls.reference_normalise.enabled=function()
+		local v=self:GetReferenceView()
+		return self.referenceNormalisationFixture.ok and self.referenceImportedPath==self.controls.reference_path.buf
+			and v.normalisation and v.normalisation.eligible
+	end
 	local copy=require("Modules.AIRecoveryCopy")
 	local copyOK,cp,cn=pcall(copy.fixture)
 	self.copyFixture={passed=copyOK and cp or 0,total=16,ok=copyOK and cp==16 and cn==16}
@@ -1131,7 +1146,7 @@ local function referenceLoadState(view,draft,imported,notice)
 end
 function AIOptimiserTabClass:RevokeReferenceTargets()
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
-	if trade then trade:AIRevokeReferenceTargets() end
+	if trade then trade:AIRevokeReferenceTargets(true) end
 end
 function AIOptimiserTabClass:ApproveReferenceTargets()
 	if not self.referenceTargetFixture.ok or self.referenceImportedPath~=self.controls.reference_path.buf
@@ -1222,7 +1237,24 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	elseif state=="selected" then detail="Click Import XML to load the selected reference."
 	elseif state=="empty" then detail="Browse or enter an XML path to begin."
 	else detail=messages[v.state=="changed" and v.state or self.referenceNotice or v.state] or "Reference action unavailable." end
-	drawWrapped(x,y+170,width,detail)
+	local n=v.normalisation
+	if loaded and n and n.state~="not_started" then
+		local stateText=n.state=="ready" and (v.targets=="approved" and "Approved configured correction." or "Validated; Set targets to approve.")
+			or n.state=="calculating" and "Calculating isolated correction..."
+			or ("Preview: "..tostring(n.state)..(n.diagnostic and (" / "..n.diagnostic) or ""))
+		if n.before and n.after then stateText=stateText.." "..n.slot..": "..n.before.." -> "..n.after end
+		drawWrapped(x,y+170,width,stateText)
+		if n.dps and n.ehp then
+			drawRow(x,y+198,width,"Preview DPS / EHP (original unchanged)",string.format("%.2f / %.2f",n.dps,n.ehp))
+		end
+	else
+		drawWrapped(x,y+170,width,detail)
+		if loaded and self.width<824 then
+			drawRow(x,y+198,width,"Normalisation preview","Enlarge window for Preview correction")
+		elseif loaded then
+			drawRow(x,y+198,width,"Normalisation checks",number(self.referenceNormalisationFixture.passed).."/15")
+		end
+	end
 	drawRow(x,y+218,width,"Windows / fallback checks",number(self.referenceWindowsFixture.passed).."/10 | "..number(self.referenceBrowserFixture.passed).."/16")
 	drawRow(x,y+238,width,"Reference checks",number(f.passed).."/"..number(f.total))
 	drawRow(x,y+258,width,"Level / XML bytes",loaded and (number(v.level).." / "..number(v.bytes)) or "Unknown")
@@ -1244,6 +1276,8 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	local targetState=loaded and v.targets or "context_required"
 	local status=targetState=="approved" and "Set (configured only)" or targetState=="ready" and "Ready - Set targets"
 		or targetState=="context_required" and "Not established" or ("Blocked: "..tostring(targetState))
+	if n and n.state=="ready" and targetState=="ready" then status="Ready - approve corrected preview"
+	elseif n and n.state=="ready" and targetState=="approved" then status="Set (normalised; configured only)" end
 	if not self.referenceTargetFixture.ok then status="Target self-check failed" end
 	drawRow(x,y+378,width,"Targets ("..number(self.referenceTargetFixture.passed).."/12 checks)",status)
 	-- Explicit configured target approval is not a sustained-performance claim.
@@ -1589,6 +1623,7 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	for _,id in ipairs({"path","browse","capture","clear","targets"}) do
 		self.controls["reference_"..id].shown=function() return wide and self.panelId=="reference" end
 	end
+	self.controls.reference_normalise.shown=function() return wide and self.panelId=="reference" and self.width>=824 end
 	self:ProcessControlsInput(inputEvents,viewPort)
 	SetDrawColor(1,1,1)
 	if not wide then
