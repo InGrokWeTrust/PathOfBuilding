@@ -38,7 +38,7 @@ end
 -- Bounded local per-skill mechanic evidence. No raw XML, item text or paths.
 local function mechanics(value,stats)
 	if type(value)~="table" or value.version~=1 or (value.complete~=0 and value.complete~=1)
-		or value.fixturePassed~=28 or value.fixtureTotal~=28 or type(value.rows)~="table" or #value.rows>24 then return nil end
+		or value.fixturePassed~=45 or value.fixtureTotal~=45 or type(value.rows)~="table" or #value.rows>24 then return nil end
 	local root={version=true,complete=true,fixturePassed=true,fixtureTotal=true,rows=true}
 	for k in pairs(value) do if not root[k] then return nil end end
 	local count,main,status=0,0,1

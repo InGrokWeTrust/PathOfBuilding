@@ -69,6 +69,26 @@ local modParserModule = LoadModule("Modules/ModParser")
 modLib.parseMod = modParserModule.parseMod
 modLib.parseModCache = modParserModule.parseModCache
 
+-- Parser support can change before the generated Data/ModCache is rebuilt.
+-- Invalidate only the exact affected cache keys; never reinterpret unrelated
+-- or partially supported modifiers as fully understood.
+local reparsePrecompiledMod = {
+	["Insufficient Mana doesn't prevent your Melee Attacks"] = true,
+	["Insufficient Mana doesn't prevent your Melee Attacks Allies within 3 metres have +50% to Critical Strike Multiplier"] = true,
+	["Insufficient Mana doesn't prevent your Melee Attacks Eat 4 Souls when you Kill a Rare or Unique Enemy with this Weapon"] = true,
+}
+function modLib.importPrecompiledModCache(entries, destination)
+	-- A disposable destination is used only by the cache policy fixture.
+	destination = destination or modLib.parseModCache
+	for k,v in pairs(entries) do
+		if reparsePrecompiledMod[k] then
+			destination[k] = nil
+		else
+			destination[k] = v
+		end
+	end
+end
+
 function modLib.parseTags(line)
 	if not line or line == "-" then
 		return {}

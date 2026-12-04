@@ -20,7 +20,7 @@ class ReferenceSessionTests(unittest.TestCase):
             metrics["AIGemResourceActivationMet"] = metrics["AIGemResourceStatus"] = -1
             value = {"version": 1, "status": "probe_ok", "level": 78, "mode": "EFFECTIVE",
                      "metrics": metrics, "context": {"version": 1, "status": "unavailable"}, "resources": {},
-                     "mechanics": {"version": 1, "complete": 0, "rows": [], "fixturePassed": 28, "fixtureTotal": 28},
+                     "mechanics": {"version": 1, "complete": 0, "rows": [], "fixturePassed": 45, "fixtureTotal": 45},
                      "sourceCommit": commit, "inputBytes": len(raw),
                      "inputSHA256": hashlib.sha256(raw).hexdigest(), "authoritativeTargets": False}
             result = receipt(1, p, commit, lambda *_: value)

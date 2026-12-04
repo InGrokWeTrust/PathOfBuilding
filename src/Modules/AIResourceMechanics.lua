@@ -70,7 +70,7 @@ end
 function M.fixture()
 	local passed,total=0,0
 	local function check(ok) total=total+1; if ok then passed=passed+1 end end
-	local parsed,extra=require("Modules.ModParser").parseMod("Insufficient Mana doesn't prevent your Melee Attacks")
+	local parsed,extra=modLib.parseMod("Insufficient Mana doesn't prevent your Melee Attacks")
 	check(parsed and not extra and #parsed==1 and parsed[1].name==flagName and parsed[1].type=="FLAG")
 	local source="Item:1:fixture"
 	local mod={name=flagName,type="FLAG",source=source,sourceSlot="Weapon 2"}
@@ -109,6 +109,64 @@ function M.fixture()
 	out.ManaCost=0; check(M.skillActivation(out,false)==1)
 	out.LifeUnreserved=nil; check(M.skillActivation(out,false)==-1)
 	out.LifeUnreserved=100; check(M.skillActivation(out,true)==-1)
+	return passed,total
+end
+
+-- Exercise the production parser and native item/modifier classes, not a
+-- second ModParser instance or a mocked Tabulate result. This is a bounded
+-- component integration fixture; the actual imported build is independently
+-- calculated with the real selected equipment/skills by the reference worker.
+function M.nativeFixture()
+	local passed,total=0,0
+	local function check(ok) total=total+1; if ok then passed=passed+1 end end
+	local line="Insufficient Mana doesn't prevent your Melee Attacks"
+	local allies=line.." Allies within 3 metres have +50% to Critical Strike Multiplier"
+	local souls=line.." Eat 4 Souls when you Kill a Rare or Unique Enemy with this Weapon"
+	local other="Insufficient Mana doesn't prevent your Spells"
+	local stale={nil,line.." "}
+	local unaffected={nil,other.." "}
+	local scratch={[line]=stale,[allies]=stale,[souls]=stale}
+	modLib.importPrecompiledModCache({[line]=stale,[allies]=stale,[souls]=stale,[other]=unaffected},scratch)
+	check(scratch[line]==nil)
+	check(scratch[allies]==nil)
+	check(scratch[souls]==nil)
+	check(scratch[other]==unaffected)
+	local raw="Rarity: UNIQUE\nSoul Taker\nSiege Axe\nImplicits: 0\n"..line
+	local weapon=new("Item"):Item(raw)
+	local function evaluate(item,index,skillId,inventory)
+		local db=new("ModDB"):ModDB()
+		if item then db:ScaleAddList(item.slotModList[index],1) end
+		local actor={itemList=inventory or {},modDB=db}
+		db.actor=actor
+		local types=assert(data.skills[skillId]).skillTypes
+		local skill={skillTypes=types,skillFlags={},skillData={},skillCfg={skillTypes=types},
+			skillModList=new("ModList"):ModList(db)}
+		return M.nativeEvidence(actor,skill)
+	end
+	local off={["Weapon 2"]=weapon}
+	local list=weapon.slotModList and weapon.slotModList[2]
+	local rows=list and list:Tabulate("FLAG",nil,flagName) or {}
+	check(#rows==1 and rows[1].value==true)
+	check(#rows==1 and rows[1].mod.source==weapon.modSource and rows[1].mod.sourceSlot=="Weapon 2")
+	local a,b=evaluate(weapon,2,"DualStrikeAltX",off); check(a==1 and b==2)
+	a,b=evaluate(weapon,2,"LeapSlam",off); check(a==1 and b==2)
+	check(evaluate(weapon,2,"Frostblink",off)==0)
+	check(evaluate(weapon,2,"Despair",off)==0)
+	check(evaluate(nil,2,"DualStrikeAltX",{})==0)
+	check(evaluate(nil,2,"DualStrikeAltX",{["Weapon 2 Swap"]=weapon})==0)
+	check(evaluate(weapon,2,"DualStrikeAltX",{["Weapon 2 Swap"]=weapon})==-1)
+	local disabled=new("Item"):Item(raw)
+	local found=false
+	for _,modLine in ipairs(disabled.explicitModLines) do
+		if modLine.line==line then modLine.disabled=true; found=true end
+	end
+	disabled:BuildModList()
+	check(found and evaluate(disabled,2,"DualStrikeAltX",{["Weapon 2"]=disabled})==0)
+	local restored=new("Item"):Item(weapon:BuildRaw())
+	a,b=evaluate(restored,2,"DualStrikeAltX",{["Weapon 2"]=restored}); check(a==1 and b==2)
+	a,b=evaluate(weapon,1,"DualStrikeAltX",{["Weapon 1"]=weapon}); check(a==1 and b==1)
+	local ordinary=new("Item"):Item("Rarity: NORMAL\nSiege Axe")
+	check(evaluate(ordinary,2,"DualStrikeAltX",{["Weapon 2"]=ordinary})==0)
 	return passed,total
 end
 return M

@@ -180,7 +180,7 @@ def validate_mechanics(value, metrics):
     if (not isinstance(value, dict)
             or set(value) != {"version", "complete", "rows", "fixturePassed", "fixtureTotal"}
             or not enum(value["version"], (1,)) or not enum(value["complete"], (0, 1))
-            or not enum(value["fixturePassed"], (28,)) or not enum(value["fixtureTotal"], (28,))
+            or not enum(value["fixturePassed"], (45,)) or not enum(value["fixtureTotal"], (45,))
             or not isinstance(value["rows"], list) or len(value["rows"]) > 24):
         raise ProbeError("report_schema")
     main, status = 0, 1

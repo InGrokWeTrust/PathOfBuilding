@@ -17,7 +17,7 @@ class ReferenceProbeTests(unittest.TestCase):
         stats["AIGemResourceActivationMet"] = stats["AIGemResourceStatus"] = -1
         return {"version": 1, "status": "probe_ok", "mode": "EFFECTIVE", "level": 78, "metrics": stats,
                 "context": {"version": 1, "status": "unavailable"}, "resources": {},
-                "mechanics": {"version": 1, "complete": 0, "rows": [], "fixturePassed": 28, "fixtureTotal": 28}}
+                "mechanics": {"version": 1, "complete": 0, "rows": [], "fixturePassed": 45, "fixtureTotal": 45}}
 
     def test_valid(self):
         self.assertEqual(validate_report(self.valid())["level"], 78)
@@ -57,7 +57,7 @@ class ReferenceProbeTests(unittest.TestCase):
         with self.assertRaises(ProbeError):
             validate_report(report)
         report["metrics"]["AIResourceCalculatedCount"] = 1
-        report["mechanics"]["fixturePassed"] = 27
+        report["mechanics"]["fixturePassed"] = 44
         with self.assertRaises(ProbeError):
             validate_report(report)
 

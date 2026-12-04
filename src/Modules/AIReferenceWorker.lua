@@ -108,6 +108,9 @@ local function run()
 	local passed,total=ctx.fixture()
 	local mp,mt=require("Modules.AIResourceMechanics").fixture()
 	assert(mp==28 and mt==28,"resource mechanic fixture failed")
+	local np,nt=require("Modules.AIResourceMechanics").nativeFixture()
+	assert(np==17 and nt==17,"native resource integration fixture failed")
+	mp,mt=mp+np,mt+nt
 	trade:RunAIBuildAssessment(build,{id="reference-probe",expectedLevel=meta.level},report,
 		passed==total and ctx.capture or nil)
 	local stats=assert(report.baseline)
