@@ -37,7 +37,8 @@ AIGemRequirementsMet AIGemSocketsMet AIGemSupportsMet AIGemActiveSkillsMet AIGem
 AIGemMainSkillMet AIGemItemsMet AIGemResourceActivationMet AIGemResourceReservationMet
 AIGemResourceStatus AIProgressionPointCeilingMet""".split())
 PHASES = {"bootstrap", "engine_init", "input", "load", "assessment",
-          "load_prompt", "load_mode", "load_transition", "load_popup"}
+          "load_prompt", "load_mode", "load_transition", "load_popup",
+          "assessment_no_baseline", "assessment_missing_metrics", "assessment_nonpositive"}
 
 
 class ProbeError(Exception):

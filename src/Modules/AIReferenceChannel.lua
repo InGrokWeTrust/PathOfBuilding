@@ -140,6 +140,7 @@ local function reap()
 	if value.version==1 and value.job==job.id and value.status=="failed" then
 		local allowed={bootstrap=true,engine_init=true,input=true,load=true,assessment=true,
 			load_prompt=true,load_mode=true,load_transition=true,load_popup=true,
+			assessment_no_baseline=true,assessment_missing_metrics=true,assessment_nonpositive=true,
 			source_dirty=true,source_commit=true,source_changed=true,scratch_space=true,worker_failed=true,
 			report_schema=true,archive_limit=true,reference_input=true,runtime_missing=true,reference_path=true,
 			host_unavailable=true,timeout=true,jewel_data=true}
@@ -159,7 +160,7 @@ local function reap()
 		return
 	end
 	job.metrics=M.validate(value,job)
-	if job.metrics then job.state="calculated" end
+	if job.metrics then job.state="calculated" else job.diagnostic="receipt_validation" end
 end
 function M.submit(snapshot)
 	reap()

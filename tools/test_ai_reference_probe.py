@@ -116,6 +116,20 @@ class ReferenceProbeTests(unittest.TestCase):
         with self.assertRaises(ProbeError):
             validate_report(report)
 
+    def test_counterfactual_failure_phases_do_not_relax_success(self):
+        for phase in ("assessment_no_baseline", "assessment_missing_metrics", "assessment_nonpositive"):
+            report = {"version": 1, "status": "probe_failed", "phase": phase,
+                      "line": 12, "module": "AIReferenceWorker.lua"}
+            self.assertEqual(validate_report(report), report)
+            with self.assertRaises(ProbeError):
+                validate_report(dict(report, metrics={"CombinedDPS": 0}))
+        for metric in ("CombinedDPS", "TotalEHP"):
+            for value in (0, -1):
+                report = self.valid()
+                report["metrics"][metric] = value
+                with self.assertRaises(ProbeError):
+                    validate_report(report)
+
     def test_inflate_zlib_and_gzip_exact(self):
         raw = bytes(range(256)) * 50
         for encoded in (zlib.compress(raw), gzip.compress(raw)):

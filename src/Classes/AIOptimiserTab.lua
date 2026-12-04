@@ -286,7 +286,10 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	end
 	local contribution=require("Modules.AIReferenceContribution")
 	local cok,cfp,cft=pcall(contribution.fixture)
-	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23}
+	local rok2,rp2,rt2=pcall(require("Modules.AIReferenceReplacement").fixture)
+	local iok2,ip2,it2=pcall(contribution.replacementFixture)
+	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23
+		and rok2 and rp2==14 and rt2==14 and iok2 and ip2==12 and it2==12}
 	self.controls.reference_contribution=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{620,149,190,26},"Equipment analysis",function() self:OpenReferenceContribution() end)
 	self.controls.reference_contribution.enabled=function()
@@ -1234,7 +1237,7 @@ function AIOptimiserTabClass:OpenReferenceContribution()
 	if not ok or not target then self.referenceContribution=nil;return end
 	local prior=self.referenceContribution
 	if prior and prior.target==target and prior.state~="blocked" then return end
-	local made,run=pcall(require("Modules.AIReferenceContribution").start,snapshot,target,metrics,liveTargetVersion,treeVersions)
+	local made,run=pcall(require("Modules.AIReferenceContribution").start,snapshot,target,metrics,liveTargetVersion,treeVersions,require("Modules.AIReferenceReplacement").nativeControl)
 	self.referenceContribution=made and run or nil
 end
 function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
@@ -1252,36 +1255,62 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 			if not advanced then run.state="blocked" end
 		end
 	end
-	drawWrapped(x,y+108,width,"Equipment contribution: isolated single-slot removal against the approved reference. No build changes or recommendations.")
+	drawWrapped(x,y+108,width,"Equipment contribution: removals and same-base weapon controls. No build changes, offers or recommendations.")
 	if not run then
 		drawWrapped(x,y+166,width,"Analysis unavailable. Confirm approved targets and equipment-analysis self-checks.")
 		return
 	end
-	local measured,priced=0,0
+	local measured=0
 	for _,row in ipairs(run.results) do if row.dps then measured=measured+1 end end
-	for _,row in ipairs(run.candidates) do if row.cost.status=="saved_note" then priced=priced+1 end end
+	local priced=run.costPriority.known
 	drawRow(x,y+166,width,"Native experiments",number(#run.results).."/"..number(#run.candidates).." | "..run.state)
 	drawRow(x,y+186,width,"Measured / saved price hints",number(measured).." / "..number(priced).." (market unverified)")
 	drawRow(x,y+206,width,"Approved minimum DPS / EHP",string.format("%.2f / %.2f",run.target.minimumDPS,run.target.minimumEHP))
-	drawRow(x,y+226,width,"Scope","Ordinary equipment only; not sustained or replacement validation")
+	drawRow(x,y+226,width,"Weapon controls / skipped",number(run.controls).." / "..number(run.controlSkipped).." | diagnostic only")
+	local costOrder={}
+	for _,currency in ipairs({"chaos","divine","mirror"}) do
+		local group=run.costPriority.groups[currency]
+		if group and group[1] then costOrder[#costOrder+1]=currency..": "..group[1].slot end
+	end
+	drawRow(x,y+246,width,"Historical price hints (within currency)",#costOrder>0 and table.concat(costOrder," | ") or "No price ranking available")
 	local names={mana_exception="mana activation",socket_quality="socket quality",scaling_evidence="scaling",
 		defence_evidence="defence",ordinary_grant="passive grant",aura_flag="aura restriction",ring_reflection="ring reflection"}
 	for i,candidate in ipairs(run.candidates) do
-		local yy=y+252+(i-1)*30
+		local yy=y+272+(i-1)*42
 		if yy>self.y+self.height-50 then break end
 		local row=run.results[i]
 		local detail=row and row.status or (i==run.index and run.state=="calculating" and "Calculating" or "Pending")
 		if row and row.dps then detail=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",row.dpsPct,row.ehpPct,row.status) end
-		drawRow(x,yy,width,candidate.slot,detail)
+		drawRow(x,yy,width,candidate.slot..(candidate.replacementId and " (base control)" or ""),detail)
 		local f={}
 		for _,entry in ipairs(candidate.functions) do f[#f+1]=(names[entry.kind] or entry.kind).." ("..number(entry.count)..")" end
-		local cost=candidate.cost.status=="saved_note" and (number(candidate.cost.amount).." "..candidate.cost.currency.." (saved note)") or "Price unknown"
+		local cost=candidate.replacementId and (candidate.baseName.." | Experimental, price unknown") or candidate.cost.status=="saved_note" and (number(candidate.cost.amount).." "..candidate.cost.currency.." (saved note)") or "Price unknown"
 		local text=(#f>0 and table.concat(f,", ") or "No direct classified source links").." | "..cost
 		if DrawStringWidth(12,"VAR",text)>width-12 then
 			while #text>0 and DrawStringWidth(12,"VAR",text.."...")>width-12 do text=text:sub(1,-2) end
 			text=text.."..."
 		end
 		DrawString(x+8,yy+15,"LEFT",12,"VAR","^8"..text)
+		if row then
+			local names={AttributeRequirementsMet="attributes",MainSkillManaAffordable="mana activation",
+				AIGemRequirementsMet="gem requirements",AIGemSocketsMet="sockets",AIGemSupportsMet="supports",
+				AIGemActiveSkillsMet="active skills",AIGemTriggersMet="triggers",AIGemMainSkillMet="main skill",
+				AIGemItemsMet="items",AIGemResourceActivationMet="resource activation",
+				AIGemResourceReservationMet="reservation",AIGemResourceStatus="resource stress",
+				AIProgressionPointCeilingMet="passive ceiling",resource_coverage="resource coverage"}
+			local parts={}
+			for _,k in ipairs(row.failed or {}) do parts[#parts+1]="Fail: "..(names[k] or k) end
+			for _,k in ipairs(row.unknown or {}) do parts[#parts+1]="Unknown: "..(names[k] or k) end
+			if row.contextSame==false then parts[#parts+1]="Configured context changed" end
+			if row.skillCoverageChanged then parts[#parts+1]="Skill coverage changed" end
+			if row.diagnostic then parts[#parts+1]=row.diagnostic end
+			local reason=table.concat(parts," | ")
+			if DrawStringWidth(12,"VAR",reason)>width-12 then
+				while #reason>0 and DrawStringWidth(12,"VAR",reason.."...")>width-12 do reason=reason:sub(1,-2) end
+				reason=reason.."..."
+			end
+			DrawString(x+8,yy+28,"LEFT",12,"VAR","^8"..reason)
+		end
 	end
 end
 function AIOptimiserTabClass:DrawReference(x,y,width)

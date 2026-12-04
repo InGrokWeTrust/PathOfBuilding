@@ -155,7 +155,8 @@ local function run()
 	end
 	trade:RunAIBuildAssessment(build,{id="reference-probe",expectedLevel=meta.level},report,
 		passed==total and capture or nil)
-	local stats=assert(report.baseline)
+	if not report.baseline then phase="assessment_no_baseline";error("native baseline unavailable") end
+	local stats=report.baseline
 	assert(stats.AIAssessmentPreservation==7 and stats.AIAssessmentReferenceMet==1)
 	local keys={"CombinedDPS","TotalEHP","PhysicalMaximumHitTaken","ChaosMaximumHitTaken",
 		"Life","LifeUnreserved","Mana","ManaUnreserved","AIAssessmentPreservation","AIAssessmentReferenceMet",
@@ -166,10 +167,14 @@ local function run()
 	local metrics={}
 	for _,key in ipairs(keys) do
 		local v=stats[key]
-		assert(type(v)=="number" and v==v and math.abs(v)<math.huge)
+		if type(v)~="number" or v~=v or math.abs(v)>=math.huge then
+			phase="assessment_missing_metrics";error("native metric unavailable")
+		end
 		metrics[key]=v
 	end
-	assert(metrics.CombinedDPS>0 and metrics.TotalEHP>0)
+	if metrics.CombinedDPS<=0 or metrics.TotalEHP<=0 then
+		phase="assessment_nonpositive";error("nonpositive native performance")
+	end
 	-- Capture native assumptions independently; a missing context cannot
 	-- invalidate otherwise valid diagnostics or turn them into targets.
 	local context=report.referenceContext or {version=1,status="unavailable"}
