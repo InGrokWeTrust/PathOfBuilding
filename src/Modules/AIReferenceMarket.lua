@@ -36,7 +36,7 @@ local function scope(target,context)
         and positive(target.minimumDPS) and positive(target.minimumEHP)
         and clean(target.treeVersion,32))
     fields(context,"league realm patch")
-    assert(clean(context.league,80) and realms[context.realm] and type(context.patch)=="string"
+    assert(clean(context.league,80) and context.league==context.league:match("^%s*(.-)%s*$") and realms[context.realm] and type(context.patch)=="string"
         and context.patch:match("^3%.%d+%.%d+[%a]?$") and #context.patch<=16)
     return {sourceCommit=target.sourceCommit,inputSHA256=target.inputSHA256,
         referenceInputSHA256=target.referenceInputSHA256 or target.inputSHA256,
@@ -129,7 +129,7 @@ local exchangeIds={chaos="Metadata/Items/Currency/CurrencyRerollRare",
     mirror="Metadata/Items/Currency/CurrencyDuplicate"}
 function M.exchangeRate(context,hour,response,from)
     fields(context,"league realm patch")
-    assert(clean(context.league,80) and realms[context.realm] and type(context.patch)=="string"
+    assert(clean(context.league,80) and context.league==context.league:match("^%s*(.-)%s*$") and realms[context.realm] and type(context.patch)=="string"
         and context.patch:match("^3%.%d+%.%d+[%a]?$") and #context.patch<=16)
     assert(currency[from] and from~="chaos" and integer(hour,1,1e12) and hour%3600==0
         and type(response)=="table" and response.next_change_id==hour+3600)
@@ -201,6 +201,7 @@ local function analyse(plan,inv,sc,batch,providers,now)
         local row={slot=p.slot,itemId=p.itemId,classification=p.primary.classification,
             requirements=p.primary.requirements,partners=p.partners,comparable=p.primary.comparable,
             functionalRank=p.investigationRank,
+            descriptor=inv[p.slot].descriptor,acquisition="exact_comparable_required",
             sampleCount=n,reportedCount=s.count,stale=s.stale,mismatch=s.mismatch,noRate=s.noRate,
             status=n>=3 and "listing_estimate" or n>0 and "insufficient_sample" or "unknown",
             recommendationEligible=0,needsNativeRetest=true}
@@ -265,19 +266,69 @@ local function analyse(plan,inv,sc,batch,providers,now)
     out.ranking=#out.investigation>0 and "lower_observed_asking_band_descending" or "unavailable"
     return out
 end
--- Production entry is local-only. providers is a code-side allowlist, never a
--- receipt property; current UI deliberately supplies no adapter or permission.
--- This is not a substitute for independent retrieval/provenance verification.
-function M.plan(run,snapshot,context,batch,providers,now)
+-- All entry points use the same exact approved snapshot and complete native
+-- contribution plan. No market scope is needed to discover local equipment.
+local function referenceInventory(run,snapshot)
     assert(run.state=="complete" and type(snapshot)=="table" and type(snapshot.raw)=="string"
         and #snapshot.raw<=2097152 and hash(snapshot.raw)==run.target.inputSHA256)
-    local sc=scope(run.target,context)
+    assert(run.target.mode=="configured" and run.target.uptime=="unverified")
     local functional=require("Modules.AIReferenceCompensation").plan(run)
     local xml,err=common.xml.ParseXML(snapshot.raw)
     assert(not err and type(xml)=="table" and xml[1].elem=="PathOfBuilding")
     assert(snapshot.meta and integer(snapshot.meta.itemSet,1,1000000))
-    local inv=inventory(xml[1],snapshot.meta.itemSet,functional)
-    return analyse(functional,inv,sc,batch,providers or {},now)
+    return functional,inventory(xml[1],snapshot.meta.itemSet,functional)
+end
+local function sourcePlan(out,sc)
+    out.sourcePlan={scopeSelected=sc~=nil,
+        currency={source="ggg_currency_exchange",status="local_adapter_not_connected",
+            kind="historical_volume_ratio",authorizationRequired=true},
+        equipment={status="permitted_provider_required",authorizationRequired=true,
+            automaticSearch=false},requests={}}
+    for _,row in ipairs(out.rows) do
+        local d=row.descriptor
+        out.sourcePlan.requests[#out.sourcePlan.requests+1]={slot=row.slot,itemId=row.itemId,
+            fingerprint=d.fingerprint,base=d.base,rarity=d.rarity,name=d.name,
+            match="exact_comparable_required",functionalRank=row.functionalRank,
+            classification=row.classification,partners=row.partners,networkEligible=false}
+    end
+    table.sort(out.sourcePlan.requests,function(a,b)return a.functionalRank<b.functionalRank end)
+    return out
+end
+function M.inspect(run,snapshot,now)
+    local functional,inv=referenceInventory(run,snapshot)
+    return sourcePlan(analyse(functional,inv,nil,nil,{},now),nil)
+end
+-- Production entry is local-only. providers is a code-side allowlist, never a
+-- receipt property. This is not independent retrieval/provenance verification.
+function M.plan(run,snapshot,context,batch,providers,now)
+    local sc=scope(run.target,context)
+    local functional,inv=referenceInventory(run,snapshot)
+    return sourcePlan(analyse(functional,inv,sc,batch,providers or {},now),sc)
+end
+-- Narrow contract for the future trusted local currency adapter. An arbitrary
+-- imported JSON or mailbox receipt must never be routed here as proof of access.
+-- No listing evidence is accepted and no item becomes priced by a rate alone.
+function M.currencyPlan(run,snapshot,context,receipt,now)
+    local sc=scope(run.target,context)
+    fields(receipt,"version scope hour source status rates")
+    assert(receipt.version==1 and receipt.source=="ggg_currency_exchange")
+    sameScope(sc,receipt.scope)
+    assert(integer(now,1,1e12) and integer(receipt.hour,3600,now)
+        and receipt.hour%3600==0 and receipt.hour+3600<=now
+        and now-(receipt.hour+3600)<=10800)
+    local statuses={observed=true,no_matching_market=true,end_of_stream=true,
+        rate_limited=true,source_unavailable=true,invalid_response=true,hour_limit=true}
+    assert(statuses[receipt.status]);array(receipt.rates,2)
+    assert((receipt.status=="observed" and #receipt.rates>0) or
+        (receipt.status~="observed" and #receipt.rates==0))
+    for _,r in ipairs(receipt.rates) do
+        assert(type(r)=="table" and r.observedAt==receipt.hour+3600)
+    end
+    local out=M.plan(run,snapshot,context,{version=1,scope=sc,listings={},rates=receipt.rates},
+        {ggg_currency_exchange="exchange"},now)
+    out.sourcePlan.currency.status=receipt.status
+    out.sourcePlan.currency.hour=receipt.hour
+    return out
 end
 function M.fixture()
     local n=0;local function check(v) assert(v,"market fixture "..(n+1));n=n+1 end
@@ -371,7 +422,27 @@ function M.fixture()
     check(native.scope.inputSHA256==hash(nativeRaw) and native.recommendationEligible==0)
     snapshot.meta.itemSet=2;check(not pcall(M.plan,nativeRun,snapshot,context,nil,nil,now));snapshot.meta.itemSet=1
     snapshot.raw=nativeRaw.." ";check(not pcall(M.plan,nativeRun,snapshot,context,nil,nil,now));snapshot.raw=nativeRaw
-    nativeTarget.mode="sustained";check(not pcall(M.plan,nativeRun,snapshot,context,nil,nil,now))
+    nativeTarget.mode="sustained";check(not pcall(M.plan,nativeRun,snapshot,context,nil,nil,now));nativeTarget.mode="configured"
+    local discovery=M.inspect(nativeRun,snapshot,now)
+    check(discovery.scope==nil and not discovery.sourcePlan.scopeSelected and discovery.unpriced==1)
+    local req=discovery.sourcePlan.requests[1]
+    check(req.slot=="Ring 1" and req.itemId==1 and req.base=="Ring" and req.rarity=="RARE"
+        and req.fingerprint==d.fingerprint and req.name==nil and req.functionalRank==1)
+    check(req.networkEligible==false and discovery.sourcePlan.equipment.status=="permitted_provider_required"
+        and discovery.sourcePlan.currency.authorizationRequired)
+    check(native.sourcePlan.scopeSelected and native.sourcePlan.requests[1].fingerprint==req.fingerprint)
+    local receipt={version=1,scope=native.scope,hour=now-3600,source="ggg_currency_exchange",
+        status="observed",rates={rate}}
+    local currencyPlan=M.currencyPlan(nativeRun,snapshot,context,receipt,now)
+    check(currencyPlan.rateEvidence.divine.value==200 and currencyPlan.sourcePlan.currency.status=="observed")
+    check(currencyPlan.priced==0 and currencyPlan.partialTotal==nil and currencyPlan.marketConfirmed==0
+        and currencyPlan.recommendationEligible==0)
+    receipt.hour=now-7200;check(not pcall(M.currencyPlan,nativeRun,snapshot,context,receipt,now));receipt.hour=now-3600
+    receipt.listings={};check(not pcall(M.currencyPlan,nativeRun,snapshot,context,receipt,now));receipt.listings=nil
+    receipt.status="end_of_stream";check(not pcall(M.currencyPlan,nativeRun,snapshot,context,receipt,now))
+    receipt.rates={};check(M.currencyPlan(nativeRun,snapshot,context,receipt,now).sourcePlan.currency.status=="end_of_stream")
+    receipt.scope={};check(not pcall(M.currencyPlan,nativeRun,snapshot,context,receipt,now));receipt.scope=native.scope
+    receipt.hour=now-18000;check(not pcall(M.currencyPlan,nativeRun,snapshot,context,receipt,now))
     return n,n
 end
 return M

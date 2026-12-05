@@ -290,6 +290,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	local iok2,ip2,it2=pcall(contribution.replacementFixture)
 	local pok,pfp,pft=pcall(require("Modules.AIReferenceCompensation").fixture)
 	self.referenceCompensationFixture={ok=pok and pfp==25 and pft==25}
+	local mok,mfp,mft=pcall(require("Modules.AIReferenceMarket").fixture)
+	self.referenceMarketFixture={ok=mok and mfp==54 and mft==54}
 	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23
 		and rok2 and rp2==14 and rt2==14 and iok2 and ip2==12 and it2==12}
 	self.controls.reference_contribution=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
@@ -299,10 +301,13 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			and self:GetReferenceView().targets=="approved"
 	end
 	self.controls.reference_details=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
-		{640,185,170,26},"Reference details",function() self.referenceContributionPage=false;self.referenceCompensationPage=false end)
+		{640,185,170,26},"Reference details",function() self.referenceContributionPage=false;self.referenceCompensationPage=false;self.referenceMarketPage=false end)
 	self.controls.reference_plan=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
-		{620,149,190,26},function() return self.referenceCompensationPage and "Experiments" or "Compensation plan" end,
-		function() self.referenceCompensationPage=not self.referenceCompensationPage end)
+		{620,149,190,26},function() return (self.referenceCompensationPage or self.referenceMarketPage) and "Experiments" or "Compensation plan" end,
+		function()
+			if self.referenceMarketPage then self.referenceMarketPage=false;self.referenceCompensationPage=false
+			else self.referenceCompensationPage=not self.referenceCompensationPage end
+		end)
 	self.controls.reference_plan.enabled=function()
 		return self.referenceCompensationFixture.ok and self.referenceContribution and self.referenceContribution.state=="complete"
 	end
@@ -310,6 +315,12 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		{820,185,170,26},"Price estimates",function() self:ReferencePriceEstimates() end)
 	self.controls.reference_prices.enabled=function()
 		return self.referenceCompensationFixture.ok and self.referenceContribution and self.referenceContribution.state=="complete"
+	end
+	self.controls.reference_market=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{820,185,170,26},function() return self.referenceMarketPage and "Market scope" or "Market intelligence" end,
+		function() if self.referenceMarketPage then self:ReferenceMarketScope() else self:OpenReferenceMarket() end end)
+	self.controls.reference_market.enabled=function()
+		return self.referenceMarketFixture.ok and self.referenceContribution and self.referenceContribution.state=="complete"
 	end
 	local copy=require("Modules.AIRecoveryCopy")
 	local copyOK,cp,cn=pcall(copy.fixture)
@@ -372,7 +383,11 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			local budget=tonumber(raw)
 			local league=self.controls.settings_replication_league.buf:match("^%s*(.-)%s*$")
 			if (raw=="" or integer(budget,1,999999999)) and #league<=80 and not league:find("[%c%^]") then
+				local oldLeague=self.replicationPreferences and self.replicationPreferences.league
 				self.replicationPreferences={maxChaos=budget,league=league~="" and league or nil}
+				if oldLeague~=self.replicationPreferences.league and self.referenceContribution then
+					local run=self.referenceContribution;run.marketContext=nil;run.marketView=nil
+				end
 				self.replicationPreferenceStatus="Replication preferences applied (session only)."
 			else self.replicationPreferenceStatus="Invalid replication preferences." end
 		end)
@@ -1174,7 +1189,7 @@ local function referenceLoadState(view,draft,imported,notice)
 	return draft~="" and "selected" or "empty"
 end
 function AIOptimiserTabClass:RevokeReferenceTargets()
-	self.referenceContribution=nil;self.referenceContributionPage=false;self.referenceCompensationPage=false
+	self.referenceContribution=nil;self.referenceContributionPage=false;self.referenceCompensationPage=false;self.referenceMarketPage=false
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 	if trade then trade:AIRevokeReferenceTargets(true) end
 end
@@ -1188,7 +1203,7 @@ function AIOptimiserTabClass:ApproveReferenceTargets()
 	end
 end
 function AIOptimiserTabClass:ReferenceAction(action)
-	self.referenceContribution=nil;self.referenceContributionPage=false;self.referenceCompensationPage=false
+	self.referenceContribution=nil;self.referenceContributionPage=false;self.referenceCompensationPage=false;self.referenceMarketPage=false
 	if not self.referenceFixture.ok and action~="clear" then return end
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 	if not trade then
@@ -1244,7 +1259,7 @@ function AIOptimiserTabClass:ReferenceContributionContext()
 	return t,snapshot,metrics
 end
 function AIOptimiserTabClass:OpenReferenceContribution()
-	self.referenceContributionPage=true;self.referenceCompensationPage=false
+	self.referenceContributionPage=true;self.referenceCompensationPage=false;self.referenceMarketPage=false
 	if not self.referenceContributionFixture.ok then return end
 	local ok,target,snapshot,metrics=pcall(self.ReferenceContributionContext,self)
 	if not ok or not target then self.referenceContribution=nil;return end
@@ -1252,6 +1267,87 @@ function AIOptimiserTabClass:OpenReferenceContribution()
 	if prior and prior.target==target and prior.state~="blocked" then return end
 	local made,run=pcall(require("Modules.AIReferenceContribution").start,snapshot,target,metrics,liveTargetVersion,treeVersions,require("Modules.AIReferenceReplacement").nativeControl)
 	self.referenceContribution=made and run or nil
+end
+-- Discover acquisition requirements from the approved exact snapshot. The
+-- public currency adapter is deliberately not invoked by this UI increment.
+function AIOptimiserTabClass:OpenReferenceMarket()
+	local run=self.referenceContribution
+	if not self.referenceMarketFixture.ok or not run or run.state~="complete" then return end
+	local ok,t,snapshot=pcall(self.ReferenceContributionContext,self)
+	if not ok or t~=run.target then return end
+	local market=require("Modules.AIReferenceMarket")
+	local league=self.replicationPreferences and self.replicationPreferences.league
+	local context=run.marketContext
+	if context and context.league~=league then context=nil;run.marketContext=nil end
+	local valid,result
+	if context then valid,result=pcall(market.plan,run,snapshot,context,nil,nil,os.time())
+	else valid,result=pcall(market.inspect,run,snapshot,os.time()) end
+	run.marketView=valid and result or nil
+	self.referenceCompensationPage=false;self.referenceMarketPage=true
+end
+function AIOptimiserTabClass:ReferenceMarketScope()
+	local run=self.referenceContribution
+	if not run or run.state~="complete" or not self.referenceMarketFixture.ok then return end
+	local league=self.replicationPreferences and self.replicationPreferences.league
+	if not league or league=="" then run.marketNotice="Select the replication league in Settings first.";return end
+	local controls={}
+	local previous=run.marketContext
+	local notice="Planning scope only; this does not authorise a network request."
+	controls.league=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,18,0,16},"Replication league: "..league)
+	controls.realmLabel=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,48,0,16},"Realm (pc, xbox or sony)")
+	controls.realm=new("EditControl"):EditControl({"TOPLEFT",nil,"TOPLEFT"},{260,44,170,workspaceFieldHeight},previous and previous.realm or "pc",nil,"%c",8)
+	controls.patchLabel=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,80,0,16},"Market patch (3.x.y; not verified)")
+	controls.patch=new("EditControl"):EditControl({"TOPLEFT",nil,"TOPLEFT"},{260,76,170,workspaceFieldHeight},previous and previous.patch or "",nil,"%c",16)
+	controls.notice=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,118,0,16},function() return notice end)
+	controls.apply=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{20,151,160,26},"Apply market scope",function()
+		local ok,t,snapshot=pcall(self.ReferenceContributionContext,self)
+		if not ok or t~=run.target or self.referenceContribution~=run
+			or not self.replicationPreferences or self.replicationPreferences.league~=league then
+			notice="Reference or league changed; reopen this panel.";return
+		end
+		local context={league=league,realm=controls.realm.buf,patch=controls.patch.buf}
+		local valid,view=pcall(require("Modules.AIReferenceMarket").plan,run,snapshot,context,nil,nil,os.time())
+		if not valid then notice="Invalid market scope; no changes applied.";return end
+		run.marketContext=context;run.marketView=view;run.marketNotice="Market scope selected; retrieval not authorised."
+		main:ClosePopup()
+	end)
+	controls.cancel=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{190,151,120,26},"Cancel",function() main:ClosePopup() end)
+	main:OpenPopup(660,200,"Reference market scope",controls,nil,nil,"cancel")
+end
+function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
+	if not run or run.state~="complete" or not self.referenceMarketFixture.ok then
+		drawWrapped(x,y+108,width,"Market analysis unavailable; complete approved native experiments.");return
+	end
+	local league=self.replicationPreferences and self.replicationPreferences.league
+	local view=run.marketView
+	if not view then
+		if run.marketNotice then drawWrapped(x,y+166,width,run.marketNotice) end
+		drawWrapped(x,y+108,width,"Market inventory unavailable; reopen Equipment analysis and Market intelligence.");return
+	end
+	local source=view.sourcePlan
+	local scope=view.scope
+	drawWrapped(x,y+108,width,"Reference acquisition plan: exact equipment comparables and native functional obligations. No live queries or estimates.")
+	drawRow(x,y+166,width,"Market scope",scope and scope.league==league and (scope.league.." / "..scope.realm.." / "..scope.patch) or "Not selected")
+	drawRow(x,y+186,width,"Equipment planned / priced",number(#source.requests).." / "..number(view.priced).." | ordinary slots only")
+	drawRow(x,y+206,width,"Equipment evidence","Permitted provider required")
+	drawRow(x,y+226,width,"Currency evidence","Historical adapter prepared; not connected")
+	drawRow(x,y+246,width,"Economic ranking","Unavailable; no observed item prices")
+	if run.marketNotice then drawWrapped(x,y+266,width,run.marketNotice) end
+	for i,r in ipairs(source.requests) do
+		local yy=y+294+(i-1)*28
+		if yy>self.y+self.height-36 then break end
+		local name=r.name or r.base
+		local partners={};for p in pairs(r.partners) do partners[#partners+1]=p end;table.sort(partners)
+		local text=r.rarity.." | "..name
+		if #partners>0 then text=text.." | jointly with "..table.concat(partners,", ") end
+		local function bound(s)
+			if DrawStringWidth(12,"VAR",s)<=width-12 then return s end
+			while #s>0 and DrawStringWidth(12,"VAR",s.."...")>width-12 do s=s:sub(1,-2) end
+			return s.."..."
+		end
+		drawRow(x,yy,width,number(r.functionalRank)..". "..r.slot,r.classification:gsub("_"," ").." | unknown")
+		DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..bound(text))
+	end
 end
 function AIOptimiserTabClass:ReferencePriceEstimates()
 	local run=self.referenceContribution
@@ -1334,6 +1430,7 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 			if not advanced then run.state="blocked" end
 		end
 	end
+	if self.referenceMarketPage then self:DrawReferenceMarket(x,y,width,run);return end
 	if self.referenceCompensationPage then self:DrawReferenceCompensation(x,y,width,run);return end
 	drawWrapped(x,y+108,width,"Equipment contribution: removals and same-base weapon controls. No build changes, offers or recommendations.")
 	if not run then
@@ -1937,6 +2034,10 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	end
 	self.controls.reference_prices.shown=function()
 		return wide and self.panelId=="reference" and self.width>=1004 and self.referenceContributionPage and self.referenceCompensationPage
+	end
+	self.controls.reference_market.shown=function()
+		return wide and self.panelId=="reference" and self.width>=1004 and self.referenceContributionPage and not self.referenceCompensationPage
+			and self.referenceContribution and self.referenceContribution.state=="complete" and self.referenceMarketFixture.ok
 	end
 	self.controls.reference_details.shown=function() return wide and self.panelId=="reference" and self.width>=824 and self.referenceContributionPage end
 	self:ProcessControlsInput(inputEvents,viewPort)
