@@ -245,7 +245,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.referenceFixture={passed=rok and rp or 0,total=27,ok=rok and rp==27 and rn==27}
 	local pok,pp,pn=pcall(require("Modules.AIReferencePersistence").fixture)
 	local cok4,cp4,ct4=pcall(require("Modules.AIReferenceChannel").cacheFixture)
-	self.referencePersistenceFixture={ok=pok and pp==15 and pn==15 and cok4 and cp4==8 and ct4==8}
+	local aok4,ap4,at4=pcall(require("Modules.AIReferencePersistence").approvalFixture)
+	self.referencePersistenceFixture={ok=pok and pp==15 and pn==15 and cok4 and cp4==8 and ct4==8 and aok4 and ap4==15 and at4==15}
 	self.controls.reference_path=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
 		{196,152,300,workspaceFieldHeight},"",nil,"%c",4096,function() self:RevokeReferenceTargets() end)
 	local browser=require("Modules.AIReferenceBrowser")
@@ -1201,7 +1202,8 @@ local function referenceLoadState(view,draft,imported,notice)
 	return draft~="" and "selected" or "empty"
 end
 function AIOptimiserTabClass:RevokeReferenceTargets()
-	self.referenceRestorePreview=nil
+	self.referenceRestorePreview=nil;self.referenceRestoreApproval=nil
+	if not self.referenceRestoringPath then pcall(require("Modules.AIReferencePersistence").clear) end
 	self.referenceContribution=nil;self.referenceContributionPage=false;self.referenceCompensationPage=false;self.referenceMarketPage=false
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 	if trade then trade:AIRevokeReferenceTargets(true) end
@@ -1214,14 +1216,19 @@ function AIOptimiserTabClass:ApproveReferenceTargets()
 		local ok,why=pcall(trade.AIApproveReferenceTargets,trade,self.build,self.controls.reference_path.buf)
 		if not ok then self:RevokeReferenceTargets()
 		elseif why=="approved" and self.referencePersistenceFixture.ok and trade.aiReplicationReference then
-			local saved,res=pcall(require("Modules.AIReferencePersistence").save,trade.aiReplicationReference,trade.aiReplicationNormalisationState=="ready")
-			self.referencePersistenceNotice=saved and res and "Reference selection remembered; approval is session-only." or "Reference selection could not be remembered."
+			local persistence=require("Modules.AIReferencePersistence")
+			local aok,approval=pcall(persistence.approval,trade.aiReplicationTargets,os.getenv("POB_AI_REFERENCE_ENGINE"),os.getenv("POB_AI_REFERENCE_COMMIT"))
+			local saved,res=pcall(persistence.save,trade.aiReplicationReference,trade.aiReplicationNormalisationState=="ready",aok and approval or nil)
+			self.referenceRestoreApproval=nil
+			self.referencePersistenceNotice=saved and res and approval and "Explicit approval remembered for this engine and exact target."
+				or "Approval is session-only; durable identity unavailable."
 		end
 	end
 end
 function AIOptimiserTabClass:ReferenceAction(action)
-	self.referenceRestorePreview=nil
+	self.referenceRestorePreview=nil;self.referenceRestoreApproval=nil
 	self.referenceRestoreAttempted=true
+	if action=="capture" and not self.referenceRestoreExpected then pcall(require("Modules.AIReferencePersistence").clear) end
 	if action=="clear" then
 		self.referenceRestoreExpected=nil;self.referenceRestorePreview=nil
 		local ok,res=pcall(require("Modules.AIReferencePersistence").clear)
@@ -1256,7 +1263,7 @@ function AIOptimiserTabClass:ReferenceAction(action)
 				end
 				self.referenceImportedPath=self.controls.reference_path.buf
 				if self.referencePersistenceFixture.ok then
-					local saved,res=pcall(persistence.save,trade.aiReplicationReference,expected and expected.preview or false)
+					local saved,res=pcall(persistence.save,trade.aiReplicationReference,expected and expected.preview or false,expected and expected.approval or nil)
 					self.referencePersistenceNotice=saved and res and "Reference selection remembered locally." or "Reference selection could not be remembered."
 				end
 				pcall(trade.AIStartReferenceCalculation,trade,self.build)
@@ -1270,7 +1277,7 @@ function AIOptimiserTabClass:ReferenceAction(action)
 	end
 end
 -- Restore only the previously imported exact file, through the ordinary guards.
--- No target approval, build application or market authorisation is restored.
+-- A previously explicit approval may be restored only after exact cached evidence and the ordinary guarded target validation.
 function AIOptimiserTabClass:RestoreRememberedReference()
 	if self.referenceRestoreAttempted or not self.referencePersistenceFixture.ok then return end
 	if self.controls.reference_path.buf~="" then self.referenceRestoreAttempted=true;return end
@@ -1286,11 +1293,16 @@ function AIOptimiserTabClass:RestoreRememberedReference()
 		self.referencePersistenceNotice="Remembered reference unavailable or changed; import explicitly."
 		return
 	end
+	self.referenceRestoringPath=true
 	self.controls.reference_path:SetText(saved.path)
+	self.referenceRestoringPath=nil
 	self.referenceRestoreExpected=saved
 	self:ReferenceAction("capture")
 	self.referenceRestoreExpected=nil
-	if self.referenceImportedPath==saved.path then self.referenceRestorePreview=saved.preview end
+	if self.referenceImportedPath==saved.path then
+		self.referenceRestorePreview=saved.preview
+		if saved.approval then self.referenceRestoreApproval=saved end
+	end
 end
 function AIOptimiserTabClass:RestoreReferencePreview(view)
 	if not self.referenceRestorePreview then return end
@@ -1303,6 +1315,36 @@ function AIOptimiserTabClass:RestoreReferencePreview(view)
 		local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 		if trade then pcall(trade.AIStartReferenceNormalisation,trade,self.build,self.referenceImportedPath) end
 	end
+end
+function AIOptimiserTabClass:RestoreReferenceApproval(view)
+	local remembered=self.referenceRestoreApproval
+	if not remembered then return end
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	if not trade or self.build.buildFlag or trade.aiBridgeBusy
+		or (trade.tradeQueryGenerator and trade.tradeQueryGenerator.calcContext and trade.tradeQueryGenerator.calcContext.co) then return end
+	local terminal=view.state~="verified" or self.referenceImportedPath~=self.controls.reference_path.buf
+		or remembered.approval.engine~=os.getenv("POB_AI_REFERENCE_ENGINE")
+		or (view.probeState~="calculating" and view.probeState~="calculated")
+	if not terminal and view.probeState~="calculated" then return end
+	if not terminal and remembered.preview then
+		local n=view.normalisation
+		if self.referenceRestorePreview or (n and (n.state=="not_started" or n.state=="calculating")) then return end
+		terminal=not n or n.state~="ready"
+	end
+	self.referenceRestoreApproval=nil
+	if not terminal and view.targets=="ready" and self.referenceTargetFixture.ok then
+		local ok,status=pcall(trade.AIApproveReferenceTargets,trade,self.build,self.referenceImportedPath,remembered)
+		if ok and status=="approved" then
+			self.referencePersistenceNotice="Previous explicit target approval restored; exact evidence verified."
+			self.referenceApprovalRestored=true
+			return
+		end
+	end
+	self.referenceApprovalRestored=nil
+	if trade.aiReplicationReference and trade.aiReplicationReferenceState=="verified" then
+		pcall(require("Modules.AIReferencePersistence").save,trade.aiReplicationReference,remembered.preview)
+	else pcall(require("Modules.AIReferencePersistence").clear) end
+	self.referencePersistenceNotice="Saved approval no longer valid; verify and Set targets."
 end
 -- Read-only reference analysis: never pass a live build to the calculator.
 -- All native work goes through the same private session channel as import.
@@ -1580,11 +1622,11 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 		drawWrapped(x,y+166,width,"Analysis unavailable. Confirm approved targets and equipment-analysis self-checks.")
 		return
 	end
-	local measured=0
-	for _,row in ipairs(run.results) do if row.dps then measured=measured+1 end end
+	local measured,cached=0,0
+	for _,row in ipairs(run.results) do if row.dps then measured=measured+1;if row.cached then cached=cached+1 end end end
 	local priced=run.costPriority.known
-	drawRow(x,y+166,width,"Native experiments",number(#run.results).."/"..number(#run.candidates).." | "..run.state)
-	drawRow(x,y+186,width,"Measured / saved price hints",number(measured).." / "..number(priced).." (market unverified)")
+	drawRow(x,y+166,width,"Native experiments",number(#run.results).."/"..number(#run.candidates).." | "..(run.state=="calculating" and "Checking cache / native" or run.state))
+	drawRow(x,y+186,width,"Cached / fresh measured / unmeasured",number(cached).." / "..number(measured-cached).." / "..number(#run.results-measured))
 	drawRow(x,y+206,width,"Approved minimum DPS / EHP",string.format("%.2f / %.2f",run.target.minimumDPS,run.target.minimumEHP))
 	drawRow(x,y+226,width,"Weapon controls / skipped",number(run.controls).." / "..number(run.controlSkipped).." | diagnostic only")
 	local costOrder={}
@@ -1599,8 +1641,8 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 		local yy=y+272+(i-1)*42
 		if yy>self.y+self.height-50 then break end
 		local row=run.results[i]
-		local detail=row and row.status or (i==run.index and run.state=="calculating" and "Calculating" or "Pending")
-		if row and row.dps then detail=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",row.dpsPct,row.ehpPct,row.status) end
+		local detail=row and row.status or (i==run.index and run.state=="calculating" and "Checking cache / native" or "Pending")
+		if row and row.dps then detail=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",row.dpsPct,row.ehpPct,row.status)..(row.cached and " | Cached" or " | Native") end
 		drawRow(x,yy,width,candidate.slot..(candidate.replacementId and " (base control)" or ""),detail)
 		local f={}
 		for _,entry in ipairs(candidate.functions) do f[#f+1]=(names[entry.kind] or entry.kind).." ("..number(entry.count)..")" end
@@ -1638,8 +1680,9 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	self:RestoreRememberedReference()
 	local v=self:GetReferenceView()
 	self:RestoreReferencePreview(v)
+	self:RestoreReferenceApproval(v)
 	local f=self.referenceFixture
-	drawWrapped(x,y,width,"Reference selection remembered locally; cached calculations revalidated. Set targets explicitly.")
+	drawWrapped(x,y,width,"Reference and explicit approval restored only when exact cached evidence and engine match.")
 	local messages={not_captured="No reference captured.",captured="Reference captured (session only).",
 		verified="Reference bytes matched at last check.",changed="Reference changed; import again.",
 		active_build="Select a separate reference file, not the active build.",path="Use an absolute local XML path.",
@@ -1682,16 +1725,16 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	DrawString(x+10,y+137,"LEFT",16,"VAR","^7"..fitted)
 	local detail
 	if loaded then
-		detail=state=="verified" and (v.probeDiagnostic=="cached_native_evidence" and "Exact cached native evidence reused; approval required." or (self.referencePersistenceNotice or "Automatically verified at import.")) or "Reference captured in this session; not the active build."
+		detail=state=="verified" and (v.probeDiagnostic=="cached_native_evidence" and "Exact cached native evidence reused." or (self.referencePersistenceNotice or "Automatically verified at import.")) or "Reference captured in this session; not the active build."
 	elseif state=="selected" then detail="Click Import XML to load the selected reference."
 	elseif state=="empty" then detail=self.referencePersistenceNotice or "Browse or enter an XML path to begin."
 	else detail=messages[v.state=="changed" and v.state or self.referenceNotice or v.state] or "Reference action unavailable." end
 	local n=v.normalisation
 	if loaded and n and n.state~="not_started" then
 		local stateText=n.state=="ready" and (v.targets=="approved" and "Approved configured correction." or "Validated; Set targets to approve.")
-			or n.state=="calculating" and "Comparing socket positions..."
+			or n.state=="calculating" and "Restoring / comparing socket positions..."
 			or ("Preview: "..tostring(n.state)..(n.diagnostic and (" / "..n.diagnostic) or ""))
-		if n.total then stateText=stateText.." "..number(n.completed).."/"..number(n.total).." checked, "..number(n.accepted).." pass." end
+		if n.total then stateText=stateText.." "..number(n.completed).."/"..number(n.total).." checked, "..number(n.cached or 0).." cached, "..number(n.accepted).." pass." end
 		if n.before and n.after then
 			stateText=stateText.." Socket "..number(n.position)..": "..n.before.." -> "..n.after
 		end
@@ -1713,7 +1756,7 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	drawRow(x,y+278,width,"Preservation (last action)",loaded and "7/7" or "Not established")
 	local calc=loaded and v.probeState or "not_started"
 	local metrics=loaded and calc=="calculated" and v.probeMetrics
-	local calcLabels={not_started="Awaiting import",calculating="Calculating (isolated)",calculated="Completed - diagnostic",
+	local calcLabels={not_started="Awaiting import",calculating="Checking cache / isolated native",calculated=v.probeDiagnostic=="cached_native_evidence" and "Restored from cache" or "Completed - native diagnostic",
 		busy="Previous job busy; re-import later",unavailable="Calculator unavailable; use PoB AI Quiet",
 		failed="Failed; re-import to retry",changed="Source changed; re-import",timeout="Timed out; restart if unresolved"}
 	drawRow(x,y+298,width,"Native calculation",calcLabels[calc] or "Unavailable")
@@ -1730,6 +1773,7 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 		or targetState=="context_required" and "Not established" or ("Blocked: "..tostring(targetState))
 	if n and n.state=="ready" and targetState=="ready" then status="Ready - approve corrected preview"
 	elseif n and n.state=="ready" and targetState=="approved" then status="Set (normalised; configured only)" end
+	if self.referenceApprovalRestored and targetState=="approved" then status="Restored previous explicit approval" end
 	if not self.referenceTargetFixture.ok then status="Target self-check failed" end
 	drawRow(x,y+378,width,"Targets ("..number(self.referenceTargetFixture.passed).."/12 checks)",status)
 	-- Explicit configured target approval is not a sustained-performance claim.

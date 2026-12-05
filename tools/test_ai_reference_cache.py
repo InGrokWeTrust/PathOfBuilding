@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from ai_reference_cache import CalculationCache, digest, encode, CACHE_DIR
+from ai_reference_cache import CalculationCache, digest, encode, CACHE_DIR, engine_identity, REVIEWED_EQUIVALENCE
 from ai_reference_probe import METRICS
 
 
@@ -143,6 +143,50 @@ class CacheTests(unittest.TestCase):
         self.assertNotIn("cacheEvidence",result)
         self.assertEqual(self.fresh.call_count,2)
 
+
+
+class EngineEquivalenceTests(unittest.TestCase):
+    def identity(self, commit, blobs, dirty=False):
+        required = {"manifest.xml": "1"*40, "tools/ai_reference_probe.py":"2"*40,
+                    "runtime/lua51.dll":"3"*40, "src/Modules/AIReferenceWorker.lua":"4"*40}
+        required.update(blobs)
+        listing = b"".join(("100644 blob "+sha+"\t"+path+"\0").encode("utf-8")
+                           for path,sha in sorted(required.items()))
+        def git(_checkout,*args):
+            if args[0]=="rev-parse":
+                return commit.encode()+b"\n"
+            if args[0]=="status":
+                return b" M src/modified.lua\n" if dirty else b""
+            if args[0]=="ls-tree":
+                return listing
+            raise AssertionError(args)
+        with patch("ai_reference_cache.git",side_effect=git):
+            return engine_identity(Path("."),commit)
+
+    def test_v12_v13_exact_reviewed_equivalence(self):
+        self.assertEqual(len(REVIEWED_EQUIVALENCE),4)
+        before,after={},{}
+        for path,mapping in REVIEWED_EQUIVALENCE.items():
+            self.assertEqual(len(mapping),1)
+            new,old=next(iter(mapping.items()))
+            self.assertNotEqual(old,new)
+            before[path]=old
+            after[path]=new
+        self.assertEqual(self.identity("a"*40,before),self.identity("b"*40,after))
+
+    def test_unknown_blob_is_not_aliased(self):
+        before={path:next(iter(mapping.values())) for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        changed=dict(before)
+        changed[next(iter(changed))]="f"*40
+        self.assertNotEqual(self.identity("a"*40,before),self.identity("b"*40,changed))
+
+    def test_native_data_changes_invalidate(self):
+        self.assertNotEqual(self.identity("a"*40,{"src/Data/fixture.lua":"a"*40}),
+                            self.identity("b"*40,{"src/Data/fixture.lua":"b"*40}))
+
+    def test_dirty_sources_rejected(self):
+        with self.assertRaises(ValueError):
+            self.identity("a"*40,{},dirty=True)
 
 if __name__=="__main__":
     unittest.main()

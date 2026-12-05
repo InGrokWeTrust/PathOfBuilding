@@ -6225,6 +6225,7 @@ function TradeQueryClass:AIReferenceNormalisationView(build)
 		elseif not result then state=failure or "unavailable"
 		else
 			search.completed=search.completed+1
+			if metrics.cacheEvidence then search.cached=(search.cached or 0)+1 end
 			search.results[search.index]={position=candidate.position,to=candidate.to,dps=metrics.dps,ehp=metrics.ehp,
 				status=result.target and "pass" or result.code}
 			if result.target then
@@ -6256,7 +6257,7 @@ function TradeQueryClass:AIReferenceNormalisationView(build)
 	self.aiReplicationNormalisationDiagnostic=diagnostic
 	self.aiReplicationNormalisationState=state
 end
-function TradeQueryClass:AIApproveReferenceTargets(build,path)
+function TradeQueryClass:AIApproveReferenceTargets(build,path,remembered)
 	self:AIRevokeReferenceTargets()
 	local saved=self.aiReplicationReference
 	if self.itemsTab.build~=build or not saved or path~=saved.path or self.aiReplicationReferenceState~="verified"
@@ -6284,6 +6285,22 @@ function TradeQueryClass:AIApproveReferenceTargets(build,path)
 			target,code=ref.configuredTargets(saved,current,self.aiReplicationProbeMetrics,os.getenv("POB_AI_REFERENCE_COMMIT"))
 		end
 		if not target then failure=code;return nil,99 end
+		if remembered~=nil then
+			local persistence=require("Modules.AIReferencePersistence")
+			local engine=os.getenv("POB_AI_REFERENCE_ENGINE")
+			local commit=os.getenv("POB_AI_REFERENCE_COMMIT")
+			local original=self.aiReplicationProbeMetrics
+			local search=self.aiReplicationNormalisationSearch
+			local cached=original and original.cacheEvidence and original.cacheEvidence.engine==engine
+			local normal=target.normalisation~=nil
+			if normal then cached=cached and search and search.complete and search.cached==#search.candidates
+				and self.aiReplicationNormalisationMetrics and self.aiReplicationNormalisationMetrics.cacheEvidence
+				and self.aiReplicationNormalisationMetrics.cacheEvidence.engine==engine end
+			if not cached or not persistence.matches(remembered,current) or remembered.preview~=normal
+				or not persistence.approvalMatches(remembered.approval,target,engine,commit) then
+				failure="ready";return nil,99
+			end
+		end
 		-- The inventory belongs to the exact candidate being explicitly approved,
 		-- not to the original preview or the active character. Diagnostic only.
 		local evidence=target.normalisation and self.aiReplicationNormalisationMetrics or self.aiReplicationProbeMetrics
@@ -6320,6 +6337,7 @@ function TradeQueryClass:AIGetReferenceView(build)
 		v.normalisation.total=#search.candidates
 		v.normalisation.completed=search.completed
 		v.normalisation.accepted=search.accepted
+		v.normalisation.cached=search.cached or 0
 		v.normalisation.results=copyTable(search.results)
 	end
 	if p then

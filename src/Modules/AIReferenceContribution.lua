@@ -322,6 +322,7 @@ function M.advance(run,channel)
     -- Never relay arbitrary error text or reinterpret technical failure as a
     -- mechanically invalid build.
     if type(diagnostic)~="string" or #diagnostic>160 or not diagnostic:match("^[%w_./ :%-]+$") then diagnostic=nil end
+    if result then result.cached=metrics.cacheEvidence~=nil end
     run.results[run.index]=result or {slot=candidate.slot,itemId=candidate.itemId,replacementId=candidate.replacementId,
         status=reason or "native_unavailable",diagnostic=diagnostic,
         cost=candidate.cost,functions=candidate.functions,recommendationEligible=0}
