@@ -243,6 +243,9 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	local reference=require("Modules.AIReferenceReplication")
 	local rok,rp,rn=pcall(reference.fixture)
 	self.referenceFixture={passed=rok and rp or 0,total=27,ok=rok and rp==27 and rn==27}
+	local pok,pp,pn=pcall(require("Modules.AIReferencePersistence").fixture)
+	local cok4,cp4,ct4=pcall(require("Modules.AIReferenceChannel").cacheFixture)
+	self.referencePersistenceFixture={ok=pok and pp==15 and pn==15 and cok4 and cp4==8 and ct4==8}
 	self.controls.reference_path=new("EditControl"):EditControl({"TOPLEFT",self,"TOPLEFT"},
 		{196,152,300,workspaceFieldHeight},"",nil,"%c",4096,function() self:RevokeReferenceTargets() end)
 	local browser=require("Modules.AIReferenceBrowser")
@@ -1198,6 +1201,7 @@ local function referenceLoadState(view,draft,imported,notice)
 	return draft~="" and "selected" or "empty"
 end
 function AIOptimiserTabClass:RevokeReferenceTargets()
+	self.referenceRestorePreview=nil
 	self.referenceContribution=nil;self.referenceContributionPage=false;self.referenceCompensationPage=false;self.referenceMarketPage=false
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 	if trade then trade:AIRevokeReferenceTargets(true) end
@@ -1208,10 +1212,21 @@ function AIOptimiserTabClass:ApproveReferenceTargets()
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
 	if trade then
 		local ok,why=pcall(trade.AIApproveReferenceTargets,trade,self.build,self.controls.reference_path.buf)
-		if not ok then self:RevokeReferenceTargets() end
+		if not ok then self:RevokeReferenceTargets()
+		elseif why=="approved" and self.referencePersistenceFixture.ok and trade.aiReplicationReference then
+			local saved,res=pcall(require("Modules.AIReferencePersistence").save,trade.aiReplicationReference,trade.aiReplicationNormalisationState=="ready")
+			self.referencePersistenceNotice=saved and res and "Reference selection remembered; approval is session-only." or "Reference selection could not be remembered."
+		end
 	end
 end
 function AIOptimiserTabClass:ReferenceAction(action)
+	self.referenceRestorePreview=nil
+	self.referenceRestoreAttempted=true
+	if action=="clear" then
+		self.referenceRestoreExpected=nil;self.referenceRestorePreview=nil
+		local ok,res=pcall(require("Modules.AIReferencePersistence").clear)
+		self.referencePersistenceNotice=ok and res and "Remembered reference cleared." or "Remembered reference could not be cleared."
+	end
 	self.referenceContribution=nil;self.referenceContributionPage=false;self.referenceCompensationPage=false;self.referenceMarketPage=false
 	if not self.referenceFixture.ok and action~="clear" then return end
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
@@ -1231,7 +1246,19 @@ function AIOptimiserTabClass:ReferenceAction(action)
 			local verified,why=pcall(trade.AIReferenceAction,trade,self.build,"verify",self.controls.reference_path.buf)
 			self.referenceNotice=verified and why or "unavailable"
 			if verified and why=="verified" then
+				local expected=self.referenceRestoreExpected
+				self.referenceRestoreExpected=nil
+				local persistence=require("Modules.AIReferencePersistence")
+				if expected and not persistence.matches(expected,trade.aiReplicationReference) then
+					self.referenceRestorePreview=nil
+					pcall(trade.AIReferenceAction,trade,self.build,"clear",self.controls.reference_path.buf)
+					self.referenceNotice="changed";return
+				end
 				self.referenceImportedPath=self.controls.reference_path.buf
+				if self.referencePersistenceFixture.ok then
+					local saved,res=pcall(persistence.save,trade.aiReplicationReference,expected and expected.preview or false)
+					self.referencePersistenceNotice=saved and res and "Reference selection remembered locally." or "Reference selection could not be remembered."
+				end
 				pcall(trade.AIStartReferenceCalculation,trade,self.build)
 			end
 		end
@@ -1240,6 +1267,41 @@ function AIOptimiserTabClass:ReferenceAction(action)
 	elseif action=="clear" then
 		self.referenceImportedPath=nil
 		self.controls.reference_path:SetText("")
+	end
+end
+-- Restore only the previously imported exact file, through the ordinary guards.
+-- No target approval, build application or market authorisation is restored.
+function AIOptimiserTabClass:RestoreRememberedReference()
+	if self.referenceRestoreAttempted or not self.referencePersistenceFixture.ok then return end
+	if self.controls.reference_path.buf~="" then self.referenceRestoreAttempted=true;return end
+	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+	if not trade or self.build.buildFlag or trade.aiBridgeBusy or not self.build.calcsTab or not self.build.calcsTab.mainOutput
+		or (trade.tradeQueryGenerator and trade.tradeQueryGenerator.calcContext and trade.tradeQueryGenerator.calcContext.co) then return end
+	self.referenceRestoreAttempted=true
+	local persistence=require("Modules.AIReferencePersistence")
+	local ok,saved=pcall(persistence.load)
+	if not ok or not saved then return end
+	local valid,snapshot=pcall(require("Modules.AIReferenceReplication").capture,saved.path,self.build.dbFileName,liveTargetVersion,treeVersions)
+	if not valid or not persistence.matches(saved,snapshot) then
+		self.referencePersistenceNotice="Remembered reference unavailable or changed; import explicitly."
+		return
+	end
+	self.controls.reference_path:SetText(saved.path)
+	self.referenceRestoreExpected=saved
+	self:ReferenceAction("capture")
+	self.referenceRestoreExpected=nil
+	if self.referenceImportedPath==saved.path then self.referenceRestorePreview=saved.preview end
+end
+function AIOptimiserTabClass:RestoreReferencePreview(view)
+	if not self.referenceRestorePreview then return end
+	if self.referenceImportedPath~=self.controls.reference_path.buf or view.state~="verified" then
+		self.referenceRestorePreview=nil;return
+	end
+	if view.probeState~="calculated" then return end
+	self.referenceRestorePreview=nil
+	if view.normalisation and view.normalisation.eligible and self.referenceNormalisationFixture.ok then
+		local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
+		if trade then pcall(trade.AIStartReferenceNormalisation,trade,self.build,self.referenceImportedPath) end
 	end
 end
 -- Read-only reference analysis: never pass a live build to the calculator.
@@ -1573,9 +1635,11 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 end
 function AIOptimiserTabClass:DrawReference(x,y,width)
 	if self.referenceContributionPage then self:DrawReferenceContribution(x,y,width);return end
+	self:RestoreRememberedReference()
 	local v=self:GetReferenceView()
+	self:RestoreReferencePreview(v)
 	local f=self.referenceFixture
-	drawWrapped(x,y,width,"Browse or enter a separate saved PoB XML file. Click Import XML to read it.")
+	drawWrapped(x,y,width,"Reference selection remembered locally; cached calculations revalidated. Set targets explicitly.")
 	local messages={not_captured="No reference captured.",captured="Reference captured (session only).",
 		verified="Reference bytes matched at last check.",changed="Reference changed; import again.",
 		active_build="Select a separate reference file, not the active build.",path="Use an absolute local XML path.",
@@ -1618,9 +1682,9 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	DrawString(x+10,y+137,"LEFT",16,"VAR","^7"..fitted)
 	local detail
 	if loaded then
-		detail=state=="verified" and "Automatically verified at import; session only." or "Reference captured in this session; not the active build."
+		detail=state=="verified" and (v.probeDiagnostic=="cached_native_evidence" and "Exact cached native evidence reused; approval required." or (self.referencePersistenceNotice or "Automatically verified at import.")) or "Reference captured in this session; not the active build."
 	elseif state=="selected" then detail="Click Import XML to load the selected reference."
-	elseif state=="empty" then detail="Browse or enter an XML path to begin."
+	elseif state=="empty" then detail=self.referencePersistenceNotice or "Browse or enter an XML path to begin."
 	else detail=messages[v.state=="changed" and v.state or self.referenceNotice or v.state] or "Reference action unavailable." end
 	local n=v.normalisation
 	if loaded and n and n.state~="not_started" then

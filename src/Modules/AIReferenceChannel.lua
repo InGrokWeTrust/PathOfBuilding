@@ -82,14 +82,36 @@ local function mechanics(value,stats)
 	elseif stats.AIGemResourceActivationMet==1 or stats.AIGemResourceStatus==1 then return nil end
 	return value
 end
+local function cacheEvidence(cached,engine)
+	if type(cached)~="table" or cached.version~=1 or not digest(engine,64)
+		or cached.engine~=engine or not digest(cached.producerCommit,40) then return false end
+	for k in pairs(cached) do if k~="version" and k~="engine" and k~="producerCommit" then return false end end
+	return true
+end
+function M.cacheFixture()
+	local n=0;local function check(v) assert(v,"cache evidence fixture "..(n+1));n=n+1 end
+	local engine=string.rep("a",64)
+	local c={version=1,engine=engine,producerCommit=string.rep("b",40)}
+	check(cacheEvidence(c,engine))
+	check(not cacheEvidence(c,nil))
+	check(not cacheEvidence(c,string.rep("c",64)))
+	check(not cacheEvidence(true,engine))
+	c.producerCommit="bad";check(not cacheEvidence(c,engine));c.producerCommit=string.rep("b",40)
+	c.version=2;check(not cacheEvidence(c,engine));c.version=1
+	c.approved=true;check(not cacheEvidence(c,engine));c.approved=nil
+	check(cacheEvidence(c,engine))
+	return n,n
+end
 function M.validate(value,job)
 	if type(value)~="table" or value.version~=1 or value.job~=job.id or value.status~="probe_ok"
 		or value.sourceCommit~=job.commit or value.inputBytes~=job.bytes or value.inputSHA256~=job.hash
 		or value.level~=job.level or value.mode~="EFFECTIVE" or value.authoritativeTargets~=false then return nil end
 	local root={version=true,job=true,status=true,sourceCommit=true,inputBytes=true,inputSHA256=true,
 		level=true,mode=true,authoritativeTargets=true,metrics=true,context=true,resources=true,mechanics=true,dependencies=true}
-	for k in pairs(value) do if not root[k] then return nil end end
+	for k in pairs(value) do if not root[k] and k~="cacheEvidence" then return nil end end
 	for k in pairs(root) do if value[k]==nil then return nil end end
+	local cached=value.cacheEvidence
+	if cached~=nil and not cacheEvidence(cached,job.engine) then return nil end
 	local stats=value.metrics
 	if type(stats)~="table" then return nil end
 	local count=0
@@ -120,7 +142,7 @@ function M.validate(value,job)
 	-- Diagnostic only. Keep context local, bound to the same job identity.
 	return {dps=stats.CombinedDPS,ehp=stats.TotalEHP,physical=stats.PhysicalMaximumHitTaken,
 		chaos=stats.ChaosMaximumHitTaken,mode=value.mode,context=captured,
-		stats=stats,resources=resources,mechanics=resourceMechanics,dependencies=value.dependencies,sourceCommit=job.commit,hash=job.hash,bytes=job.bytes,level=job.level}
+		stats=stats,resources=resources,mechanics=resourceMechanics,dependencies=value.dependencies,sourceCommit=job.commit,hash=job.hash,bytes=job.bytes,level=job.level,cacheEvidence=cached}
 end
 local function reap()
 	if not pending then return end
@@ -160,7 +182,10 @@ local function reap()
 		return
 	end
 	job.metrics=M.validate(value,job)
-	if job.metrics then job.state="calculated" else job.diagnostic="receipt_validation" end
+	if job.metrics then
+		job.state="calculated"
+		if job.metrics.cacheEvidence then job.diagnostic="cached_native_evidence" end
+	else job.diagnostic="receipt_validation" end
 end
 function M.submit(snapshot)
 	reap()
@@ -186,7 +211,7 @@ function M.submit(snapshot)
 	end
 	sequence=id
 	pending={id=id,dir=dir,commit=commit,bytes=#snapshot.raw,hash=hash,level=snapshot.meta.level,state="calculating",
-		started=GetTime()}
+		started=GetTime(),engine=os.getenv("POB_AI_REFERENCE_ENGINE")}
 	return pending,"calculating"
 end
 function M.poll(job)

@@ -10,6 +10,7 @@ import threading
 from ai_reference_probe import MAX_REPORT, ProbeError, git, probe, read_xml, validate_report
 import subprocess
 from ai_reference_currency_session import CurrencySession, AGENT_ENV, PERMISSION_ENV, READY_ENV
+from ai_reference_cache import CalculationCache, ENGINE_ENV
 
 MAX_JOBS = 128
 
@@ -69,6 +70,7 @@ class ReferenceSession:
         self.commit = None
         self.thread = None
         self.currency = None
+        self.cache = None
         self.stop = threading.Event()
 
     def __enter__(self):
@@ -79,6 +81,10 @@ class ReferenceSession:
             self.temp = tempfile.TemporaryDirectory(prefix="reference-session-", dir=self.root)
             self.directory = Path(self.temp.name)
             self.commit = commit
+            try:
+                self.cache = CalculationCache(self.root,self.checkout,commit)
+            except Exception:
+                self.cache = None  # cache failure never blocks fresh native calculation
             self.thread = threading.Thread(target=self.run, name="reference-calculator", daemon=False)
             self.thread.start()
             # Independent optional worker: missing permission cannot break the native calculator.
@@ -95,11 +101,13 @@ class ReferenceSession:
 
     def environment(self):
         env = dict(os.environ)
-        for name in ("POB_AI_REFERENCE_DIR", "POB_AI_REFERENCE_COMMIT", AGENT_ENV, PERMISSION_ENV, READY_ENV):
+        for name in ("POB_AI_REFERENCE_DIR", "POB_AI_REFERENCE_COMMIT", AGENT_ENV, PERMISSION_ENV, READY_ENV, ENGINE_ENV):
             env.pop(name, None)
         if self.directory is not None and self.commit:
             env["POB_AI_REFERENCE_DIR"] = self.directory.as_posix()
             env["POB_AI_REFERENCE_COMMIT"] = self.commit
+            if self.cache is not None:
+                env[ENGINE_ENV] = self.cache.engine
             if self.currency is not None and self.currency.ready:
                 env[READY_ENV] = "1"
         return env
@@ -111,7 +119,8 @@ class ReferenceSession:
                 self.stop.wait(0.25)
             if self.stop.is_set():
                 return
-            result = receipt(job, path, self.commit)
+            result = (self.cache.calculate(job,path,self.commit,receipt)
+                      if self.cache is not None else receipt(job,path,self.commit))
             try:
                 encoded = json.dumps(result, allow_nan=False, separators=(",", ":"))
                 if len(encoded.encode("utf-8")) > MAX_REPORT:
@@ -137,6 +146,7 @@ class ReferenceSession:
         self.thread = None
         self.directory = None
         self.commit = None
+        self.cache = None
         if self.temp is not None:
             try:
                 self.temp.cleanup()

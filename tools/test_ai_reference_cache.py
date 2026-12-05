@@ -1,0 +1,148 @@
+"""Offline reference cache tests using real validated receipt schemas."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from ai_reference_cache import CalculationCache, digest, encode, CACHE_DIR
+from ai_reference_probe import METRICS
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root / "reference.xml"
+        self.raw = b"<PathOfBuilding/>"
+        self.path.write_bytes(self.raw)
+        self.commit = "a"*40
+        self.engine = "b"*64
+        self.identity = Mock(side_effect=lambda *_: self.engine)
+        self.cache = CalculationCache(self.root,self.root,self.commit,identity=self.identity)
+        self.fresh = Mock(side_effect=self.receipt)
+
+    def receipt(self,job,path,commit):
+        raw = path.read_bytes()
+        stats = dict.fromkeys(METRICS,1)
+        stats["AIAssessmentPreservation"] = 7
+        stats["AIGemResourceActivationMet"] = stats["AIGemResourceStatus"] = -1
+        return {"version":1,"job":job,"status":"probe_ok","level":78,"mode":"EFFECTIVE",
+                "metrics":stats,"context":{"version":1,"status":"unavailable"},"resources":{},
+                "mechanics":{"version":1,"complete":0,"rows":[],"fixturePassed":45,"fixtureTotal":45},
+                "dependencies":{"version":1,"status":"unavailable","reason":"not_captured"},
+                "sourceCommit":commit,"inputBytes":len(raw),"inputSHA256":digest(raw),
+                "authoritativeTargets":False}
+
+    def calc(self,job=1):
+        return self.cache.calculate(job,self.path,self.commit,self.fresh)
+
+    def files(self):
+        return list((self.root/CACHE_DIR).glob("*.json"))
+
+    def test_first_run_stores_valid_receipt(self):
+        result = self.calc()
+        self.assertEqual(result["status"],"probe_ok")
+        self.assertNotIn("cacheEvidence",result)
+        self.assertEqual(len(self.files()),1)
+        data=self.files()[0].read_text()
+        self.assertNotIn(str(self.path),data)
+        self.assertNotIn(self.raw.decode(),data)
+        self.assertNotIn("minimumDPS",data)
+
+    def test_reuses_after_restart_and_rebinds_job(self):
+        self.calc()
+        self.cache = CalculationCache(self.root,self.root,self.commit,identity=self.identity)
+        result=self.calc(7)
+        self.assertEqual(result["job"],7)
+        self.assertEqual(result["cacheEvidence"],{"version":1,"engine":self.engine,
+                                                 "producerCommit":self.commit})
+        self.assertFalse(result["authoritativeTargets"])
+        self.fresh.assert_called_once()
+
+    def test_equivalent_engine_new_commit_preserves_origin(self):
+        self.calc()
+        origin=self.commit
+        self.commit="c"*40
+        self.cache=CalculationCache(self.root,self.root,self.commit,identity=self.identity)
+        result=self.calc(3)
+        self.assertEqual(result["sourceCommit"],self.commit)
+        self.assertEqual(result["cacheEvidence"]["producerCommit"],origin)
+        self.fresh.assert_called_once()
+
+    def test_new_engine_invalidates(self):
+        self.calc()
+        self.engine="d"*64
+        self.cache=CalculationCache(self.root,self.root,self.commit,identity=self.identity)
+        self.assertNotIn("cacheEvidence",self.calc())
+        self.assertEqual(self.fresh.call_count,2)
+        self.assertEqual(len(self.files()),2)
+
+    def test_changed_input_only_invalidates_changed_job(self):
+        self.calc()
+        self.path.write_bytes(self.raw+b" ")
+        self.assertNotIn("cacheEvidence",self.calc(2))
+        self.path.write_bytes(self.raw)
+        self.assertIn("cacheEvidence",self.calc(3))
+        self.assertEqual(self.fresh.call_count,2)
+
+    def test_corruption_falls_back(self):
+        self.calc()
+        self.files()[0].write_text('{"payload":{},"checksum":"bad"}')
+        self.assertNotIn("cacheEvidence",self.calc())
+        self.assertEqual(self.fresh.call_count,2)
+
+    def test_schema_invalid_even_with_valid_checksum(self):
+        self.calc()
+        p=self.files()[0]
+        obj=json.loads(p.read_bytes())
+        obj["payload"]["report"]["metrics"]["TotalEHP"]=-1
+        obj["checksum"]=digest(encode(obj["payload"]))
+        p.write_bytes(encode(obj))
+        self.assertNotIn("cacheEvidence",self.calc())
+        self.assertEqual(self.fresh.call_count,2)
+
+    def test_failure_never_cached(self):
+        self.fresh.side_effect=None
+        self.fresh.return_value={"version":1,"job":1,"status":"failed"}
+        self.assertEqual(self.calc()["status"],"failed")
+        self.assertEqual(self.files(),[])
+
+    def test_dirty_or_changed_engine_no_reuse(self):
+        self.calc()
+        self.identity.side_effect=ValueError("dirty")
+        self.assertNotIn("cacheEvidence",self.calc())
+        self.assertEqual(self.fresh.call_count,2)
+
+    def test_input_changed_during_native_not_cached(self):
+        def changed(job,path,commit):
+            out=self.receipt(job,path,commit)
+            path.write_bytes(self.raw+b" ")
+            return out
+        self.fresh.side_effect=changed
+        self.calc()
+        self.assertEqual(self.files(),[])
+
+    def test_engine_changes_during_read_rejects_hit(self):
+        self.calc()
+        self.identity.side_effect=[self.engine,"f"*64,"f"*64]
+        self.assertNotIn("cacheEvidence",self.calc())
+        self.assertEqual(self.fresh.call_count,2)
+
+    def test_entry_bound(self):
+        with patch("ai_reference_cache.MAX_ENTRIES",2):
+            for i in range(4):
+                self.path.write_bytes(self.raw+str(i).encode())
+                self.calc(i+1)
+        self.assertEqual(len(self.files()),2)
+
+    def test_current_commit_mismatch_fresh(self):
+        self.calc()
+        result=self.cache.calculate(2,self.path,"d"*40,self.fresh)
+        self.assertNotIn("cacheEvidence",result)
+        self.assertEqual(self.fresh.call_count,2)
+
+
+if __name__=="__main__":
+    unittest.main()
