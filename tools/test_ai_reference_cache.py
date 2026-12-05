@@ -193,6 +193,20 @@ class EngineEquivalenceTests(unittest.TestCase):
         self.assertEqual(self.identity("a"*40,before),self.identity("b"*40,v14))
         self.assertEqual(self.identity("b"*40,v14),self.identity("c"*40,v16))
 
+    def test_all_reviewed_market_projections_preserve_identity(self):
+        baseline={path:next(iter(mapping.values())) for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        latest={path:list(mapping)[-1] for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        expected=self.identity("a"*40,baseline)
+        for path,mapping in REVIEWED_ADDITION_EQUIVALENCE.items():
+            for new,old in mapping.items():
+                self.assertEqual(old,REVIEWED_ADDITIONS[path])
+                self.assertNotEqual(new,old)
+                candidate=dict(latest)
+                candidate.update(REVIEWED_ADDITIONS)
+                candidate[path]=new
+                self.assertEqual(self.identity("b"*40,candidate),expected)
+        self.assertGreaterEqual(sum(len(m) for m in REVIEWED_ADDITION_EQUIVALENCE.values()),2)
+
     def test_unknown_market_addition_invalidates(self):
         before={}
         after={path:"f"*40 for path in REVIEWED_ADDITIONS}

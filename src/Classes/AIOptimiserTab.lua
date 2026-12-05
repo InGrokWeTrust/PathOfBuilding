@@ -298,6 +298,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.referenceMarketFixture={ok=mok and mfp==54 and mft==54}
 	local eok,ep,et=pcall(require("Modules.AIReferenceEconomy").fixture)
 	self.referenceEconomyFixture={ok=eok and ep==28 and et==28}
+	local qok,qp,qt=pcall(require("Modules.AIReferenceEconomy").priorityFixture)
+	self.referenceEconomicPriorityFixture={ok=qok and qp==19 and qt==19}
 	local cok3,cp3,ct3=pcall(require("Modules.AIReferenceCurrencyChannel").fixture)
 	self.referenceCurrencyFixture={ok=cok3 and cp3==18 and ct3==18}
 	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23
@@ -1498,7 +1500,8 @@ function AIOptimiserTabClass:PollReferenceEconomy(run,view,league)
 		run.economyHint=nil;run.economyScope=nil;run.economyNextPoll=nil;return nil
 	end
 	local now=os.time()
-	if run.economyScope~=scope or not run.economyNextPoll or GetTime()>=run.economyNextPoll then
+	if run.economyScope~=scope or not run.economyNextPoll or GetTime()>=run.economyNextPoll
+		or (run.economyHint and run.economyHint.viewIdentity~=view) then
 		run.economyScope=scope;run.economyNextPoll=GetTime()+30000;run.economyHint=nil
 		local adapter=require("Modules.AIReferenceEconomy")
 		local ok,data=pcall(adapter.read)
@@ -1524,14 +1527,19 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 	local source=view.sourcePlan
 	local scope=view.scope
 	local hints=self:PollReferenceEconomy(run,view,league)
-	drawWrapped(x,y+108,width,"Reference acquisition: exact comparables and functional obligations. Local aggregate hints are unverified; never exact valuations.")
+	local priority
+	if self.referenceEconomicPriorityFixture.ok then
+		local ok,result=pcall(require("Modules.AIReferenceEconomy").prioritise,view,hints,os.time())
+		if ok then priority=result end
+	end
+	drawWrapped(x,y+108,width,"Research order only: E=complete exact, P=partial exact, C=aggregate context, U=unpriced. F is independent functional rank. No replacements or savings confirmed.")
 	drawRow(x,y+166,width,"Market scope",scope and scope.league==league and (scope.league.." / "..scope.realm.." / "..scope.patch) or "Not selected")
 	drawRow(x,y+186,width,"Equipment planned / priced",number(#source.requests).." / "..number(view.priced).." | ordinary slots only")
-	drawRow(x,y+206,width,"Aggregate unique hints",hints and (number(hints.hinted).." / "..number(#source.requests).." | "..number(hints.contextOnly).." context only; realm/patch unknown") or "Awaiting fresh snapshot / matching market scope")
+	drawRow(x,y+206,width,"Aggregate unique hints",hints and (number(hints.hinted).." / "..number(#source.requests).." | age "..number(math.floor((os.time()-hints.validatedAt)/60)).."m; realm/patch unknown") or "Awaiting fresh snapshot / matching market scope")
 	local currencyStatus=not self.referenceCurrencyFixture.ok and "Self-check failed" or not require("Modules.AIReferenceCurrencyChannel").ready() and "Provider identity / permission not configured" or "Ready for explicit approval"
 	if run.marketJob then currencyStatus="Pending"
 	elseif run.marketReceipt then currencyStatus=source.currency.status.." | historical, patch label unverified" end
-	drawRow(x,y+226,width,"Currency evidence",currencyStatus)
+	drawRow(x,y+226,width,"GGG historical exchange",currencyStatus)
 	local rates={}
 	if run.marketReceipt and os.time()>=run.marketReceipt.hour+3600 and os.time()-run.marketReceipt.hour-3600<=10800 then
 		for _,c in ipairs({"divine","mirror"}) do local r=view.rateEvidence[c];if r and r.valid then rates[#rates+1]=string.format("%s: %.2f chaos",c,r.value) end end
@@ -1542,9 +1550,17 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 	else
 		drawRow(x,y+266,width,"Historical traded-volume ratio",#rates>0 and table.concat(rates," | ") or "Unknown")
 	end
-	drawRow(x,y+246,width,"Economic ranking","Unavailable; context only, no exact acquisition prices")
-	if run.marketNotice then drawWrapped(x,y+286,width,run.marketNotice) end
-	for i,r in ipairs(source.requests) do
+	drawRow(x,y+246,width,"Investigation groups E / P / C / U",priority and (number(priority.lanes[1]).." / "..number(priority.lanes[2]).." / "..number(priority.lanes[3]).." / "..number(priority.lanes[4])) or "Unavailable; functional order retained")
+	local requests=source.requests
+	if priority then
+		local bySlot={};for _,r in ipairs(requests) do bySlot[r.slot]=r end
+		requests={}
+		for _,g in ipairs(priority.groups) do
+			for _,r in ipairs(g.rows) do requests[#requests+1]=assert(bySlot[r.slot]) end
+		end
+		drawWrapped(x,y+286,width,"C order uses highest individual context value, never summed group cost. Unpriced groups are not low-value. All groups need native retest.")
+	elseif run.marketNotice then drawWrapped(x,y+286,width,run.marketNotice) end
+	for i,r in ipairs(requests) do
 		local yy=y+314+(i-1)*28
 		if yy>self.y+self.height-36 then break end
 		local name=r.name or r.base
@@ -1558,7 +1574,12 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 		end
 				local hint=hints and hints.hints[r.slot]
 		local value="unknown"
-		if hint then
+		local group=priority and priority.bySlot[r.slot]
+		local exact
+		if group then for _,row in ipairs(group.rows) do if row.slot==r.slot then exact=row.low and row or nil end end end
+		if exact then
+			value=string.format("exact listing band %.2f-%.2fc",exact.low,exact.high)
+		elseif hint then
 			local band=hint.low==hint.high and string.format("%.2fc",hint.low) or string.format("%.2f-%.2fc",hint.low,hint.high)
 			value=(hint.contextOnly and "context " or "aggregate ")..band
 			local limits=hint.kind=="corruption_unverified" and "corruption unknown" or hint.kind=="links_unmatched" and "links unmatched"
@@ -1570,7 +1591,14 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 			end
 			text=text.." | "..limits..conversion.." | "..number(hint.variants).." rows; not exact"
 		end
-		drawRow(x,yy,width,number(r.functionalRank)..". "..r.slot,r.classification:gsub("_"," ").." | "..value)
+		local prefix=group and (group.label.." / F"..number(r.functionalRank)) or ("F"..number(r.functionalRank))
+		if group and #group.rows>1 then
+			text=text.." | "..number(group.exactCount+group.contextCount).."/"..number(#group.rows).." evidenced"
+			if group.acquisition then text=text..string.format(" | group exact %.2f-%.2fc",group.acquisition.low,group.acquisition.high)
+			else text=text.." | group cost unknown" end
+		end
+		if group and #group.roles>0 then text=text.." | needs "..table.concat(group.roles,", ") end
+		drawRow(x,yy,width,prefix..". "..r.slot,r.classification:gsub("_"," ").." | "..value)
 		DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..bound(text))
 	end
 end
