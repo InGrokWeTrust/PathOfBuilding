@@ -9,6 +9,7 @@ import threading
 
 from ai_reference_probe import MAX_REPORT, ProbeError, git, probe, read_xml, validate_report
 import subprocess
+from ai_reference_currency_session import CurrencySession, AGENT_ENV, PERMISSION_ENV, READY_ENV
 
 MAX_JOBS = 128
 
@@ -67,6 +68,7 @@ class ReferenceSession:
         self.directory = None
         self.commit = None
         self.thread = None
+        self.currency = None
         self.stop = threading.Event()
 
     def __enter__(self):
@@ -79,17 +81,27 @@ class ReferenceSession:
             self.commit = commit
             self.thread = threading.Thread(target=self.run, name="reference-calculator", daemon=False)
             self.thread.start()
+            # Independent optional worker: missing permission cannot break the native calculator.
+            try:
+                self.currency = CurrencySession(self.directory, self.commit)
+                self.currency.start()
+            except Exception:
+                if self.currency is not None:
+                    self.currency.close()
+                self.currency = None
         except Exception:
             self.close()
         return self
 
     def environment(self):
         env = dict(os.environ)
-        for name in ("POB_AI_REFERENCE_DIR", "POB_AI_REFERENCE_COMMIT"):
+        for name in ("POB_AI_REFERENCE_DIR", "POB_AI_REFERENCE_COMMIT", AGENT_ENV, PERMISSION_ENV, READY_ENV):
             env.pop(name, None)
         if self.directory is not None and self.commit:
             env["POB_AI_REFERENCE_DIR"] = self.directory.as_posix()
             env["POB_AI_REFERENCE_COMMIT"] = self.commit
+            if self.currency is not None and self.currency.ready:
+                env[READY_ENV] = "1"
         return env
 
     def run(self):
@@ -117,6 +129,9 @@ class ReferenceSession:
 
     def close(self):
         self.stop.set()
+        if self.currency is not None:
+            self.currency.close()
+            self.currency = None
         if self.thread is not None and self.thread.is_alive():
             self.thread.join()
         self.thread = None

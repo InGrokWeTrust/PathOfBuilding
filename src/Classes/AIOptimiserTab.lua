@@ -292,6 +292,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.referenceCompensationFixture={ok=pok and pfp==25 and pft==25}
 	local mok,mfp,mft=pcall(require("Modules.AIReferenceMarket").fixture)
 	self.referenceMarketFixture={ok=mok and mfp==54 and mft==54}
+	local cok3,cp3,ct3=pcall(require("Modules.AIReferenceCurrencyChannel").fixture)
+	self.referenceCurrencyFixture={ok=cok3 and cp3==18 and ct3==18}
 	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23
 		and rok2 and rp2==14 and rt2==14 and iok2 and ip2==12 and it2==12}
 	self.controls.reference_contribution=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
@@ -321,6 +323,13 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		function() if self.referenceMarketPage then self:ReferenceMarketScope() else self:OpenReferenceMarket() end end)
 	self.controls.reference_market.enabled=function()
 		return self.referenceMarketFixture.ok and self.referenceContribution and self.referenceContribution.state=="complete"
+	end
+	self.controls.reference_currency=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{820,149,170,26},"Fetch currency",function() self:ConfirmReferenceCurrency() end)
+	self.controls.reference_currency.enabled=function()
+		local run=self.referenceContribution
+		return self.referenceMarketFixture.ok and self.referenceCurrencyFixture.ok and run and run.state=="complete"
+			and run.marketContext and not run.marketJob and require("Modules.AIReferenceCurrencyChannel").ready()
 	end
 	local copy=require("Modules.AIRecoveryCopy")
 	local copyOK,cp,cn=pcall(copy.fixture)
@@ -386,7 +395,7 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 				local oldLeague=self.replicationPreferences and self.replicationPreferences.league
 				self.replicationPreferences={maxChaos=budget,league=league~="" and league or nil}
 				if oldLeague~=self.replicationPreferences.league and self.referenceContribution then
-					local run=self.referenceContribution;run.marketContext=nil;run.marketView=nil
+					local run=self.referenceContribution;run.marketContext=nil;run.marketView=nil;run.marketReceipt=nil
 				end
 				self.replicationPreferenceStatus="Replication preferences applied (session only)."
 			else self.replicationPreferenceStatus="Invalid replication preferences." end
@@ -1268,8 +1277,8 @@ function AIOptimiserTabClass:OpenReferenceContribution()
 	local made,run=pcall(require("Modules.AIReferenceContribution").start,snapshot,target,metrics,liveTargetVersion,treeVersions,require("Modules.AIReferenceReplacement").nativeControl)
 	self.referenceContribution=made and run or nil
 end
--- Discover acquisition requirements from the approved exact snapshot. The
--- public currency adapter is deliberately not invoked by this UI increment.
+-- Discover acquisition requirements from the approved exact snapshot. Currency
+-- collection is a separate, explicitly confirmed local session action.
 function AIOptimiserTabClass:OpenReferenceMarket()
 	local run=self.referenceContribution
 	if not self.referenceMarketFixture.ok or not run or run.state~="complete" then return end
@@ -1278,9 +1287,12 @@ function AIOptimiserTabClass:OpenReferenceMarket()
 	local market=require("Modules.AIReferenceMarket")
 	local league=self.replicationPreferences and self.replicationPreferences.league
 	local context=run.marketContext
-	if context and context.league~=league then context=nil;run.marketContext=nil end
+	if context and context.league~=league then context=nil;run.marketContext=nil;run.marketReceipt=nil end
 	local valid,result
-	if context then valid,result=pcall(market.plan,run,snapshot,context,nil,nil,os.time())
+	if context and run.marketReceipt then
+		valid,result=pcall(market.currencyPlan,run,snapshot,context,run.marketReceipt,os.time())
+		if not valid then run.marketReceipt=nil;valid,result=pcall(market.plan,run,snapshot,context,nil,nil,os.time()) end
+	elseif context then valid,result=pcall(market.plan,run,snapshot,context,nil,nil,os.time())
 	else valid,result=pcall(market.inspect,run,snapshot,os.time()) end
 	run.marketView=valid and result or nil
 	self.referenceCompensationPage=false;self.referenceMarketPage=true
@@ -1308,11 +1320,70 @@ function AIOptimiserTabClass:ReferenceMarketScope()
 		local context={league=league,realm=controls.realm.buf,patch=controls.patch.buf}
 		local valid,view=pcall(require("Modules.AIReferenceMarket").plan,run,snapshot,context,nil,nil,os.time())
 		if not valid then notice="Invalid market scope; no changes applied.";return end
-		run.marketContext=context;run.marketView=view;run.marketNotice="Market scope selected; retrieval not authorised."
+		run.marketContext=context;run.marketView=view;run.marketReceipt=nil;run.marketNotice="Market scope selected; retrieval not authorised."
 		main:ClosePopup()
 	end)
 	controls.cancel=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{190,151,120,26},"Cancel",function() main:ClosePopup() end)
 	main:OpenPopup(660,200,"Reference market scope",controls,nil,nil,"cancel")
+end
+function AIOptimiserTabClass:ConfirmReferenceCurrency()
+	local channel=require("Modules.AIReferenceCurrencyChannel")
+	local run=self.referenceContribution
+	if not self.referenceCurrencyFixture.ok or not channel.ready() or not run or run.marketJob or not run.marketContext then return end
+	local context=run.marketContext
+	local ok,t,snapshot=pcall(self.ReferenceContributionContext,self)
+	if not ok or t~=run.target or run.state~="complete" or not self.replicationPreferences
+		or self.replicationPreferences.league~=context.league then return end
+	local hour=math.floor(os.time()/3600)*3600-3600
+	local controls={}
+	local notice="One read-only public currency request. No item or account data is transmitted."
+	controls.info=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,18,0,16},notice)
+	controls.scope=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,48,0,16},context.league.." / "..context.realm.." / "..context.patch.." (patch label unverified)")
+	controls.hour=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,78,0,16},"Source: GGG historical exchange | UTC hour: "..os.date("!%Y-%m-%d %H:%M",hour))
+	controls.error=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,108,0,16},function() return notice end)
+	controls.confirm=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{20,145,170,26},"Authorise one fetch",function()
+		local valid,target,current=pcall(self.ReferenceContributionContext,self)
+		if not valid or target~=run.target or self.referenceContribution~=run or run.marketContext~=context
+			or run.marketJob or not self.replicationPreferences or self.replicationPreferences.league~=context.league
+			or hour~=math.floor(os.time()/3600)*3600-3600 then notice="Scope or hour changed; reopen this dialog.";return end
+		local made,view=pcall(require("Modules.AIReferenceMarket").plan,run,current,context,nil,nil,os.time())
+		if not made then notice="Approved reference cannot be verified.";return end
+		local sent,job,reason=pcall(channel.submit,view.scope,hour,true)
+		if not sent or not job then notice="No request queued: "..(sent and (reason or "unavailable") or "unavailable");return end
+		run.marketJob=job;run.marketJobContext=context;run.marketReceipt=nil;run.marketView=view
+		run.marketNotice="Currency request pending; equipment remains unpriced."
+		main:ClosePopup()
+	end)
+	controls.cancel=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{205,145,120,26},"Cancel",function() main:ClosePopup() end)
+	main:OpenPopup(760,195,"Confirm historical currency retrieval",controls,nil,nil,"cancel")
+end
+function AIOptimiserTabClass:PollReferenceCurrency(run,snapshot)
+	local market=require("Modules.AIReferenceMarket")
+	local context=run.marketContext
+	local job=run.marketJob
+	if job then
+		local ok,state,receipt,reason=pcall(require("Modules.AIReferenceCurrencyChannel").poll,job)
+		if not ok or state~="pending" then
+			local same=context and context==run.marketJobContext and self.replicationPreferences and self.replicationPreferences.league==context.league
+			run.marketJob=nil;run.marketJobContext=nil
+			if same then
+				if ok and state=="returned" then
+					local valid,view=pcall(market.currencyPlan,run,snapshot,context,receipt,os.time())
+					if valid then run.marketReceipt=receipt;run.marketView=view;run.marketNotice="Currency evidence: "..receipt.status
+					else run.marketNotice="Currency receipt rejected; no prices accepted." end
+				else run.marketNotice="Currency retrieval unavailable: "..(ok and (reason or state) or "unavailable") end
+			end
+		end
+	end
+	local receipt=run.marketReceipt
+	if receipt and (not context or os.time()<receipt.hour+3600 or os.time()-receipt.hour-3600>10800) then
+		run.marketReceipt=nil;run.marketView=nil
+		if context then
+			local valid,view=pcall(market.plan,run,snapshot,context,nil,nil,os.time())
+			run.marketView=valid and view or nil
+		end
+		run.marketNotice="Currency evidence expired; fresh approval required."
+	end
 end
 function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 	if not run or run.state~="complete" or not self.referenceMarketFixture.ok then
@@ -1326,15 +1397,23 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 	end
 	local source=view.sourcePlan
 	local scope=view.scope
-	drawWrapped(x,y+108,width,"Reference acquisition plan: exact equipment comparables and native functional obligations. No live queries or estimates.")
+	drawWrapped(x,y+108,width,"Reference acquisition plan: exact comparables and native functional obligations. Currency only on explicit approval.")
 	drawRow(x,y+166,width,"Market scope",scope and scope.league==league and (scope.league.." / "..scope.realm.." / "..scope.patch) or "Not selected")
 	drawRow(x,y+186,width,"Equipment planned / priced",number(#source.requests).." / "..number(view.priced).." | ordinary slots only")
 	drawRow(x,y+206,width,"Equipment evidence","Permitted provider required")
-	drawRow(x,y+226,width,"Currency evidence","Historical adapter prepared; not connected")
+	local currencyStatus=not self.referenceCurrencyFixture.ok and "Self-check failed" or not require("Modules.AIReferenceCurrencyChannel").ready() and "Provider identity / permission not configured" or "Ready for explicit approval"
+	if run.marketJob then currencyStatus="Pending"
+	elseif run.marketReceipt then currencyStatus=source.currency.status.." | historical, patch label unverified" end
+	drawRow(x,y+226,width,"Currency evidence",currencyStatus)
+	local rates={}
+	if run.marketReceipt and os.time()>=run.marketReceipt.hour+3600 and os.time()-run.marketReceipt.hour-3600<=10800 then
+		for _,c in ipairs({"divine","mirror"}) do local r=view.rateEvidence[c];if r and r.valid then rates[#rates+1]=string.format("%s: %.2f chaos",c,r.value) end end
+	end
+	drawRow(x,y+266,width,"Historical traded-volume ratio",#rates>0 and table.concat(rates," | ") or "Unknown")
 	drawRow(x,y+246,width,"Economic ranking","Unavailable; no observed item prices")
-	if run.marketNotice then drawWrapped(x,y+266,width,run.marketNotice) end
+	if run.marketNotice then drawWrapped(x,y+286,width,run.marketNotice) end
 	for i,r in ipairs(source.requests) do
-		local yy=y+294+(i-1)*28
+		local yy=y+314+(i-1)*28
 		if yy>self.y+self.height-36 then break end
 		local name=r.name or r.base
 		local partners={};for p in pairs(r.partners) do partners[#partners+1]=p end;table.sort(partners)
@@ -1425,6 +1504,8 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 			-- Do not dispatch or accept while another native operation is busy.
 		elseif not ok or target~=run.target then
 			self.referenceContribution=nil;run=nil
+		elseif run.state=="complete" and (run.marketJob or run.marketReceipt) then
+			self:PollReferenceCurrency(run,why)
 		elseif run.state=="ready" or run.state=="calculating" then
 			local advanced=pcall(require("Modules.AIReferenceContribution").advance,run,require("Modules.AIReferenceChannel"))
 			if not advanced then run.state="blocked" end
@@ -2038,6 +2119,10 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	self.controls.reference_market.shown=function()
 		return wide and self.panelId=="reference" and self.width>=1004 and self.referenceContributionPage and not self.referenceCompensationPage
 			and self.referenceContribution and self.referenceContribution.state=="complete" and self.referenceMarketFixture.ok
+	end
+	self.controls.reference_currency.shown=function()
+		return wide and self.panelId=="reference" and self.width>=1004 and self.referenceContributionPage and self.referenceMarketPage
+			and self.referenceContribution and self.referenceContribution.state=="complete"
 	end
 	self.controls.reference_details.shown=function() return wide and self.panelId=="reference" and self.width>=824 and self.referenceContributionPage end
 	self:ProcessControlsInput(inputEvents,viewPort)
