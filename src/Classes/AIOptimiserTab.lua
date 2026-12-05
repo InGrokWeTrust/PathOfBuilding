@@ -297,7 +297,7 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	local mok,mfp,mft=pcall(require("Modules.AIReferenceMarket").fixture)
 	self.referenceMarketFixture={ok=mok and mfp==54 and mft==54}
 	local eok,ep,et=pcall(require("Modules.AIReferenceEconomy").fixture)
-	self.referenceEconomyFixture={ok=eok and ep==15 and et==15}
+	self.referenceEconomyFixture={ok=eok and ep==28 and et==28}
 	local cok3,cp3,ct3=pcall(require("Modules.AIReferenceCurrencyChannel").fixture)
 	self.referenceCurrencyFixture={ok=cok3 and cp3==18 and ct3==18}
 	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23
@@ -1527,7 +1527,7 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 	drawWrapped(x,y+108,width,"Reference acquisition: exact comparables and functional obligations. Local aggregate hints are unverified; never exact valuations.")
 	drawRow(x,y+166,width,"Market scope",scope and scope.league==league and (scope.league.." / "..scope.realm.." / "..scope.patch) or "Not selected")
 	drawRow(x,y+186,width,"Equipment planned / priced",number(#source.requests).." / "..number(view.priced).." | ordinary slots only")
-	drawRow(x,y+206,width,"Aggregate unique hints",hints and (number(hints.hinted).." / "..number(#source.requests).." | local snapshot, realm/patch unverified") or "Awaiting backend economy snapshot")
+	drawRow(x,y+206,width,"Aggregate unique hints",hints and (number(hints.hinted).." / "..number(#source.requests).." | "..number(hints.contextOnly).." context only; realm/patch unknown") or "Awaiting fresh snapshot / matching market scope")
 	local currencyStatus=not self.referenceCurrencyFixture.ok and "Self-check failed" or not require("Modules.AIReferenceCurrencyChannel").ready() and "Provider identity / permission not configured" or "Ready for explicit approval"
 	if run.marketJob then currencyStatus="Pending"
 	elseif run.marketReceipt then currencyStatus=source.currency.status.." | historical, patch label unverified" end
@@ -1542,7 +1542,7 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 	else
 		drawRow(x,y+266,width,"Historical traded-volume ratio",#rates>0 and table.concat(rates," | ") or "Unknown")
 	end
-	drawRow(x,y+246,width,"Economic ranking","Unavailable; aggregate hints are not exact prices")
+	drawRow(x,y+246,width,"Economic ranking","Unavailable; context only, no exact acquisition prices")
 	if run.marketNotice then drawWrapped(x,y+286,width,run.marketNotice) end
 	for i,r in ipairs(source.requests) do
 		local yy=y+314+(i-1)*28
@@ -1557,9 +1557,20 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 			return s.."..."
 		end
 				local hint=hints and hints.hints[r.slot]
-		local value=hint and string.format("aggregate %.2f-%.2fc",hint.low,hint.high) or "unknown"
+		local value="unknown"
+		if hint then
+			local band=hint.low==hint.high and string.format("%.2fc",hint.low) or string.format("%.2f-%.2fc",hint.low,hint.high)
+			value=(hint.contextOnly and "context " or "aggregate ")..band
+			local limits=hint.kind=="corruption_unverified" and "corruption unknown" or hint.kind=="links_unmatched" and "links unmatched"
+				or hint.kind=="corruption_and_links_unverified" and "corruption unknown; links unmatched" or "rolls unverified"
+			local conversion=""
+			if hint.divineLow then
+				conversion=hint.divineLow==hint.divineHigh and string.format(" | ~%.2fd",hint.divineLow)
+					or string.format(" | ~%.2f-%.2fd",hint.divineLow,hint.divineHigh)
+			end
+			text=text.." | "..limits..conversion.." | "..number(hint.variants).." rows; not exact"
+		end
 		drawRow(x,yy,width,number(r.functionalRank)..". "..r.slot,r.classification:gsub("_"," ").." | "..value)
-		if hint then text=text.." | "..number(hint.variants).." variants; min listings "..number(hint.minListings).." | not exact" end
 		DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..bound(text))
 	end
 end

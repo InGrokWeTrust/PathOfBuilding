@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from ai_reference_cache import CalculationCache, digest, encode, CACHE_DIR, engine_identity, REVIEWED_EQUIVALENCE, REVIEWED_ADDITIONS
+from ai_reference_cache import CalculationCache, digest, encode, CACHE_DIR, engine_identity, REVIEWED_EQUIVALENCE, REVIEWED_ADDITIONS, REVIEWED_ADDITION_EQUIVALENCE
 from ai_reference_probe import METRICS
 
 
@@ -179,6 +179,19 @@ class EngineEquivalenceTests(unittest.TestCase):
         after={path:list(mapping)[-1] for path,mapping in REVIEWED_EQUIVALENCE.items()}
         after.update(REVIEWED_ADDITIONS)
         self.assertEqual(self.identity("a"*40,before),self.identity("b"*40,after))
+
+    def test_v16_exact_market_projection_compatible(self):
+        before={path:next(iter(mapping.values())) for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        v14=dict(before)
+        v14.update(REVIEWED_ADDITIONS)
+        v16={path:list(mapping)[-1] for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        for path,mapping in REVIEWED_ADDITION_EQUIVALENCE.items():
+            new,old=next(iter(mapping.items()))
+            self.assertEqual(old,REVIEWED_ADDITIONS[path])
+            self.assertNotEqual(new,old)
+            v16[path]=new
+        self.assertEqual(self.identity("a"*40,before),self.identity("b"*40,v14))
+        self.assertEqual(self.identity("b"*40,v14),self.identity("c"*40,v16))
 
     def test_unknown_market_addition_invalidates(self):
         before={}

@@ -40,6 +40,7 @@ function M.plan(view,data,now)
     end
     local out={source=data.source,validatedAt=data.validatedAt,realm="unverified",patch="unverified",
         provenance="local_snapshot_unverified",kind="aggregate_discovery_only",hints={},hinted=0,currency={},
+        corruptionMatched=0,contextOnly=0,linkUnmatched=0,
         marketConfirmed=0,recommendationEligible=0}
     assert(type(data.currency)=="table")
     for k,v in pairs(data.currency) do assert((k=="divine" or k=="mirror") and price(v));out.currency[k]=v end
@@ -47,25 +48,52 @@ function M.plan(view,data,now)
         local d=row.descriptor
         if d.rarity=="UNIQUE" and slots[row.slot] and text(d.name,160) and text(d.base,160) and type(d.corrupted)=="boolean" then
             local matches=byName[slots[row.slot].."\0"..d.name.."\0"..d.base] or {}
-            local lo,hi,n,minCount,minListings=nil,nil,0,nil,nil
+            -- Rank evidence quality, not price. Explicitly opposite corruption
+            -- is excluded, even as context. Unknown corruption is not equality.
+            -- Five/six-link body armour gets a separately labelled link fallback.
+            local tiers={}
             for _,v in ipairs(matches) do
-                -- Explicit same corruption state only. For valuable five/six-link
-                -- armour, require the known link count too. Rolls, special mods
-                -- and white sockets are still unmatched; this is not a comparable.
-                if v.corruption==(d.corrupted and 1 or 0) and
-                    (row.slot~="Body Armour" or not d.links or d.links<5 or v.links==d.links) then
-                    lo=lo and math.min(lo,v.chaos) or v.chaos
-                    hi=hi and math.max(hi,v.chaos) or v.chaos
-                    minCount=minCount and math.min(minCount,v.count) or v.count
-                    minListings=minListings and math.min(minListings,v.listingCount) or v.listingCount
-                    n=n+1
+                local same=v.corruption==(d.corrupted and 1 or 0)
+                if same or v.corruption==-1 then
+                    local linkOK=row.slot~="Body Armour" or not d.links or d.links<5 or v.links==d.links
+                    local tier=(linkOK and 0 or 2)+(same and 1 or 2)
+                    local t=tiers[tier] or {low=v.chaos,high=v.chaos,variants=0,
+                        minCount=v.count,minListings=v.listingCount,labels={},linkBuckets={}}
+                    tiers[tier]=t
+                    t.low=math.min(t.low,v.chaos);t.high=math.max(t.high,v.chaos)
+                    t.minCount=math.min(t.minCount,v.count);t.minListings=math.min(t.minListings,v.listingCount)
+                    t.variants=t.variants+1
+                    t.labels[v.variant=="" and "(unspecified)" or v.variant]=true
+                    t.linkBuckets[v.links]=true
                 end
             end
-            if n>0 then
-                out.hints[row.slot]={low=lo,high=hi,variants=n,minCount=minCount,minListings=minListings,
-                    classification=row.classification,functionalRank=row.functionalRank,
-                    kind="aggregate_not_exact",recommendationEligible=0}
-                out.hinted=out.hinted+1
+            for tier=1,4 do
+                local t=tiers[tier]
+                if t then
+                    local labels,links={},{}
+                    for label in pairs(t.labels) do labels[#labels+1]=label end
+                    for link in pairs(t.linkBuckets) do links[#links+1]=link end
+                    table.sort(labels);table.sort(links)
+                    -- Never assert known variant equality or infer a missing six-link price.
+                    t.variantLabels=labels;t.linkBuckets=links;t.labels=nil
+                    t.corruptionMatched=tier==1 or tier==3
+                    t.linksMatched=tier<=2
+                    t.kind=tier==1 and "aggregate_not_exact" or tier==2 and "corruption_unverified"
+                        or tier==3 and "links_unmatched" or "corruption_and_links_unverified"
+                    t.contextOnly=tier~=1
+                    t.classification=row.classification;t.functionalRank=row.functionalRank
+                    t.recommendationEligible=0
+                    for _,currency in ipairs({"divine","mirror"}) do
+                        local rate=out.currency[currency]
+                        if rate and price(t.low/rate) and price(t.high/rate) then
+                            t[currency.."Low"]=t.low/rate;t[currency.."High"]=t.high/rate
+                        end
+                    end
+                    out.hints[row.slot]=t;out.hinted=out.hinted+1
+                    if t.contextOnly then out.contextOnly=out.contextOnly+1 else out.corruptionMatched=out.corruptionMatched+1 end
+                    if not t.linksMatched then out.linkUnmatched=out.linkUnmatched+1 end
+                    break
+                end
             end
         end
     end
@@ -117,6 +145,39 @@ function M.fixture()
     data.currency.exalted=1;check(not pcall(plan));data.currency.exalted=nil
     data.items[1].name="Test^1";check(not pcall(plan));data.items[1].name="Test"
     check(plan().provenance=="local_snapshot_unverified" and plan().kind=="aggregate_discovery_only")
+    -- Real source shape: absent corruption; base/variant evidence is contextual.
+    data.items={item(11,"UniqueArmour","Test","Plate",-1,6,100),
+        item(12,"UniqueArmour","Test","Plate",-1,6,200),
+        item(13,"UniqueArmour","Test","Plate",1,6,999)}
+    data.items[1].variant="A";data.items[2].variant="B"
+    p=plan()
+    local h=p.hints["Body Armour"]
+    check(p.hinted==1 and p.contextOnly==1 and p.corruptionMatched==0 and p.linkUnmatched==0)
+    check(h.kind=="corruption_unverified" and not h.corruptionMatched and h.linksMatched)
+    check(h.low==100 and h.high==200 and h.variants==2 and h.variantLabels[1]=="A" and h.variantLabels[2]=="B")
+    check(h.divineLow==0.5 and h.divineHigh==1 and h.mirrorLow==nil)
+    data.items[1].links=5;data.items[2].links=0
+    h=plan().hints["Body Armour"]
+    check(h.kind=="corruption_and_links_unverified" and h.contextOnly and not h.linksMatched)
+    check(h.linkBuckets[1]==0 and h.linkBuckets[2]==5 and plan().linkUnmatched==1)
+    data.items[1].corruption=0
+    h=plan().hints["Body Armour"]
+    check(h.kind=="links_unmatched" and h.low==100 and h.high==100 and h.variants==1)
+    data.items[2].links=6
+    h=plan().hints["Body Armour"]
+    check(h.kind=="corruption_unverified" and h.low==200) -- same link beats known corruption/different links
+    data.items[1].links=6
+    h=plan().hints["Body Armour"]
+    check(h.kind=="aggregate_not_exact" and h.low==100 and h.variants==1)
+    data.items={item(14,"UniqueArmour","Test","Plate",1,6,500)}
+    check(plan().hints["Body Armour"]==nil) -- opposite corruption never accepted
+    data.items={item(15,"UniqueArmour","Test","Other Plate",-1,6,500)}
+    check(plan().hinted==0) -- exact base retained
+    data.items={item(16,"UniqueAccessory","Mirror Ring","Ring",-1,0,300)}
+    p=plan()
+    check(p.hints["Ring 2"].contextOnly and p.hints["Ring 1"]==nil and p.marketConfirmed==0 and p.recommendationEligible==0 and view.priced==0)
+    data.currency.divine=1e-300
+    check(plan().hints["Ring 2"].divineHigh==nil)
     return n,n
 end
 return M
