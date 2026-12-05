@@ -11,6 +11,7 @@ from ai_reference_probe import MAX_REPORT, ProbeError, git, probe, read_xml, val
 import subprocess
 from ai_reference_currency_session import CurrencySession, AGENT_ENV, PERMISSION_ENV, READY_ENV
 from ai_reference_cache import CalculationCache, ENGINE_ENV
+from ai_reference_economy_mirror import EconomyMirror, ENABLED_ENV, REPO_ENV
 
 MAX_JOBS = 128
 
@@ -71,6 +72,7 @@ class ReferenceSession:
         self.thread = None
         self.currency = None
         self.cache = None
+        self.economy = None
         self.stop = threading.Event()
 
     def __enter__(self):
@@ -95,13 +97,20 @@ class ReferenceSession:
                 if self.currency is not None:
                     self.currency.close()
                 self.currency = None
+            try:
+                self.economy = EconomyMirror(self.root)
+                self.economy.start()
+            except Exception:
+                if self.economy is not None:
+                    self.economy.close()
+                self.economy = None
         except Exception:
             self.close()
         return self
 
     def environment(self):
         env = dict(os.environ)
-        for name in ("POB_AI_REFERENCE_DIR", "POB_AI_REFERENCE_COMMIT", AGENT_ENV, PERMISSION_ENV, READY_ENV, ENGINE_ENV):
+        for name in ("POB_AI_REFERENCE_DIR", "POB_AI_REFERENCE_COMMIT", AGENT_ENV, PERMISSION_ENV, READY_ENV, ENGINE_ENV, ENABLED_ENV, REPO_ENV):
             env.pop(name, None)
         if self.directory is not None and self.commit:
             env["POB_AI_REFERENCE_DIR"] = self.directory.as_posix()
@@ -138,6 +147,9 @@ class ReferenceSession:
 
     def close(self):
         self.stop.set()
+        if self.economy is not None:
+            self.economy.close()
+        self.economy = None
         if self.currency is not None:
             self.currency.close()
             self.currency = None
