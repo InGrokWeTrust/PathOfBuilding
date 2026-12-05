@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from ai_reference_cache import CalculationCache, digest, encode, CACHE_DIR, engine_identity, REVIEWED_EQUIVALENCE
+from ai_reference_cache import CalculationCache, digest, encode, CACHE_DIR, engine_identity, REVIEWED_EQUIVALENCE, REVIEWED_ADDITIONS
 from ai_reference_probe import METRICS
 
 
@@ -164,15 +164,26 @@ class EngineEquivalenceTests(unittest.TestCase):
             return engine_identity(Path("."),commit)
 
     def test_v12_v13_exact_reviewed_equivalence(self):
-        self.assertEqual(len(REVIEWED_EQUIVALENCE),4)
+        self.assertEqual(len(REVIEWED_EQUIVALENCE),5)
         before,after={},{}
         for path,mapping in REVIEWED_EQUIVALENCE.items():
-            self.assertEqual(len(mapping),1)
+            self.assertTrue(mapping)
             new,old=next(iter(mapping.items()))
-            self.assertNotEqual(old,new)
+            self.assertTrue(all(v==old and k!=v for k,v in mapping.items()))
             before[path]=old
             after[path]=new
         self.assertEqual(self.identity("a"*40,before),self.identity("b"*40,after))
+
+    def test_v14_exact_addition_and_alias_compatible(self):
+        before={path:next(iter(mapping.values())) for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        after={path:list(mapping)[-1] for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        after.update(REVIEWED_ADDITIONS)
+        self.assertEqual(self.identity("a"*40,before),self.identity("b"*40,after))
+
+    def test_unknown_market_addition_invalidates(self):
+        before={}
+        after={path:"f"*40 for path in REVIEWED_ADDITIONS}
+        self.assertNotEqual(self.identity("a"*40,before),self.identity("b"*40,after))
 
     def test_unknown_blob_is_not_aliased(self):
         before={path:next(iter(mapping.values())) for path,mapping in REVIEWED_EQUIVALENCE.items()}

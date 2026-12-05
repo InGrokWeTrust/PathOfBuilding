@@ -76,8 +76,21 @@ function M.descriptor(raw,ranges)
     for _,r in ipairs(rs) do vals[#vals+1]=string.format("%d:%.17g",r.id,r.range) end
     -- Length framing prevents delimiters inside item text from aliasing.
     local key=table.concat(parts,"\n")
+    local corrupted,links=false,0
+    for _,l in ipairs(lines) do
+        if l=="Corrupted" then corrupted=true end
+        local sockets=l:match("^Sockets: (.+)$")
+        if sockets then
+            for group in sockets:gmatch("%S+") do
+                if group:match("^[RGBWA%-]+$") then
+                    local _,count=group:gsub("[RGBWA]","")
+                    links=math.max(links,count)
+                end
+            end
+        end
+    end
     return {fingerprint=hash(#key..":"..key..":"..table.concat(vals,",")),
-        rarity=rarity,base=lines[3],name=rarity~="RARE" and lines[2] or nil}
+        rarity=rarity,base=lines[3],name=rarity~="RARE" and lines[2] or nil,corrupted=corrupted,links=links}
 end
 local function unique(parent,tag,id)
     local found

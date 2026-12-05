@@ -296,6 +296,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.referenceCompensationFixture={ok=pok and pfp==25 and pft==25}
 	local mok,mfp,mft=pcall(require("Modules.AIReferenceMarket").fixture)
 	self.referenceMarketFixture={ok=mok and mfp==54 and mft==54}
+	local eok,ep,et=pcall(require("Modules.AIReferenceEconomy").fixture)
+	self.referenceEconomyFixture={ok=eok and ep==15 and et==15}
 	local cok3,cp3,ct3=pcall(require("Modules.AIReferenceCurrencyChannel").fixture)
 	self.referenceCurrencyFixture={ok=cok3 and cp3==18 and ct3==18}
 	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23
@@ -1399,6 +1401,7 @@ function AIOptimiserTabClass:OpenReferenceMarket()
 	elseif context then valid,result=pcall(market.plan,run,snapshot,context,nil,nil,os.time())
 	else valid,result=pcall(market.inspect,run,snapshot,os.time()) end
 	run.marketView=valid and result or nil
+	run.economyHint=nil;run.economyNextPoll=nil
 	self.referenceCompensationPage=false;self.referenceMarketPage=true
 end
 function AIOptimiserTabClass:ReferenceMarketScope()
@@ -1424,7 +1427,7 @@ function AIOptimiserTabClass:ReferenceMarketScope()
 		local context={league=league,realm=controls.realm.buf,patch=controls.patch.buf}
 		local valid,view=pcall(require("Modules.AIReferenceMarket").plan,run,snapshot,context,nil,nil,os.time())
 		if not valid then notice="Invalid market scope; no changes applied.";return end
-		run.marketContext=context;run.marketView=view;run.marketReceipt=nil;run.marketNotice="Market scope selected; retrieval not authorised."
+		run.marketContext=context;run.marketView=view;run.marketReceipt=nil;run.economyHint=nil;run.economyNextPoll=nil;run.marketNotice="Market scope selected; retrieval not authorised."
 		main:ClosePopup()
 	end)
 	controls.cancel=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{190,151,120,26},"Cancel",function() main:ClosePopup() end)
@@ -1489,6 +1492,25 @@ function AIOptimiserTabClass:PollReferenceCurrency(run,snapshot)
 		run.marketNotice="Currency evidence expired; fresh approval required."
 	end
 end
+function AIOptimiserTabClass:PollReferenceEconomy(run,view,league)
+	local scope=view.scope
+	if not self.referenceEconomyFixture.ok or not scope or scope.league~=league or scope.realm~="pc" then
+		run.economyHint=nil;run.economyScope=nil;run.economyNextPoll=nil;return nil
+	end
+	local now=os.time()
+	if run.economyScope~=scope or not run.economyNextPoll or GetTime()>=run.economyNextPoll then
+		run.economyScope=scope;run.economyNextPoll=GetTime()+30000;run.economyHint=nil
+		local adapter=require("Modules.AIReferenceEconomy")
+		local ok,data=pcall(adapter.read)
+		if ok and data then
+			local valid,hints=pcall(adapter.plan,view,data,now)
+			if valid then run.economyHint=hints end
+		end
+	end
+	local hint=run.economyHint
+	if hint and (now<hint.validatedAt or now-hint.validatedAt>1800) then run.economyHint=nil end
+	return run.economyHint
+end
 function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 	if not run or run.state~="complete" or not self.referenceMarketFixture.ok then
 		drawWrapped(x,y+108,width,"Market analysis unavailable; complete approved native experiments.");return
@@ -1501,10 +1523,11 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 	end
 	local source=view.sourcePlan
 	local scope=view.scope
-	drawWrapped(x,y+108,width,"Reference acquisition plan: exact comparables and native functional obligations. Currency only on explicit approval.")
+	local hints=self:PollReferenceEconomy(run,view,league)
+	drawWrapped(x,y+108,width,"Reference acquisition: exact comparables and functional obligations. Local aggregate hints are unverified; never exact valuations.")
 	drawRow(x,y+166,width,"Market scope",scope and scope.league==league and (scope.league.." / "..scope.realm.." / "..scope.patch) or "Not selected")
 	drawRow(x,y+186,width,"Equipment planned / priced",number(#source.requests).." / "..number(view.priced).." | ordinary slots only")
-	drawRow(x,y+206,width,"Equipment evidence","Permitted provider required")
+	drawRow(x,y+206,width,"Aggregate unique hints",hints and (number(hints.hinted).." / "..number(#source.requests).." | local snapshot, realm/patch unverified") or "Awaiting backend economy snapshot")
 	local currencyStatus=not self.referenceCurrencyFixture.ok and "Self-check failed" or not require("Modules.AIReferenceCurrencyChannel").ready() and "Provider identity / permission not configured" or "Ready for explicit approval"
 	if run.marketJob then currencyStatus="Pending"
 	elseif run.marketReceipt then currencyStatus=source.currency.status.." | historical, patch label unverified" end
@@ -1513,8 +1536,13 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 	if run.marketReceipt and os.time()>=run.marketReceipt.hour+3600 and os.time()-run.marketReceipt.hour-3600<=10800 then
 		for _,c in ipairs({"divine","mirror"}) do local r=view.rateEvidence[c];if r and r.valid then rates[#rates+1]=string.format("%s: %.2f chaos",c,r.value) end end
 	end
-	drawRow(x,y+266,width,"Historical traded-volume ratio",#rates>0 and table.concat(rates," | ") or "Unknown")
-	drawRow(x,y+246,width,"Economic ranking","Unavailable; no observed item prices")
+		if #rates==0 and hints then
+		for _,c in ipairs({"divine","mirror"}) do if hints.currency[c] then rates[#rates+1]=string.format("%s: %.2f chaos",c,hints.currency[c]) end end
+		drawRow(x,y+266,width,"Aggregate conversion hints",#rates>0 and table.concat(rates," | ") or "Unknown")
+	else
+		drawRow(x,y+266,width,"Historical traded-volume ratio",#rates>0 and table.concat(rates," | ") or "Unknown")
+	end
+	drawRow(x,y+246,width,"Economic ranking","Unavailable; aggregate hints are not exact prices")
 	if run.marketNotice then drawWrapped(x,y+286,width,run.marketNotice) end
 	for i,r in ipairs(source.requests) do
 		local yy=y+314+(i-1)*28
@@ -1528,7 +1556,10 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 			while #s>0 and DrawStringWidth(12,"VAR",s.."...")>width-12 do s=s:sub(1,-2) end
 			return s.."..."
 		end
-		drawRow(x,yy,width,number(r.functionalRank)..". "..r.slot,r.classification:gsub("_"," ").." | unknown")
+				local hint=hints and hints.hints[r.slot]
+		local value=hint and string.format("aggregate %.2f-%.2fc",hint.low,hint.high) or "unknown"
+		drawRow(x,yy,width,number(r.functionalRank)..". "..r.slot,r.classification:gsub("_"," ").." | "..value)
+		if hint then text=text.." | "..number(hint.variants).." variants; min listings "..number(hint.minListings).." | not exact" end
 		DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..bound(text))
 	end
 end
