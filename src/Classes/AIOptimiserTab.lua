@@ -300,6 +300,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.referenceEconomyFixture={ok=eok and ep==28 and et==28}
 	local qok,qp,qt=pcall(require("Modules.AIReferenceEconomy").priorityFixture)
 	self.referenceEconomicPriorityFixture={ok=qok and qp==19 and qt==19}
+	local fok,fp,ft=pcall(require("Modules.AIReferenceComparable").fixture)
+	self.referenceComparableFixture={ok=fok and fp==28 and ft==28}
 	local cok3,cp3,ct3=pcall(require("Modules.AIReferenceCurrencyChannel").fixture)
 	self.referenceCurrencyFixture={ok=cok3 and cp3==18 and ct3==18}
 	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23
@@ -1551,6 +1553,11 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 		drawRow(x,y+266,width,"Historical traded-volume ratio",#rates>0 and table.concat(rates," | ") or "Unknown")
 	end
 	drawRow(x,y+246,width,"Investigation groups E / P / C / U",priority and (number(priority.lanes[1]).." / "..number(priority.lanes[2]).." / "..number(priority.lanes[3]).." / "..number(priority.lanes[4])) or "Unavailable; functional order retained")
+	local comparable
+	if priority and scope and scope.league==league and self.referenceComparableFixture.ok then
+		local ok,result=pcall(require("Modules.AIReferenceComparable").plan,view,hints,os.time())
+		if ok then comparable=result end
+	end
 	local requests=source.requests
 	if priority then
 		local bySlot={};for _,r in ipairs(requests) do bySlot[r.slot]=r end
@@ -1558,7 +1565,7 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 		for _,g in ipairs(priority.groups) do
 			for _,r in ipairs(g.rows) do requests[#requests+1]=assert(bySlot[r.slot]) end
 		end
-		drawWrapped(x,y+286,width,"C order uses highest individual context value, never summed group cost. Unpriced groups are not low-value. All groups need native retest.")
+		drawWrapped(x,y+286,width,comparable and ("Comparable research: "..number(#comparable.groups).." groups / "..number(comparable.items).." items; "..number(comparable.mirrorRoutes).." mirror/craft research routes each. Evidence required; no alternatives validated.") or "Comparable research unavailable; C order is contextual, not summed cost. All groups need native retest.")
 	elseif run.marketNotice then drawWrapped(x,y+286,width,run.marketNotice) end
 	for i,r in ipairs(requests) do
 		local yy=y+314+(i-1)*28

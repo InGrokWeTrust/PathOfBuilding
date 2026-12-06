@@ -185,6 +185,7 @@ class EngineEquivalenceTests(unittest.TestCase):
         v14=dict(before)
         v14.update(REVIEWED_ADDITIONS)
         v16={path:list(mapping)[-1] for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        v16.update(REVIEWED_ADDITIONS)
         for path,mapping in REVIEWED_ADDITION_EQUIVALENCE.items():
             new,old=next(iter(mapping.items()))
             self.assertEqual(old,REVIEWED_ADDITIONS[path])
@@ -206,6 +207,18 @@ class EngineEquivalenceTests(unittest.TestCase):
                 candidate[path]=new
                 self.assertEqual(self.identity("b"*40,candidate),expected)
         self.assertGreaterEqual(sum(len(m) for m in REVIEWED_ADDITION_EQUIVALENCE.values()),2)
+
+    def test_v18_comparable_projection_exact_identity(self):
+        base={path:next(iter(mapping.values())) for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        latest={path:list(mapping)[-1] for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        latest.update(REVIEWED_ADDITIONS)
+        for path,mapping in REVIEWED_ADDITION_EQUIVALENCE.items():
+            latest[path]=list(mapping)[-1]
+        self.assertEqual(self.identity("a"*40,base),self.identity("b"*40,latest))
+        path="src/Modules/AIReferenceComparable.lua"
+        self.assertEqual(latest[path],"cf3728d313b41cad013f3ecc57c84c55bf366ec6")
+        latest[path]="f"*40
+        self.assertNotEqual(self.identity("a"*40,base),self.identity("b"*40,latest))
 
     def test_unknown_market_addition_invalidates(self):
         before={}
