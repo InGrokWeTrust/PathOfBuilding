@@ -232,6 +232,23 @@ class EngineEquivalenceTests(unittest.TestCase):
         latest[path]="f"*40
         self.assertNotEqual(self.identity("a"*40,base),self.identity("b"*40,latest))
 
+    def test_v20_catalogue_discovery_preserves_exact_native_identity(self):
+        base={path:next(iter(mapping.values())) for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        latest={path:list(mapping)[-1] for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        latest.update(REVIEWED_ADDITIONS)
+        for path,mapping in REVIEWED_ADDITION_EQUIVALENCE.items():
+            latest[path]=list(mapping)[-1]
+        self.assertEqual(self.identity("a"*40,base),self.identity("b"*40,latest))
+        for path,sha in {
+            "src/Modules/AIReferenceAlternatives.lua":"243d676b96400e7e5623a4133c6b12d1144d7020",
+            "src/Modules/AIReferenceContribution.lua":"c3d027f58f699b9ecaded81a91033ab486d24bf8",
+            "src/Classes/AIOptimiserTab.lua":"21fa01aa74bdea877e54f97e5d0f9cbcbd9081ae",
+        }.items():
+            self.assertEqual(latest[path],sha)
+            changed=dict(latest)
+            changed[path]="f"*40
+            self.assertNotEqual(self.identity("a"*40,base),self.identity("b"*40,changed))
+
     def test_unknown_market_addition_invalidates(self):
         before={}
         after={path:"f"*40 for path in REVIEWED_ADDITIONS}

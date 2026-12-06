@@ -304,6 +304,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.referenceComparableFixture={ok=fok and fp==28 and ft==28}
 	local aok,ap,at=pcall(require("Modules.AIReferenceAcquisition").fixture)
 	self.referenceAcquisitionFixture={ok=aok and ap==32 and at==32}
+	local altok,altp,altt=pcall(require("Modules.AIReferenceAlternatives").fixture)
+	self.referenceAlternativesFixture={ok=altok and altp==27 and altt==27}
 	local cok3,cp3,ct3=pcall(require("Modules.AIReferenceCurrencyChannel").fixture)
 	self.referenceCurrencyFixture={ok=cok3 and cp3==18 and ct3==18}
 	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23
@@ -336,12 +338,23 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.controls.reference_market.enabled=function()
 		return self.referenceMarketFixture.ok and self.referenceContribution and self.referenceContribution.state=="complete"
 	end
+	self.controls.reference_alternatives=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{1000,149,170,26},function()
+			local run=self.referenceContribution
+			return run and run.alternativePage and "Market results" or "Test alternatives"
+		end,function() self:OpenReferenceAlternatives() end)
+	self.controls.reference_alternatives.enabled=function()
+		local run=self.referenceContribution
+		return self.referenceAlternativesFixture.ok and run and run.state=="complete" and not run.marketJob
+	end
 	self.controls.reference_currency=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{820,149,170,26},"Fetch currency",function() self:ConfirmReferenceCurrency() end)
 	self.controls.reference_currency.enabled=function()
 		local run=self.referenceContribution
 		return self.referenceMarketFixture.ok and self.referenceCurrencyFixture.ok and run and run.state=="complete"
-			and run.marketContext and not run.marketJob and require("Modules.AIReferenceCurrencyChannel").ready()
+			and run.marketContext and not run.marketJob
+			and not (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating"))
+			and require("Modules.AIReferenceCurrencyChannel").ready()
 	end
 	local copy=require("Modules.AIRecoveryCopy")
 	local copyOK,cp,cn=pcall(copy.fixture)
@@ -1408,7 +1421,40 @@ function AIOptimiserTabClass:OpenReferenceMarket()
 	else valid,result=pcall(market.inspect,run,snapshot,os.time()) end
 	run.marketView=valid and result or nil
 	run.economyHint=nil;run.economyNextPoll=nil
-	self.referenceCompensationPage=false;self.referenceMarketPage=true
+	self.referenceCompensationPage=false;self.referenceMarketPage=true;run.alternativePage=false
+end
+function AIOptimiserTabClass:OpenReferenceAlternatives()
+	local run=self.referenceContribution
+	if not self.referenceAlternativesFixture.ok or not run or run.state~="complete" or run.marketJob then return end
+	local ok,target,snapshot=pcall(self.ReferenceContributionContext,self)
+	if not ok or target~=run.target then return end
+	if run.alternativePage then run.alternativePage=false;return end
+	run.alternativePage=true
+	if run.alternatives then return end
+	local made,alternatives=pcall(require("Modules.AIReferenceAlternatives").nativeStart,snapshot,run,liveTargetVersion,treeVersions)
+	run.alternatives=made and alternatives or nil
+end
+function AIOptimiserTabClass:DrawReferenceAlternatives(x,y,width,run)
+	drawWrapped(x,y+108,width,"Local catalogue hypotheses; whole-build native evaluation. Prices, patch availability, item legality and sustained uptime are unverified.")
+	local alt=run.alternatives
+	if not alt then drawWrapped(x,y+166,width,"Catalogue discovery unavailable; no candidates evaluated.");return end
+	local summary=require("Modules.AIReferenceAlternatives").summary(alt)
+	drawRow(x,y+166,width,"Candidate evaluations",number(#alt.results).."/"..number(#alt.candidates).." | "..alt.state)
+	drawRow(x,y+186,width,"Measured / both floors met / unavailable",number(summary.measured).." / "..number(summary.configuredEquivalent).." / "..number(summary.unavailable))
+	drawRow(x,y+206,width,"Approved minimum DPS / EHP",string.format("%.2f / %.2f",alt.target.minimumDPS,alt.target.minimumEHP))
+	drawRow(x,y+226,width,"Paired groups deferred",number(alt.pairedGroupsDeferred).." | joint evaluation required")
+	drawWrapped(x,y+246,width,"No purchases, recommendations or savings confirmed. One catalogue hypothesis per independent slot; price unknown.")
+	for i,c in ipairs(alt.candidates) do
+		local yy=y+286+(i-1)*36
+		if yy>self.y+self.height-50 then break end
+		local r=alt.results[i]
+		local status=r and r.status or (i==alt.index and alt.state=="calculating" and "Calculating" or "Pending")
+		if r and r.dps then status=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",r.dpsPct,r.ehpPct,r.status) end
+		drawRow(x,yy,width,c.slot.." | "..c.catalogueName,status)
+		local detail=c.catalogueBase.." | role keyword matches "..number(c.roleMatches).." | price unknown"
+		if r and r.diagnostic then detail=detail.." | "..r.diagnostic end
+		DrawString(x+8,yy+15,"LEFT",12,"VAR","^8"..fitText(detail,width-12))
+	end
 end
 function AIOptimiserTabClass:ReferenceMarketScope()
 	local run=self.referenceContribution
@@ -1442,7 +1488,8 @@ end
 function AIOptimiserTabClass:ConfirmReferenceCurrency()
 	local channel=require("Modules.AIReferenceCurrencyChannel")
 	local run=self.referenceContribution
-	if not self.referenceCurrencyFixture.ok or not channel.ready() or not run or run.marketJob or not run.marketContext then return end
+	if not self.referenceCurrencyFixture.ok or not channel.ready() or not run or run.marketJob or not run.marketContext
+		or (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating")) then return end
 	local context=run.marketContext
 	local ok,t,snapshot=pcall(self.ReferenceContributionContext,self)
 	if not ok or t~=run.target or run.state~="complete" or not self.replicationPreferences
@@ -1457,7 +1504,8 @@ function AIOptimiserTabClass:ConfirmReferenceCurrency()
 	controls.confirm=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{20,145,170,26},"Authorise one fetch",function()
 		local valid,target,current=pcall(self.ReferenceContributionContext,self)
 		if not valid or target~=run.target or self.referenceContribution~=run or run.marketContext~=context
-			or run.marketJob or not self.replicationPreferences or self.replicationPreferences.league~=context.league
+			or run.marketJob or (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating"))
+			or not self.replicationPreferences or self.replicationPreferences.league~=context.league
 			or hour~=math.floor(os.time()/3600)*3600-3600 then notice="Scope or hour changed; reopen this dialog.";return end
 		local made,view=pcall(require("Modules.AIReferenceMarket").plan,run,current,context,nil,nil,os.time())
 		if not made then notice="Approved reference cannot be verified.";return end
@@ -1571,7 +1619,7 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 		for _,g in ipairs(priority.groups) do
 			for _,r in ipairs(g.rows) do requests[#requests+1]=assert(bySlot[r.slot]) end
 		end
-		drawWrapped(x,y+286,width,acquisition and ("Evidence items exact/context/unknown: "..number(acquisition.exactItems).."/"..number(acquisition.contextItems).."/"..number(acquisition.unknownItems).."; manual complete groups "..number(acquisition.completeManualGroups).."/"..number(#acquisition.plan.groups).." ("..acquisition.manualStatus.."). No alternatives validated.") or "Acquisition research unavailable; C order is contextual, not summed cost. All groups need native retest.")
+		drawWrapped(x,y+286,width,acquisition and ("Evidence items exact/context/unknown: "..number(acquisition.exactItems).."/"..number(acquisition.contextItems).."/"..number(acquisition.unknownItems).."; manual complete groups "..number(acquisition.completeManualGroups).."/"..number(#acquisition.plan.groups).." ("..acquisition.manualStatus.."). No market-confirmed alternatives.") or "Acquisition research unavailable; C order is contextual, not summed cost. All groups need native retest.")
 	elseif run.marketNotice then drawWrapped(x,y+286,width,run.marketNotice) end
 	for i,r in ipairs(requests) do
 		local yy=y+314+(i-1)*28
@@ -1700,14 +1748,23 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 			-- Do not dispatch or accept while another native operation is busy.
 		elseif not ok or target~=run.target then
 			self.referenceContribution=nil;run=nil
-		elseif run.state=="complete" and (run.marketJob or run.marketReceipt) then
-			self:PollReferenceCurrency(run,why)
+		elseif run.state=="complete" then
+			if run.marketJob or run.marketReceipt then self:PollReferenceCurrency(run,why) end
+			local alt=run.alternatives
+			if not run.marketJob and alt and alt.target==target and (alt.state=="ready" or alt.state=="calculating") then
+				local advanced=pcall(require("Modules.AIReferenceAlternatives").advance,alt,require("Modules.AIReferenceChannel"))
+				if not advanced then alt.state="blocked" end
+			end
 		elseif run.state=="ready" or run.state=="calculating" then
 			local advanced=pcall(require("Modules.AIReferenceContribution").advance,run,require("Modules.AIReferenceChannel"))
 			if not advanced then run.state="blocked" end
 		end
 	end
-	if self.referenceMarketPage then self:DrawReferenceMarket(x,y,width,run);return end
+	if self.referenceMarketPage then
+		if run and run.alternativePage then self:DrawReferenceAlternatives(x,y,width,run)
+		else self:DrawReferenceMarket(x,y,width,run) end
+		return
+	end
 	if self.referenceCompensationPage then self:DrawReferenceCompensation(x,y,width,run);return end
 	drawWrapped(x,y+108,width,"Equipment contribution: removals and same-base weapon controls. No build changes, offers or recommendations.")
 	if not run then
@@ -2319,6 +2376,10 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	self.controls.reference_market.shown=function()
 		return wide and self.panelId=="reference" and self.width>=1004 and self.referenceContributionPage and not self.referenceCompensationPage
 			and self.referenceContribution and self.referenceContribution.state=="complete" and self.referenceMarketFixture.ok
+	end
+	self.controls.reference_alternatives.shown=function()
+		return wide and self.panelId=="reference" and self.width>=1184 and self.referenceContributionPage and self.referenceMarketPage
+			and self.referenceContribution and self.referenceContribution.state=="complete"
 	end
 	self.controls.reference_currency.shown=function()
 		return wide and self.panelId=="reference" and self.width>=1004 and self.referenceContributionPage and self.referenceMarketPage

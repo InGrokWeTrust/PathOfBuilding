@@ -137,9 +137,15 @@ local function encode(s)
 end
 -- Same-base diagnostic replacement: insert exactly one new item and change
 -- exactly one selected slot assignment. All original items remain byte intact.
-function M.replacement(snapshot,removal,gameVersion,versions,makeBase)
+function M.replacement(snapshot,removal,gameVersion,versions,makeBase,kind)
     local ref=require("Modules.AIReferenceReplication")
-    assert(removal.slot=="Weapon 1" or removal.slot=="Weapon 2")
+    if kind=="catalogue_candidate" then
+        local allowed=false
+        for _,slot in ipairs(slots) do if removal.slot==slot then allowed=true end end
+        assert(allowed)
+    else
+        assert(kind==nil and (removal.slot=="Weapon 1" or removal.slot=="Weapon 2"))
+    end
     local meta=assert(ref.inspect(snapshot.raw,gameVersion,versions))
     local root=assert(parse(snapshot.raw))
     local selected,items,set=inventory(root,meta)
