@@ -302,6 +302,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.referenceEconomicPriorityFixture={ok=qok and qp==19 and qt==19}
 	local fok,fp,ft=pcall(require("Modules.AIReferenceComparable").fixture)
 	self.referenceComparableFixture={ok=fok and fp==28 and ft==28}
+	local aok,ap,at=pcall(require("Modules.AIReferenceAcquisition").fixture)
+	self.referenceAcquisitionFixture={ok=aok and ap==32 and at==32}
 	local cok3,cp3,ct3=pcall(require("Modules.AIReferenceCurrencyChannel").fixture)
 	self.referenceCurrencyFixture={ok=cok3 and cp3==18 and ct3==18}
 	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23
@@ -1499,12 +1501,16 @@ end
 function AIOptimiserTabClass:PollReferenceEconomy(run,view,league)
 	local scope=view.scope
 	if not self.referenceEconomyFixture.ok or not scope or scope.league~=league or scope.realm~="pc" then
-		run.economyHint=nil;run.economyScope=nil;run.economyNextPoll=nil;return nil
+		run.economyHint=nil;run.economyScope=nil;run.economyNextPoll=nil;run.acquisitionBatch=nil;return nil
 	end
 	local now=os.time()
 	if run.economyScope~=scope or not run.economyNextPoll or GetTime()>=run.economyNextPoll
 		or (run.economyHint and run.economyHint.viewIdentity~=view) then
-		run.economyScope=scope;run.economyNextPoll=GetTime()+30000;run.economyHint=nil
+		run.economyScope=scope;run.economyNextPoll=GetTime()+30000;run.economyHint=nil;run.acquisitionBatch=nil
+		if self.referenceAcquisitionFixture.ok then
+			local valid,batch=pcall(require("Modules.AIReferenceAcquisition").read)
+			if valid then run.acquisitionBatch=batch else run.acquisitionBatch=false end
+		end
 		local adapter=require("Modules.AIReferenceEconomy")
 		local ok,data=pcall(adapter.read)
 		if ok and data then
@@ -1553,10 +1559,10 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 		drawRow(x,y+266,width,"Historical traded-volume ratio",#rates>0 and table.concat(rates," | ") or "Unknown")
 	end
 	drawRow(x,y+246,width,"Investigation groups E / P / C / U",priority and (number(priority.lanes[1]).." / "..number(priority.lanes[2]).." / "..number(priority.lanes[3]).." / "..number(priority.lanes[4])) or "Unavailable; functional order retained")
-	local comparable
-	if priority and scope and scope.league==league and self.referenceComparableFixture.ok then
-		local ok,result=pcall(require("Modules.AIReferenceComparable").plan,view,hints,os.time())
-		if ok then comparable=result end
+	local acquisition
+	if priority and scope and scope.league==league and self.referenceComparableFixture.ok and self.referenceAcquisitionFixture.ok then
+		local ok,result=pcall(require("Modules.AIReferenceAcquisition").collect,view,hints,run.acquisitionBatch,os.time())
+		if ok then acquisition=result end
 	end
 	local requests=source.requests
 	if priority then
@@ -1565,7 +1571,7 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 		for _,g in ipairs(priority.groups) do
 			for _,r in ipairs(g.rows) do requests[#requests+1]=assert(bySlot[r.slot]) end
 		end
-		drawWrapped(x,y+286,width,comparable and ("Comparable research: "..number(#comparable.groups).." groups / "..number(comparable.items).." items; "..number(comparable.mirrorRoutes).." mirror/craft research routes each. Evidence required; no alternatives validated.") or "Comparable research unavailable; C order is contextual, not summed cost. All groups need native retest.")
+		drawWrapped(x,y+286,width,acquisition and ("Evidence items exact/context/unknown: "..number(acquisition.exactItems).."/"..number(acquisition.contextItems).."/"..number(acquisition.unknownItems).."; manual complete groups "..number(acquisition.completeManualGroups).."/"..number(#acquisition.plan.groups).." ("..acquisition.manualStatus.."). No alternatives validated.") or "Acquisition research unavailable; C order is contextual, not summed cost. All groups need native retest.")
 	elseif run.marketNotice then drawWrapped(x,y+286,width,run.marketNotice) end
 	for i,r in ipairs(requests) do
 		local yy=y+314+(i-1)*28
@@ -1597,6 +1603,15 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 					or string.format(" | ~%.2f-%.2fd",hint.divineLow,hint.divineHigh)
 			end
 			text=text.." | "..limits..conversion.." | "..number(hint.variants).." rows; not exact"
+		end
+		if acquisition then
+			for _,scenario in ipairs(acquisition.scenarios) do
+				for _,cost in ipairs(scenario.items) do
+					if cost.slot==r.slot then
+						text=string.format("Manual %s %.2fc (unverified) | ",cost.kind,cost.scenarioChaos)..text
+					end
+				end
+			end
 		end
 		local prefix=group and (group.label.." / F"..number(r.functionalRank)) or ("F"..number(r.functionalRank))
 		if group and #group.rows>1 then

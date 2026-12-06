@@ -36,11 +36,11 @@ REVIEWED_EQUIVALENCE = {
     "src/Modules/AIReferencePersistence.lua": {"2a96625104c586760020135bc6dcc8d9db50fed6": "11d097a6d4f29a0b7b04fba43f4989626941c07a"},
     "src/Classes/TradeQuery.lua": {"92f290cc4729f857ee74c1fce980fc44184f4cfd": "669758397f115091c63c9e2aab3a43b890c05101"},
     "src/Modules/AIReferenceContribution.lua": {"6fa654d59b3bfb83e6cefa703ccbb36ec5b0cbd3": "a5507f0c3a3ecf31bda9b14693a3f9493dc8fedc"},
-    "src/Classes/AIOptimiserTab.lua": {"07977081b6c946329d2ec1e5f675f2dc4b7f6e8b": "b19e537f8946daf6f6e146191c271eca6f1d3ed1", "e86c59d8e857e24136d95309f97d7fa59472cea8": "b19e537f8946daf6f6e146191c271eca6f1d3ed1", "f9b7c286a1c70c3fe7d3a6eea399a32ec7edf48f": "b19e537f8946daf6f6e146191c271eca6f1d3ed1", "b0e09d3c759346da495b154c0bb82cd0f32be520": "b19e537f8946daf6f6e146191c271eca6f1d3ed1", "798f17b264fea08227d1e8d2afc42f4bab46b71d": "b19e537f8946daf6f6e146191c271eca6f1d3ed1"},
+    "src/Classes/AIOptimiserTab.lua": {"07977081b6c946329d2ec1e5f675f2dc4b7f6e8b": "b19e537f8946daf6f6e146191c271eca6f1d3ed1", "e86c59d8e857e24136d95309f97d7fa59472cea8": "b19e537f8946daf6f6e146191c271eca6f1d3ed1", "f9b7c286a1c70c3fe7d3a6eea399a32ec7edf48f": "b19e537f8946daf6f6e146191c271eca6f1d3ed1", "b0e09d3c759346da495b154c0bb82cd0f32be520": "b19e537f8946daf6f6e146191c271eca6f1d3ed1", "798f17b264fea08227d1e8d2afc42f4bab46b71d": "b19e537f8946daf6f6e146191c271eca6f1d3ed1", "64eab33cbbdf0f328895240cf182f0c55742039a": "b19e537f8946daf6f6e146191c271eca6f1d3ed1"},
     "src/Modules/AIReferenceMarket.lua": {"cce0dfe111a2d5ab48cf8fefc6e5b68c7cd76738": "fb1ba4c52ba22a87d704f3f9d71f628ea02b950a"},
 }
 # V14 exact addition: market-only local projection, never native assessment.
-REVIEWED_ADDITIONS = {"src/Modules/AIReferenceEconomy.lua": "2cda839509c61ee3b4926b5652c8f7f47ca1792c", "src/Modules/AIReferenceComparable.lua": "cf3728d313b41cad013f3ecc57c84c55bf366ec6"}
+REVIEWED_ADDITIONS = {"src/Modules/AIReferenceEconomy.lua": "2cda839509c61ee3b4926b5652c8f7f47ca1792c", "src/Modules/AIReferenceComparable.lua": "cf3728d313b41cad013f3ecc57c84c55bf366ec6", "src/Modules/AIReferenceAcquisition.lua": "61cc03a7d6f03c50316abc06838cb72915ee310a"}
 # V16 exact market display and aggregate context projection only.
 REVIEWED_ADDITION_EQUIVALENCE = {"src/Modules/AIReferenceEconomy.lua": {"1d5b20264fd5b077e775fc339b5e606e219f1078": "2cda839509c61ee3b4926b5652c8f7f47ca1792c", "7c85fb3c8ae81cd8e1558175c78a26adc00e60f9": "2cda839509c61ee3b4926b5652c8f7f47ca1792c"}}
 

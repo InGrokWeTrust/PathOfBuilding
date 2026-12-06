@@ -220,6 +220,18 @@ class EngineEquivalenceTests(unittest.TestCase):
         latest[path]="f"*40
         self.assertNotEqual(self.identity("a"*40,base),self.identity("b"*40,latest))
 
+    def test_v19_acquisition_projection_exact_identity(self):
+        base={path:next(iter(mapping.values())) for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        latest={path:list(mapping)[-1] for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        latest.update(REVIEWED_ADDITIONS)
+        for path,mapping in REVIEWED_ADDITION_EQUIVALENCE.items():
+            latest[path]=list(mapping)[-1]
+        self.assertEqual(self.identity("a"*40,base),self.identity("b"*40,latest))
+        path="src/Modules/AIReferenceAcquisition.lua"
+        self.assertEqual(latest[path],"61cc03a7d6f03c50316abc06838cb72915ee310a")
+        latest[path]="f"*40
+        self.assertNotEqual(self.identity("a"*40,base),self.identity("b"*40,latest))
+
     def test_unknown_market_addition_invalidates(self):
         before={}
         after={path:"f"*40 for path in REVIEWED_ADDITIONS}
