@@ -232,22 +232,42 @@ class EngineEquivalenceTests(unittest.TestCase):
         latest[path]="f"*40
         self.assertNotEqual(self.identity("a"*40,base),self.identity("b"*40,latest))
 
-    def test_v20_catalogue_discovery_preserves_exact_native_identity(self):
-        base={path:next(iter(mapping.values())) for path,mapping in REVIEWED_EQUIVALENCE.items()}
-        latest={path:list(mapping)[-1] for path,mapping in REVIEWED_EQUIVALENCE.items()}
-        latest.update(REVIEWED_ADDITIONS)
-        for path,mapping in REVIEWED_ADDITION_EQUIVALENCE.items():
-            latest[path]=list(mapping)[-1]
-        self.assertEqual(self.identity("a"*40,base),self.identity("b"*40,latest))
-        for path,sha in {
-            "src/Modules/AIReferenceAlternatives.lua":"243d676b96400e7e5623a4133c6b12d1144d7020",
+    def v20_projection(self):
+        # Pin the historical source projection, not insertion order in the
+        # current allowlists. Later versions must not change this test input.
+        return {
+            "src/Modules/AIReferencePersistence.lua":"2a96625104c586760020135bc6dcc8d9db50fed6",
+            "src/Classes/TradeQuery.lua":"92f290cc4729f857ee74c1fce980fc44184f4cfd",
             "src/Modules/AIReferenceContribution.lua":"c3d027f58f699b9ecaded81a91033ab486d24bf8",
             "src/Classes/AIOptimiserTab.lua":"21fa01aa74bdea877e54f97e5d0f9cbcbd9081ae",
-        }.items():
-            self.assertEqual(latest[path],sha)
-            changed=dict(latest)
-            changed[path]="f"*40
-            self.assertNotEqual(self.identity("a"*40,base),self.identity("b"*40,changed))
+            "src/Modules/AIReferenceMarket.lua":"cce0dfe111a2d5ab48cf8fefc6e5b68c7cd76738",
+            "src/Modules/AIReferenceEconomy.lua":"7c85fb3c8ae81cd8e1558175c78a26adc00e60f9",
+            "src/Modules/AIReferenceComparable.lua":"cf3728d313b41cad013f3ecc57c84c55bf366ec6",
+            "src/Modules/AIReferenceAcquisition.lua":"61cc03a7d6f03c50316abc06838cb72915ee310a",
+            "src/Modules/AIReferenceAlternatives.lua":"243d676b96400e7e5623a4133c6b12d1144d7020",
+        }
+
+    def assert_exact_projection(self, projection):
+        base={path:next(iter(mapping.values())) for path,mapping in REVIEWED_EQUIVALENCE.items()}
+        expected=self.identity("a"*40,base)
+        self.assertEqual(expected,self.identity("b"*40,projection))
+        # Every unknown blob must change the native engine identity, not just
+        # the two or three paths touched in the named release.
+        for path in projection:
+            with self.subTest(path=path):
+                changed=dict(projection)
+                changed[path]="f"*40
+                self.assertNotEqual(expected,self.identity("b"*40,changed))
+
+    def test_v20_catalogue_discovery_preserves_exact_native_identity(self):
+        self.assert_exact_projection(self.v20_projection())
+
+    def test_v21_modifier_experiments_preserve_exact_native_identity(self):
+        projection=self.v20_projection()
+        projection["src/Modules/AIReferenceModifiers.lua"]="ab893c2e13e3a2f99b48f3e0b8d4ee85e2f77a26"
+        projection["src/Classes/AIOptimiserTab.lua"]="40012242f8532b9ae5a4f21f791109c6e552bce3"
+        self.assert_exact_projection(projection)
+        self.assertEqual(self.identity("b"*40,self.v20_projection()),self.identity("c"*40,projection))
 
     def test_unknown_market_addition_invalidates(self):
         before={}

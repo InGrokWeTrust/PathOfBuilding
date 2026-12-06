@@ -306,6 +306,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.referenceAcquisitionFixture={ok=aok and ap==32 and at==32}
 	local altok,altp,altt=pcall(require("Modules.AIReferenceAlternatives").fixture)
 	self.referenceAlternativesFixture={ok=altok and altp==27 and altt==27}
+	local modok,modp,modt=pcall(require("Modules.AIReferenceModifiers").fixture)
+	self.referenceModifierFixture={ok=modok and modp==36 and modt==36}
 	local cok3,cp3,ct3=pcall(require("Modules.AIReferenceCurrencyChannel").fixture)
 	self.referenceCurrencyFixture={ok=cok3 and cp3==18 and ct3==18}
 	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23
@@ -333,8 +335,14 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		return self.referenceCompensationFixture.ok and self.referenceContribution and self.referenceContribution.state=="complete"
 	end
 	self.controls.reference_market=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
-		{820,185,170,26},function() return self.referenceMarketPage and "Market scope" or "Market intelligence" end,
-		function() if self.referenceMarketPage then self:ReferenceMarketScope() else self:OpenReferenceMarket() end end)
+		{820,185,170,26},function()
+			local run=self.referenceContribution
+			return self.referenceMarketPage and (run and run.modifierPage and "Market results" or "Market scope") or "Market intelligence"
+		end,function()
+			local run=self.referenceContribution
+			if self.referenceMarketPage and run and run.modifierPage then run.modifierPage=false
+			elseif self.referenceMarketPage then self:ReferenceMarketScope() else self:OpenReferenceMarket() end
+		end)
 	self.controls.reference_market.enabled=function()
 		return self.referenceMarketFixture.ok and self.referenceContribution and self.referenceContribution.state=="complete"
 	end
@@ -346,6 +354,19 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.controls.reference_alternatives.enabled=function()
 		local run=self.referenceContribution
 		return self.referenceAlternativesFixture.ok and run and run.state=="complete" and not run.marketJob
+			and not (run.modifiers and (run.modifiers.state=="ready" or run.modifiers.state=="calculating"))
+	end
+	self.controls.reference_modifiers=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{1000,185,170,26},function()
+			local run=self.referenceContribution
+			return run and run.modifierPage and "Next modifiers" or "Test modifiers"
+		end,function() self:OpenReferenceModifiers() end)
+	self.controls.reference_modifiers.enabled=function()
+		local run=self.referenceContribution
+		if not self.referenceModifierFixture.ok or not run or run.state~="complete" or run.marketJob
+			or (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating")) then return false end
+		if not run.modifierPage or not run.modifiers then return true end
+		return run.modifiers.state=="complete" and require("Modules.AIReferenceModifiers").summary(run.modifiers).pending>0
 	end
 	self.controls.reference_currency=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{820,149,170,26},"Fetch currency",function() self:ConfirmReferenceCurrency() end)
@@ -353,6 +374,7 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		local run=self.referenceContribution
 		return self.referenceMarketFixture.ok and self.referenceCurrencyFixture.ok and run and run.state=="complete"
 			and run.marketContext and not run.marketJob
+			and not (run.modifiers and (run.modifiers.state=="ready" or run.modifiers.state=="calculating"))
 			and not (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating"))
 			and require("Modules.AIReferenceCurrencyChannel").ready()
 	end
@@ -1421,15 +1443,16 @@ function AIOptimiserTabClass:OpenReferenceMarket()
 	else valid,result=pcall(market.inspect,run,snapshot,os.time()) end
 	run.marketView=valid and result or nil
 	run.economyHint=nil;run.economyNextPoll=nil
-	self.referenceCompensationPage=false;self.referenceMarketPage=true;run.alternativePage=false
+	self.referenceCompensationPage=false;self.referenceMarketPage=true;run.alternativePage=false;run.modifierPage=false
 end
 function AIOptimiserTabClass:OpenReferenceAlternatives()
 	local run=self.referenceContribution
-	if not self.referenceAlternativesFixture.ok or not run or run.state~="complete" or run.marketJob then return end
+	if not self.referenceAlternativesFixture.ok or not run or run.state~="complete" or run.marketJob
+		or (run.modifiers and (run.modifiers.state=="ready" or run.modifiers.state=="calculating")) then return end
 	local ok,target,snapshot=pcall(self.ReferenceContributionContext,self)
 	if not ok or target~=run.target then return end
 	if run.alternativePage then run.alternativePage=false;return end
-	run.alternativePage=true
+	run.modifierPage=false;run.alternativePage=true
 	if run.alternatives then return end
 	local made,alternatives=pcall(require("Modules.AIReferenceAlternatives").nativeStart,snapshot,run,liveTargetVersion,treeVersions)
 	run.alternatives=made and alternatives or nil
@@ -1454,6 +1477,46 @@ function AIOptimiserTabClass:DrawReferenceAlternatives(x,y,width,run)
 		local detail=c.catalogueBase.." | role keyword matches "..number(c.roleMatches).." | price unknown"
 		if r and r.diagnostic then detail=detail.." | "..r.diagnostic end
 		DrawString(x+8,yy+15,"LEFT",12,"VAR","^8"..fitText(detail,width-12))
+	end
+end
+function AIOptimiserTabClass:OpenReferenceModifiers()
+	local run=self.referenceContribution
+	if not self.referenceModifierFixture.ok or not run or run.state~="complete" or run.marketJob
+		or (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating")) then return end
+	local ok,target,snapshot=pcall(self.ReferenceContributionContext,self)
+	if not ok or target~=run.target then return end
+	local module=require("Modules.AIReferenceModifiers")
+	local prior=run.modifierPage
+	run.alternativePage=false;run.modifierPage=true
+	if not run.modifiers then
+		local made,modifiers=pcall(module.nativeStart,snapshot,run,liveTargetVersion,treeVersions)
+		run.modifiers=made and modifiers or nil
+	elseif prior and run.modifiers.state=="complete" and module.summary(run.modifiers).pending>0 then
+		local made=pcall(module.nativeNext,run.modifiers,snapshot,liveTargetVersion,treeVersions)
+		if not made then run.modifiers.state="blocked" end
+	end
+end
+function AIOptimiserTabClass:DrawReferenceModifiers(x,y,width,run)
+	drawWrapped(x,y+108,width,"Modifier-line counterfactuals only: exact saved roll data retained. No legal replacement, price, or sustained uptime inferred.")
+	local mod=run.modifiers
+	if not mod then drawWrapped(x,y+166,width,"Modifier inventory unavailable; no experiment dispatched.");return end
+	local summary=require("Modules.AIReferenceModifiers").summary(mod)
+	drawRow(x,y+166,width,"Current batch",number(#mod.results).."/"..number(#mod.candidates).." | "..mod.state)
+	drawRow(x,y+186,width,"Inventory / measured / deferred",number(summary.total).." / "..number(summary.measured).." / "..number(summary.deferred))
+	drawRow(x,y+206,width,"Preserve or compensate / review / pending",number(summary.requirePreservation).." / "..number(summary.review).." / "..number(summary.pending))
+	drawRow(x,y+226,width,"Items with unavailable inventory",number(summary.unavailableItems).." | ordinary equipment only")
+	drawWrapped(x,y+246,width,"Each row is a native line, not necessarily an affix. Linked dependencies and unmeasured effects require further testing.")
+	for i,c in ipairs(mod.candidates) do
+		local yy=y+286+(i-1)*28
+		if yy>self.y+self.height-36 then break end
+		local row=mod.rows[c.rowIndex]
+		local r=row.result
+		local status=row.requirement and row.requirement.classification or (i==mod.index and mod.state=="calculating" and "Calculating" or "Pending")
+		if r and r.dps then status=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",r.dpsPct,r.ehpPct,status) end
+		drawRow(x,yy,width,row.slot.." | "..row.kind,status)
+		local text=row.line.." | "..table.concat(row.hints,", ")
+		if r and r.diagnostic then text=text.." | "..r.diagnostic end
+		DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(text,width-12))
 	end
 end
 function AIOptimiserTabClass:ReferenceMarketScope()
@@ -1489,6 +1552,7 @@ function AIOptimiserTabClass:ConfirmReferenceCurrency()
 	local channel=require("Modules.AIReferenceCurrencyChannel")
 	local run=self.referenceContribution
 	if not self.referenceCurrencyFixture.ok or not channel.ready() or not run or run.marketJob or not run.marketContext
+		or (run.modifiers and (run.modifiers.state=="ready" or run.modifiers.state=="calculating"))
 		or (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating")) then return end
 	local context=run.marketContext
 	local ok,t,snapshot=pcall(self.ReferenceContributionContext,self)
@@ -1504,7 +1568,8 @@ function AIOptimiserTabClass:ConfirmReferenceCurrency()
 	controls.confirm=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{20,145,170,26},"Authorise one fetch",function()
 		local valid,target,current=pcall(self.ReferenceContributionContext,self)
 		if not valid or target~=run.target or self.referenceContribution~=run or run.marketContext~=context
-			or run.marketJob or (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating"))
+			or run.marketJob or (run.modifiers and (run.modifiers.state=="ready" or run.modifiers.state=="calculating"))
+			or (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating"))
 			or not self.replicationPreferences or self.replicationPreferences.league~=context.league
 			or hour~=math.floor(os.time()/3600)*3600-3600 then notice="Scope or hour changed; reopen this dialog.";return end
 		local made,view=pcall(require("Modules.AIReferenceMarket").plan,run,current,context,nil,nil,os.time())
@@ -1750,8 +1815,13 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 			self.referenceContribution=nil;run=nil
 		elseif run.state=="complete" then
 			if run.marketJob or run.marketReceipt then self:PollReferenceCurrency(run,why) end
+			local mod=run.modifiers
 			local alt=run.alternatives
-			if not run.marketJob and alt and alt.target==target and (alt.state=="ready" or alt.state=="calculating") then
+			if not run.marketJob and mod and mod.target==target and (mod.state=="ready" or mod.state=="calculating") then
+				local advanced=pcall(require("Modules.AIReferenceModifiers").advance,mod,require("Modules.AIReferenceChannel"))
+				if not advanced then mod.state="blocked" end
+				if mod.state=="complete" then run.modifierRequirements=require("Modules.AIReferenceModifiers").requirements(mod) end
+			elseif not run.marketJob and alt and alt.target==target and (alt.state=="ready" or alt.state=="calculating") then
 				local advanced=pcall(require("Modules.AIReferenceAlternatives").advance,alt,require("Modules.AIReferenceChannel"))
 				if not advanced then alt.state="blocked" end
 			end
@@ -1761,7 +1831,8 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 		end
 	end
 	if self.referenceMarketPage then
-		if run and run.alternativePage then self:DrawReferenceAlternatives(x,y,width,run)
+		if run and run.modifierPage then self:DrawReferenceModifiers(x,y,width,run)
+		elseif run and run.alternativePage then self:DrawReferenceAlternatives(x,y,width,run)
 		else self:DrawReferenceMarket(x,y,width,run) end
 		return
 	end
@@ -2376,6 +2447,10 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	self.controls.reference_market.shown=function()
 		return wide and self.panelId=="reference" and self.width>=1004 and self.referenceContributionPage and not self.referenceCompensationPage
 			and self.referenceContribution and self.referenceContribution.state=="complete" and self.referenceMarketFixture.ok
+	end
+	self.controls.reference_modifiers.shown=function()
+		return wide and self.panelId=="reference" and self.width>=1184 and self.referenceContributionPage and self.referenceMarketPage
+			and self.referenceContribution and self.referenceContribution.state=="complete"
 	end
 	self.controls.reference_alternatives.shown=function()
 		return wide and self.panelId=="reference" and self.width>=1184 and self.referenceContributionPage and self.referenceMarketPage
