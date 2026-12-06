@@ -134,7 +134,7 @@ function M.render(entry,original,bases,parseItem)
     end)
     return ok and result or nil
 end
-function M.select(snapshot,view,gameVersion,versions,catalogue,bases,parseItem)
+function M.select(snapshot,view,gameVersion,versions,catalogue,bases,parseItem,requirements)
     local priority=require("Modules.AIReferenceEconomy").prioritise(view,nil,1)
     local contribution=require("Modules.AIReferenceContribution")
     local out,seen,skipped={}, {},0
@@ -142,6 +142,9 @@ function M.select(snapshot,view,gameVersion,versions,catalogue,bases,parseItem)
         if #group.rows~=1 then skipped=skipped+1
         elseif #out<8 then
             local row=group.rows[1]
+            local slotReq=requirements and requirements.bySlot[row.slot]
+            if slotReq then assert(slotReq.itemId==row.itemId) end
+            local options={}
             for _,entry in ipairs(M.rank(row,catalogue,bases)) do
                 local ok,candidate=pcall(contribution.replacement,snapshot,
                     {slot=row.slot,itemId=row.itemId,functions={}},gameVersion,versions,
@@ -154,9 +157,40 @@ function M.select(snapshot,view,gameVersion,versions,catalogue,bases,parseItem)
                     seen[candidate.hash]=true
                     candidate.catalogueName=entry.name;candidate.catalogueBase=entry.base
                     candidate.roleMatches=entry.matches;candidate.cost={status="unknown",marketConfirmed=0}
-                    out[#out+1]=candidate;break
+                    if slotReq then
+                        local items=require("Modules.AIReferenceModifiers")
+                        local generated=assert(candidate.snapshot.raw)
+                        -- Parse the exact rendered candidate, not the catalogue keywords.
+                        -- The candidate is already round-trip checked by M.render.
+                        local xml,err=common.xml.ParseXML(generated)
+                        if not err and xml and xml[1] then
+                            for _,node in ipairs(xml[1]) do
+                                if type(node)=="table" and node.elem=="Items" then
+                                    for _,item in ipairs(node) do
+                                        if type(item)=="table" and item.elem=="Item" and tonumber(item.attrib.id)==candidate.replacementId then
+                                            local raw=rawItem(item)
+                                            if raw then
+                                                local parsedOK,parsed=pcall(parseItem,raw)
+                                                if parsedOK and parsed then candidate.mechanicalEvidence=items.catalogueEvidence(slotReq,parsed) end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    options[#options+1]=candidate
+                    if not slotReq then break end
                 end
             end
+            -- Stable tie break: retain prior catalogue order. A stat-name
+            -- overlap is a research priority, never equivalence certification.
+            local best
+            for _,c in ipairs(options) do
+                if not best or (c.mechanicalEvidence and (not best.mechanicalEvidence or
+                    c.mechanicalEvidence.matched>best.mechanicalEvidence.matched)) then best=c end
+            end
+            if best then out[#out+1]=best end
         end
     end
     return out,skipped
@@ -169,10 +203,15 @@ function M.start(snapshot,reference,gameVersion,versions,catalogue,bases,parseIt
         and t.assumptions==b.context.assumptions and b.stats.AIAssessmentPreservation==7
         and b.stats.AIAssessmentReferenceMet==1)
     local view=require("Modules.AIReferenceMarket").inspect(reference,snapshot,1)
-    local candidates,skipped=M.select(snapshot,view,gameVersion,versions,catalogue,bases,parseItem)
+    local requirements=reference.modifierRequirements
+    if requirements then
+        assert(requirements.sourceCommit==t.sourceCommit and requirements.inputSHA256==t.inputSHA256
+            and requirements.needsWholeBuildRetest and requirements.recommendationEligible==0)
+    end
+    local candidates,skipped=M.select(snapshot,view,gameVersion,versions,catalogue,bases,parseItem,requirements)
     return {target=t,baseline=b,native=reference.native,candidates=candidates,results={},index=1,
         state=#candidates>0 and "ready" or "complete",pairedGroupsDeferred=skipped,
-        marketConfirmed=0,recommendationEligible=0}
+        marketConfirmed=0,recommendationEligible=0,modifierRequirements=requirements}
 end
 function M.nativeStart(snapshot,reference,gameVersion,versions)
     return M.start(snapshot,reference,gameVersion,versions,data.uniques,data.itemBases,function(raw)
@@ -257,6 +296,9 @@ function M.fixture()
     row.status="unknown"
     local rows,skipped=M.select(snap,view,"3_0",versions,catalogue,bases,parse)
     check(#rows==1 and skipped==0 and rows[1].catalogueName=="Old Hat" and rows[1].cost.status=="unknown")
+    local evidence={bySlot={Helmet={itemId=7,required={{nativeStats={"UnknownStat"}}},review={},unmeasured={}}}}
+    rows,skipped=M.select(snap,view,"3_0",versions,catalogue,bases,parse,evidence)
+    check(#rows==1 and rows[1].mechanicalEvidence.required==1 and rows[1].mechanicalEvidence.unresolved==1)
     local second={slot="Ring 1",itemId=8,functionalRank=2,partners={Helmet=true},requirements={},status="unknown",descriptor={base="Ring",name="Ring Thing"}}
     row.partners={["Ring 1"]=true};view.rows[2]=second;view.groups[1].key="Helmet + Ring 1";view.groups[1].slots[2]="Ring 1";view.groups[1].rows[2]=second
     rows,skipped=M.select(snap,view,"3_0",versions,catalogue,bases,parse)

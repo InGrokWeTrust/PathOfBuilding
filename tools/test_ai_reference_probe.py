@@ -20,6 +20,18 @@ class ReferenceProbeTests(unittest.TestCase):
                 "mechanics": {"version": 1, "complete": 0, "rows": [], "fixturePassed": 45, "fixtureTotal": 45},
                 "dependencies": {"version": 1, "status": "unavailable", "reason": "not_captured"}}
 
+    def test_assessment_failure_diagnostics(self):
+        for phase in ("assessment_preservation", "assessment_zero_dps",
+                      "assessment_native_mismatch", "assessment_native_exception"):
+            report = {"version": 1, "status": "probe_failed", "phase": phase, "line": 0}
+            self.assertEqual(validate_report(report), report)
+            with self.assertRaises(ProbeError):
+                validate_report(dict(report, metrics={"CombinedDPS": 0}))
+        report = self.valid()
+        report["metrics"]["CombinedDPS"] = 0
+        with self.assertRaises(ProbeError):
+            validate_report(report)
+
     def test_valid(self):
         self.assertEqual(validate_report(self.valid())["level"], 78)
 

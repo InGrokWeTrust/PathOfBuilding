@@ -6704,8 +6704,18 @@ function TradeQueryClass:RunAIBuildAssessment(build,request,report,captureRefere
 		local out,native,override=build.calcsTab.calcs.getAIProgressionLevelOutput(build,request.expectedLevel,captureReferenceContext)
 		if not out or not native or type(base)~="table" then return nil,32 end
 		if captureReferenceContext then referenceContext=native.referenceContext end
-		local match=progression.reference(base,out,bridgePassiveScore(base,out))
-		if match.AIProgressionReferenceMet~=1 then return nil,32 end
+		local score=bridgePassiveScore(base,out)
+		local match=progression.reference(base,out,score)
+		if match.AIProgressionReferenceMet~=1 then
+			-- A zero-DPS isolated ablation cannot be ratio-scored. Confirm all
+			-- eight native metrics independently, but NEVER emit a successful
+			-- baseline or target from this diagnostic path.
+			if request.id=="reference-probe" and base.CombinedDPS==0 and out.CombinedDPS==0
+				and bridgeRecoveryNumber(base.TotalEHP) and base.TotalEHP>0
+				and bridgeRecoveryNumber(base.Life) and base.Life>0
+				and progression.reference(base,out,0).AIProgressionReferenceMet==1 then return nil,35 end
+			return nil,32
+		end
 		if captureReferenceContext then referenceMechanics={version=1,complete=0,rows={}} end
 		local ref=bridgeGemRankSnapshot(build,out,native,override,native,referenceMechanics)
 		local source=ref.stats
@@ -6781,6 +6791,11 @@ function TradeQueryClass:RunAIBuildAssessment(build,request,report,captureRefere
 	if request.id:match("^wf%-") and (not result or audit.categories~=7 or audit.unchanged~=1) then
 		report.workflowDiagnostic={phase=2,code=reason or 99,categories=audit.categories or 0,
 			category=audit.category or 0,errorLine=audit.errorLine or 0}
+	end
+	if request.id=="reference-probe" and (not result or audit.categories~=7 or audit.unchanged~=1) then
+		-- Local worker only: fixed reason and preservation audit, no raw exception.
+		report.referenceDiagnostic={code=reason or 99,categories=audit.categories or 0,
+			unchanged=audit.unchanged or 0,errorLine=audit.errorLine or 0}
 	end
 	assert(result and audit.categories==7 and audit.unchanged==1,"assessment unavailable: "..tostring(reason))
 	result.AIAssessmentPreservation=audit.categories

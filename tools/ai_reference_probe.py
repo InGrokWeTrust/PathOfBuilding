@@ -38,7 +38,9 @@ AIGemMainSkillMet AIGemItemsMet AIGemResourceActivationMet AIGemResourceReservat
 AIGemResourceStatus AIProgressionPointCeilingMet""".split())
 PHASES = {"bootstrap", "engine_init", "input", "load", "assessment",
           "load_prompt", "load_mode", "load_transition", "load_popup",
-          "assessment_no_baseline", "assessment_missing_metrics", "assessment_nonpositive"}
+          "assessment_no_baseline", "assessment_missing_metrics", "assessment_nonpositive",
+          "assessment_preservation", "assessment_zero_dps", "assessment_native_mismatch",
+          "assessment_native_exception"}
 
 
 class ProbeError(Exception):

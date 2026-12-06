@@ -305,9 +305,9 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	local aok,ap,at=pcall(require("Modules.AIReferenceAcquisition").fixture)
 	self.referenceAcquisitionFixture={ok=aok and ap==32 and at==32}
 	local altok,altp,altt=pcall(require("Modules.AIReferenceAlternatives").fixture)
-	self.referenceAlternativesFixture={ok=altok and altp==27 and altt==27}
+	self.referenceAlternativesFixture={ok=altok and altp==28 and altt==28}
 	local modok,modp,modt=pcall(require("Modules.AIReferenceModifiers").fixture)
-	self.referenceModifierFixture={ok=modok and modp==36 and modt==36}
+	self.referenceModifierFixture={ok=modok and modp==41 and modt==41}
 	local cok3,cp3,ct3=pcall(require("Modules.AIReferenceCurrencyChannel").fixture)
 	self.referenceCurrencyFixture={ok=cok3 and cp3==18 and ct3==18}
 	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23
@@ -359,6 +359,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.controls.reference_modifiers=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{1000,185,170,26},function()
 			local run=self.referenceContribution
+			if run and run.modifierPage and run.modifiers and run.modifiers.state=="complete"
+				and require("Modules.AIReferenceModifiers").summary(run.modifiers).pending==0 then return "Review unresolved" end
 			return run and run.modifierPage and "Next modifiers" or "Test modifiers"
 		end,function() self:OpenReferenceModifiers() end)
 	self.controls.reference_modifiers.enabled=function()
@@ -366,7 +368,7 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		if not self.referenceModifierFixture.ok or not run or run.state~="complete" or run.marketJob
 			or (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating")) then return false end
 		if not run.modifierPage or not run.modifiers then return true end
-		return run.modifiers.state=="complete" and require("Modules.AIReferenceModifiers").summary(run.modifiers).pending>0
+		return run.modifiers.state=="complete"
 	end
 	self.controls.reference_currency=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{820,149,170,26},"Fetch currency",function() self:ConfirmReferenceCurrency() end)
@@ -1453,7 +1455,7 @@ function AIOptimiserTabClass:OpenReferenceAlternatives()
 	if not ok or target~=run.target then return end
 	if run.alternativePage then run.alternativePage=false;return end
 	run.modifierPage=false;run.alternativePage=true
-	if run.alternatives then return end
+	if run.alternatives and run.alternatives.modifierRequirements==run.modifierRequirements then return end
 	local made,alternatives=pcall(require("Modules.AIReferenceAlternatives").nativeStart,snapshot,run,liveTargetVersion,treeVersions)
 	run.alternatives=made and alternatives or nil
 end
@@ -1474,7 +1476,8 @@ function AIOptimiserTabClass:DrawReferenceAlternatives(x,y,width,run)
 		local status=r and r.status or (i==alt.index and alt.state=="calculating" and "Calculating" or "Pending")
 		if r and r.dps then status=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",r.dpsPct,r.ehpPct,r.status) end
 		drawRow(x,yy,width,c.slot.." | "..c.catalogueName,status)
-		local detail=c.catalogueBase.." | role keyword matches "..number(c.roleMatches).." | price unknown"
+		local e=c.mechanicalEvidence
+		local detail=c.catalogueBase..(e and (" | native stat overlap "..number(e.matched).."/"..number(e.required).." | unresolved "..number(e.unmeasured)) or (" | role keyword matches "..number(c.roleMatches))).." | price unknown"
 		if r and r.diagnostic then detail=detail.." | "..r.diagnostic end
 		DrawString(x+8,yy+15,"LEFT",12,"VAR","^8"..fitText(detail,width-12))
 	end
@@ -1494,6 +1497,11 @@ function AIOptimiserTabClass:OpenReferenceModifiers()
 	elseif prior and run.modifiers.state=="complete" and module.summary(run.modifiers).pending>0 then
 		local made=pcall(module.nativeNext,run.modifiers,snapshot,liveTargetVersion,treeVersions)
 		if not made then run.modifiers.state="blocked" end
+	elseif prior and run.modifiers.state=="complete" then
+		local rows=module.deferred(run.modifiers)
+		local page=math.max(1,math.floor((self.height-370)/28))
+		local offset=(run.modifiers.reviewOffset or 0)
+		run.modifiers.reviewOffset=offset==0 and 1 or (offset+page>#rows and 0 or offset+page)
 	end
 end
 function AIOptimiserTabClass:DrawReferenceModifiers(x,y,width,run)
@@ -1506,6 +1514,19 @@ function AIOptimiserTabClass:DrawReferenceModifiers(x,y,width,run)
 	drawRow(x,y+206,width,"Preserve or compensate / review / pending",number(summary.requirePreservation).." / "..number(summary.review).." / "..number(summary.pending))
 	drawRow(x,y+226,width,"Items with unavailable inventory",number(summary.unavailableItems).." | ordinary equipment only")
 	drawWrapped(x,y+246,width,"Each row is a native line, not necessarily an affix. Linked dependencies and unmeasured effects require further testing.")
+	if (mod.reviewOffset or 0)>0 then
+		local rows=require("Modules.AIReferenceModifiers").deferred(mod)
+		drawRow(x,y+266,width,"Unresolved rows",number(#rows).." | no unsupported edits")
+		for i=mod.reviewOffset,#rows do
+			local yy=y+286+(i-mod.reviewOffset)*28
+			if yy>self.y+self.height-36 then break end
+			local row=rows[i]
+			drawRow(x,yy,width,row.slot.." | "..row.kind,row.state=="evaluated" and "unmeasured" or row.state)
+			local detail=row.line..(row.result and row.result.diagnostic and (" | "..row.result.diagnostic) or "")
+			DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(detail,width-12))
+		end
+		return
+	end
 	for i,c in ipairs(mod.candidates) do
 		local yy=y+286+(i-1)*28
 		if yy>self.y+self.height-36 then break end

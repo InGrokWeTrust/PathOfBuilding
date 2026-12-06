@@ -163,6 +163,7 @@ local function reap()
 		local allowed={bootstrap=true,engine_init=true,input=true,load=true,assessment=true,
 			load_prompt=true,load_mode=true,load_transition=true,load_popup=true,
 			assessment_no_baseline=true,assessment_missing_metrics=true,assessment_nonpositive=true,
+			assessment_preservation=true,assessment_zero_dps=true,assessment_native_mismatch=true,assessment_native_exception=true,
 			source_dirty=true,source_commit=true,source_changed=true,scratch_space=true,worker_failed=true,
 			report_schema=true,archive_limit=true,reference_input=true,runtime_missing=true,reference_path=true,
 			host_unavailable=true,timeout=true,jewel_data=true}

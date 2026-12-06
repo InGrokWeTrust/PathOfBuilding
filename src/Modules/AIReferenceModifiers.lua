@@ -348,6 +348,10 @@ function M.requirements(run)
         assert(slot.itemId==r.itemId)
         local q=r.requirement
         local evidence={line=r.line,kind=r.kind,nativeStats=r.nativeStats,hints=r.hints,
+            itemHash=r.itemHash,list=r.list,lineIndex=r.lineIndex,state=r.state,
+            diagnostic=r.result and r.result.diagnostic,
+            dpsDelta=q and q.dpsDelta,ehpDelta=q and q.ehpDelta,
+            comparable=q and q.comparable,newFailures=q and q.newFailures,
             classification=q and q.classification or r.state,
             action=q and q.action or "retain_until_evidenced"}
         local bucket=not q or q.classification=="unmeasured" and true
@@ -358,6 +362,41 @@ function M.requirements(run)
     end
     return out
 end
+-- Review every unmeasured row without attempting unsupported edits.
+function M.deferred(run)
+    local rows={}
+    for _,r in ipairs(run.rows) do
+        if r.state~="pending" and r.state~="queued" and
+            (r.state~="evaluated" or not r.requirement or r.requirement.classification=="unmeasured") then
+            rows[#rows+1]=r
+        end
+    end
+    return rows
+end
+
+-- Match native parsed stat identifiers only; presence is not equal magnitude,
+-- scope, conditions or function. No text-only match becomes evidence.
+function M.catalogueEvidence(requirements,item)
+    local out={required=0,matched=0,unresolved=0,review=0,unmeasured=0,recommendationEligible=0}
+    if not requirements then return out end
+    out.review=#requirements.review;out.unmeasured=#requirements.unmeasured
+    local names={}
+    for _,key in ipairs(lists) do
+        for _,m in ipairs(item[key] or {}) do
+            if not m.disabled and not unsupported(key,m,item) then
+                for _,n in ipairs(nativeNames(m)) do names[n]=true end
+            end
+        end
+    end
+    for _,r in ipairs(requirements.required) do
+        out.required=out.required+1
+        local match=#r.nativeStats>0
+        for _,n in ipairs(r.nativeStats) do if not names[n] then match=false end end
+        if match then out.matched=out.matched+1 else out.unresolved=out.unresolved+1 end
+    end
+    return out
+end
+
 function M.fixture()
     local n=0;local function check(v) assert(v,"modifier attribution fixture "..(n+1));n=n+1 end
     local raw='<PathOfBuilding><Build level="100" targetVersion="3_0" mainSocketGroup="1"/><Items activeItemSet="1"><Item id="7">Rarity: UNIQUE\nFixture\nHat\nImplicits: 1\n{vestigial}Trigger Level 10 Void Gaze when you use a Skill\n+20 to Strength\nInsufficient Mana doesn&apos;t prevent your Melee Attacks\n<ModRange id="2" range="0.5"/></Item><Item id="8">Rarity: RARE\nOther\nRing\n+20 to Strength</Item><ItemSet id="1"><Slot name="Helmet" itemId="7"/><Slot name="Ring 1" itemId="8"/></ItemSet><ItemSet id="2"><Slot name="Helmet" itemId="7"/></ItemSet></Items><Skills activeSkillSet="1"><SkillSet id="1"><Skill/></SkillSet></Skills><Tree activeSpec="1"><Spec treeVersion="3_30"/></Tree><Config activeConfigSet="1"><ConfigSet id="1"/></Config></PathOfBuilding>'
@@ -434,6 +473,15 @@ function M.fixture()
     check(#req.bySlot.Helmet.required==1 and #req.bySlot.Helmet.unmeasured==2)
     check(req.inputSHA256==t.inputSHA256 and req.needsWholeBuildRetest and not req.complete and req.recommendationEligible==0)
     check(req.bySlot.Helmet.required[1].action=="retain_or_compensate_both_floors")
+    check(#M.deferred(run)==0)
+    rows[2].state="variant_deferred";rows[3].state="evaluated";rows[3].requirement=M.classify(rows[3],nil,b)
+    check(#M.deferred(run)==2)
+    req=M.requirements(run)
+    check(req.bySlot.Helmet.unmeasured[1].state=="variant_deferred" and req.bySlot.Helmet.required[1].lineIndex==rows[1].lineIndex)
+    local ev=M.catalogueEvidence(req.bySlot.Helmet,parser(itemText(unique(unique(parse(raw),"Items"),"Item",7))))
+    check(ev.required==1 and ev.matched==1 and ev.unresolved==0 and ev.unmeasured==2 and ev.recommendationEligible==0)
+    ev=M.catalogueEvidence(req.bySlot.Helmet,{})
+    check(ev.required==1 and ev.matched==0 and ev.unresolved==1)
     return n,n
 end
 return M

@@ -153,8 +153,24 @@ local function run()
 		end
 		return value
 	end
-	trade:RunAIBuildAssessment(build,{id="reference-probe",expectedLevel=meta.level},report,
-		passed==total and capture or nil)
+	local assessed,assessmentError=pcall(trade.RunAIBuildAssessment,trade,build,
+		{id="reference-probe",expectedLevel=meta.level},report,passed==total and capture or nil)
+	if not assessed then
+		local d=report.referenceDiagnostic
+		if type(d)=="table" then
+			if d.code==20 or d.code==22 or d.categories~=7 or d.unchanged~=1 then phase="assessment_preservation"
+			elseif d.code==35 then phase="assessment_zero_dps"
+			elseif d.code==32 then phase="assessment_native_mismatch"
+			elseif d.code==34 then phase="assessment_missing_metrics"
+			elseif d.code==21 then phase="assessment_native_exception" end
+			if type(d.errorLine)=="number" and d.errorLine%1==0 and d.errorLine>0 and d.errorLine<=1000000 then
+				nativeLine=d.errorLine
+			end
+			-- Do not attribute an inner error line to the outer assertion's module.
+			error("bounded assessment failure",0)
+		end
+		error(assessmentError,0)
+	end
 	if not report.baseline then phase="assessment_no_baseline";error("native baseline unavailable") end
 	local stats=report.baseline
 	assert(stats.AIAssessmentPreservation==7 and stats.AIAssessmentReferenceMet==1)
