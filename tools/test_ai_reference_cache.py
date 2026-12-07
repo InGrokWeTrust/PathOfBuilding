@@ -226,6 +226,17 @@ class EngineEquivalenceTests(unittest.TestCase):
         self.assertNotEqual(self.identity("a"*40,before),
                             self.identity("b"*40,dict(after,**{"src/Modules/CalcSetup.lua":"f"*40})))
 
+    def test_responsive_workspace_exact_projection(self):
+        before={p:next(iter(m)) for p,m in REVIEWED_V22D_EQUIVALENCE.items()}
+        before["src/Modules/AIReferenceValidation.lua"]=REVIEWED_V22D_ADDITIONS["src/Modules/AIReferenceValidation.lua"]
+        after=dict(before)
+        after["src/Classes/AIOptimiserTab.lua"]="b91cb2680bd64fbfbc991edae7fde8d4497e87b4"
+        after["src/Modules/AIReferenceWorkspace.lua"]=REVIEWED_V22D_ADDITIONS["src/Modules/AIReferenceWorkspace.lua"]
+        self.assertEqual(self.identity("a"*40,before),self.identity("b"*40,after))
+        for path in ("src/Classes/AIOptimiserTab.lua","src/Modules/AIReferenceWorkspace.lua"):
+            self.assertNotEqual(self.identity("a"*40,before),
+                                self.identity("b"*40,dict(after,**{path:"f"*40})))
+
     def test_v12_v13_exact_reviewed_equivalence(self):
         self.assertEqual(len(REVIEWED_EQUIVALENCE),5)
         before,after={},{}

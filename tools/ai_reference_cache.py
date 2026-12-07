@@ -52,11 +52,12 @@ REVIEWED_ADDITION_EQUIVALENCE = {"src/Modules/AIReferenceEconomy.lua": {"1d5b202
 
 # V22d exact reviewed planning/display changes; native engine/data unchanged.
 REVIEWED_V22D_EQUIVALENCE = {
-    "src/Classes/AIOptimiserTab.lua": {"2df27c52b6ce2358bc881571dbc6abfece2d4ab9": "ca32c5a7950ef9f8ea1c4aab56fcbcc724ae00dd"},
+    "src/Classes/AIOptimiserTab.lua": {"2df27c52b6ce2358bc881571dbc6abfece2d4ab9": "ca32c5a7950ef9f8ea1c4aab56fcbcc724ae00dd", "b91cb2680bd64fbfbc991edae7fde8d4497e87b4": "ca32c5a7950ef9f8ea1c4aab56fcbcc724ae00dd"},
     "src/Modules/AIReferenceModifiers.lua": {"00bc30d10f9a366424b96c0858aad04bf89f718d": "f181b117a0d98d439536f1beb12df26eb49e37c6"},
     "src/Modules/AIReferenceAlternatives.lua": {"ec45c529d5012ff699f90c083c9fb7f2a4ece42a": "a59f63dc7ba8ba7601db78fa925b4044f2490df0"},
 }
-REVIEWED_V22D_ADDITIONS = {"src/Modules/AIReferenceValidation.lua": "d3271b06554a204e7e11233a665e3e8a171614ba"}
+REVIEWED_V22D_ADDITIONS = {"src/Modules/AIReferenceValidation.lua": "d3271b06554a204e7e11233a665e3e8a171614ba",
+                           "src/Modules/AIReferenceWorkspace.lua": "c1fb7274ec689606bc0ffc86b46d7034320f867c"}
 
 
 def digest(data):

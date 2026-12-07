@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from ai_reference_validation import validate, collect, read_file, REPORT, STAGES
+from ai_reference_validation import validate, collect, read_file, REPORT, STAGES, validate_progress, read_progress
 
 
 class ValidationTests(unittest.TestCase):
@@ -31,6 +31,41 @@ class ValidationTests(unittest.TestCase):
 
     def write(self):
         (self.directory/"validation-report.json").write_text(json.dumps(self.value),encoding="utf-8")
+
+    def progress(self,**changes):
+        v={"version":1,"status":"modifiers","sourceCommit":self.commit,"inputSHA256":"b"*64,
+           "startedAt":self.now-20,"observedAt":self.now,"steps":20,"batchAttempted":2,"batchTotal":16,
+           "modifierRows":18,"modifierInventory":72,"cachedCoverage":12,
+           "authoritativeTargets":False,"marketConfirmed":0}
+        v.update(changes)
+        return v
+
+    def write_progress(self,slot,value):
+        (self.directory/f"validation-progress-{slot}.json").write_text(json.dumps(value),encoding="utf-8")
+
+    def test_progress_newest_slot(self):
+        self.write_progress(1,self.progress(observedAt=self.now-1,steps=19))
+        self.write_progress(2,self.progress())
+        self.assertEqual(read_progress(self.root,self.commit,self.now),self.progress())
+
+    def test_progress_invalid_identity_and_counts(self):
+        for k,v in (("sourceCommit","c"*40),("marketConfirmed",1),("authoritativeTargets",True),
+                    ("modifierRows",73),("batchAttempted",17),("observedAt",self.now+61),("raw","private")):
+            with self.assertRaises(ValueError):
+                validate_progress(self.progress(**{k:v}),self.commit,self.now)
+
+    def test_progress_stale_and_terminal(self):
+        self.write_progress(1,self.progress())
+        self.assertIsNone(read_progress(self.root,self.commit,self.now+61))
+        self.write_progress(2,self.progress(status="complete"))
+        self.assertEqual(read_progress(self.root,self.commit,self.now+61)["status"],"complete")
+        self.assertIsNone(read_progress(self.root,self.commit,self.now+3601))
+
+    def test_progress_bad_slot_preserves_other(self):
+        self.write_progress(1,self.progress())
+        (self.directory/"validation-progress-2.json").write_text('{"version":1,"version":1}',encoding="utf-8")
+        self.assertEqual(read_progress(self.root,self.commit,self.now),self.progress())
+        self.assertIsNone(read_progress(self.root,"c"*40,self.now))
 
     def test_valid_report(self):
         self.assertEqual(self.validate(),self.value)

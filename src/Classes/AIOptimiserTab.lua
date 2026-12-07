@@ -25,6 +25,7 @@ local minWorkspaceWidth,minWorkspaceHeight=660,580
 local workspaceButtonFont=16
 -- Native edit and dropdown controls render text at height minus four.
 local workspaceFieldHeight=workspaceButtonFont+4
+local referenceWorkspace=require("Modules.AIReferenceWorkspace")
 local function workspaceButton(anchor,rect,label,onClick)
 	local button=new("ButtonControl"):ButtonControl(anchor,rect,label,onClick)
 	button.overSizeText=(workspaceButtonFont-rect[4]+4)/2
@@ -413,6 +414,46 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			and not (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating"))
 			and require("Modules.AIReferenceCurrencyChannel").ready()
 	end
+	-- Consolidated workspace. Old buttons are retained as guarded action
+	-- handlers, but never occupy horizontal space in the reference page.
+	local wok2,wp2,wt2=pcall(referenceWorkspace.fixture)
+	self.referenceWorkspaceFixture={ok=wok2 and wp2==19 and wt2==19}
+	self.referencePage="details"
+	local pageChoices={}
+	for _,entry in ipairs(referenceWorkspace.pages) do pageChoices[#pageChoices+1]={id=entry.id,label=entry.label} end
+	self.controls.reference_view=new("DropDownControl"):DropDownControl({"TOPLEFT",self,"TOPLEFT"},
+		{196,140,250,workspaceFieldHeight},pageChoices,function(_,entry)
+			self:SelectReferencePage(entry.id)
+		end)
+	self.controls.reference_action=new("DropDownControl"):DropDownControl({"TOPLEFT",self,"TOPLEFT"},
+		{196,170,250,workspaceFieldHeight},referenceWorkspace.actionList("details"))
+	self.controls.reference_apply=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{454,167,150,26},"Apply action",function() self:ApplyReferenceWorkspaceAction() end)
+	self.controls.reference_apply.enabled=function() return self:ReferenceWorkspaceActionEnabled() end
+	self.controls.reference_primary=workspaceButton({"TOPLEFT",self,"TOPLEFT"},{454,137,150,26},function()
+		local run=self.referenceContribution
+		return run and (run.validation or run.validationResult) and "View analysis" or "Run analysis"
+	end,function()
+		local run=self.referenceContribution
+		if run and (run.validation or run.validationResult) then self:SelectReferencePage("validation");return end
+		if not self.controls.reference_validation:IsEnabled() then return end
+		self:StartReferenceValidation()
+		if self.referenceContribution and self.referenceContribution.validation then self:SelectReferencePage("validation") end
+	end)
+	self.controls.reference_primary.enabled=function()
+		local run=self.referenceContribution
+		return self.referenceWorkspaceFixture.ok and ((run and (run.validation or run.validationResult))~=nil
+			or self.controls.reference_validation:IsEnabled())
+	end
+	self.controls.reference_scroll=new("ScrollBarControl"):ScrollBarControl({"TOPLEFT",self,"TOPLEFT"},{600,210,16,180},60)
+	self.controls.reference_path.enabled=function() return not (self.referenceContribution and self.referenceContribution.validation) end
+	self.controls.reference_browse.enabled=function()
+		return self.referenceWindowsFixture.ok and not (self.referenceContribution and self.referenceContribution.validation)
+	end
+	local choices={}
+	for _,p in ipairs(panels) do choices[#choices+1]={id=p.id,label=p.label} end
+	self.controls.reference_compact_nav=new("DropDownControl"):DropDownControl({"TOPLEFT",self,"TOPLEFT"},
+		{12,72,400,workspaceFieldHeight},choices,function(_,entry) self:SelectPanel(entry.id) end)
 	local copy=require("Modules.AIRecoveryCopy")
 	local copyOK,cp,cn=pcall(copy.fixture)
 	self.copyFixture={passed=copyOK and cp or 0,total=16,ok=copyOK and cp==16 and cn==16}
@@ -527,8 +568,20 @@ function AIOptimiserTabClass:SelectPanel(id)
 	return true
 end
 
+-- Reference-only text display list: preserve original row order/values,
+-- reflow narrow content without mutating global drawing functions.
+local referenceCanvas
+local function recordReference(y,kind,content,value,size)
+	local c=referenceCanvas
+	c[#c+1]={y=y,order=#c+1,kind=kind,text=content,value=value,size=size}
+end
+local function referenceText(x,y,align,size,font,text)
+	if referenceCanvas then recordReference(y,"text",text,nil,size)
+	else DrawString(x,y,align,size,font,text) end
+end
 -- Wrap only the fixed UI copy, with no external or user-supplied text.
 local function drawWrapped(x,y,width,text)
+	if referenceCanvas then recordReference(y,"text",text,nil,16);return end
 	local line = ""
 	for word in text:gmatch("%S+") do
 		local nextLine = line == "" and word or line.." "..word
@@ -564,6 +617,7 @@ local function allGates(stats,keys)
 end
 
 local function drawRow(x,y,width,label,value)
+	if referenceCanvas then recordReference(y,"row",label,value,14);return end
 	DrawString(x,y,"LEFT",14,"VAR","^7"..label)
 	DrawString(x+width,y,"RIGHT_X",14,"VAR","^7"..value)
 end
@@ -678,6 +732,7 @@ function AIOptimiserTabClass:MoveEquipmentRow(delta)
 end
 
 local function fitText(text,width)
+	if referenceCanvas then return text end
 	-- Only printable ASCII from local item descriptions / request IDs.
 	local s=tostring(text or ""):gsub("[^ -~]","?"):gsub("%^"," ")
 	if DrawStringWidth(14,"VAR",s)<=width then return s end
@@ -1208,6 +1263,7 @@ function AIOptimiserTabClass:ReferenceFolderBrowse()
 	if not self.referenceBrowserFixture.ok then return end
 	local browser=require("Modules.AIReferenceBrowser")
 	local controls={}
+	local popupWidth=math.min(592,math.max(420,self.width-24))
 	local current,notice
 	local function reload(path)
 		current=nil
@@ -1232,22 +1288,22 @@ function AIOptimiserTabClass:ReferenceFolderBrowse()
 		local row=controls.entries:GetSelValue()
 		return row and row.path and row or nil
 	end
-	controls.directory=new("EditControl"):EditControl({"TOPLEFT",nil,"TOPLEFT"},{20,48,446,workspaceFieldHeight},"",nil,"%c",4096)
-	controls.go=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{476,45,96,26},"Go",function() reload(controls.directory.buf) end)
+	controls.directory=new("EditControl"):EditControl({"TOPLEFT",nil,"TOPLEFT"},{20,48,popupWidth-146,workspaceFieldHeight},"",nil,"%c",4096)
+	controls.go=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{popupWidth-116,45,96,26},"Go",function() reload(controls.directory.buf) end)
 	controls.up=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{20,86,110,26},"Up",function()
 		local parent=browser.parent(controls.directory.buf)
 		if parent then reload(parent) end
 	end)
 	controls.up.enabled=function() return browser.parent(controls.directory.buf)~=nil end
 	controls.builds=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{140,86,140,26},"PoB Builds",function() reload(main.buildPath) end)
-	controls.entries=new("DropDownControl"):DropDownControl({"TOPLEFT",nil,"TOPLEFT"},{20,126,552,workspaceFieldHeight},
+	controls.entries=new("DropDownControl"):DropDownControl({"TOPLEFT",nil,"TOPLEFT"},{20,126,popupWidth-40,workspaceFieldHeight},
 		{{label="No entries"}},function() end)
 	controls.entries.enabled=function() return current~=nil and browser.directory(controls.directory.buf)==current.directory end
 	controls.notice=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,164,0,16},function()
 		if current and browser.directory(controls.directory.buf)~=current.directory then return "Click Go to list the entered folder." end
 		return notice or "Folder listing unavailable."
 	end)
-	controls.help=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,22,0,16},"Choose a saved XML file; selection does not import it.")
+	controls.help=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,22,0,16},"Select a saved XML file; import separately.")
 	controls.choose=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{20,202,164,26},function()
 		local row=selected()
 		return row and row.folder and "Open folder" or "Select XML"
@@ -1263,7 +1319,7 @@ function AIOptimiserTabClass:ReferenceFolderBrowse()
 	-- Start at the configured Builds directory, never load or inspect a file.
 	controls.directory:SetText(type(main.buildPath)=="string" and main.buildPath or "")
 	reload(controls.directory.buf)
-	main:OpenPopup(592,248,"Windows picker unavailable - folder list",controls,nil,nil,"cancel")
+	main:OpenPopup(popupWidth,248,"Choose reference XML",controls,nil,nil,"cancel")
 end
 -- Only a successful guarded capture for this exact draft can display Loaded.
 -- Verification describes the last check, not continuous on-disk monitoring.
@@ -1452,6 +1508,61 @@ end
 
 -- Explicit one-click development validation. The isolated worker, reference
 -- verification, native receipts and target gates are unchanged.
+function AIOptimiserTabClass:SelectReferencePage(id)
+	if not referenceWorkspace.actions[id] then return end
+	self.referencePage=id
+	local c=self.controls.reference_view
+	c:SelByValue(id,"id")
+	local a=self.controls.reference_action
+	a:ResetSearch();a:SetList(referenceWorkspace.actionList(id));a.selIndex=1
+	self.controls.reference_scroll:SetOffset(0)
+	local run=self.referenceContribution
+	if id=="market" and run and run.state=="complete" and not run.validation and not run.marketView then
+		self:OpenReferenceMarket() -- local inventory only; no trade dispatch
+	end
+end
+function AIOptimiserTabClass:ReferenceWorkspaceActionEnabled()
+	if not self.referenceWorkspaceFixture.ok then return false end
+	local run=self.referenceContribution
+	if run and run.validation then return false end
+	local entry=self.controls.reference_action:GetSelValue()
+	local id=entry and entry.id
+	local allowed=false
+	for _,v in ipairs(referenceWorkspace.actions[self.referencePage] or {}) do if id==v.id then allowed=true end end
+	if not allowed then return false end
+	local key=id=="scope" and "market" or id=="dependencies" and "modifiers" or id
+	local control=self.controls["reference_"..key]
+	if not control or not control:IsEnabled() then return false end
+	if id=="dependencies" then
+		local m=run and run.modifiers
+		return m and m.state=="complete" and not m.compoundRows
+			and require("Modules.AIReferenceModifiers").summary(m).pending==0
+	end
+	if id=="modifiers" and run and run.modifiers and run.modifiers.state=="complete"
+		and require("Modules.AIReferenceModifiers").summary(run.modifiers).pending==0 then return false end
+	return true
+end
+function AIOptimiserTabClass:ApplyReferenceWorkspaceAction()
+	if not self:ReferenceWorkspaceActionEnabled() then return end
+	local id=self.controls.reference_action:GetSelValue().id
+	local run=self.referenceContribution
+	if id=="scope" then self:ReferenceMarketScope()
+	elseif id=="dependencies" or id=="modifiers" then
+		run.modifierPage=run.modifiers~=nil
+		self:OpenReferenceModifiers()
+		self:SelectReferencePage(id=="dependencies" and "dependencies" or "modifiers")
+	elseif id=="alternatives" then
+		run.alternativePage=false;self:OpenReferenceAlternatives();self:SelectReferencePage("alternatives")
+	elseif id=="contribution" then
+		self:OpenReferenceContribution();self:SelectReferencePage("equipment")
+	else
+		-- Explicit click and the original control's enabled predicate are
+		-- required; selecting or scrolling a menu never executes an action.
+		local control=self.controls["reference_"..id]
+		control.onClick()
+		if id=="search" then self:SelectReferencePage(run.searchPage and "search" or "market") end
+	end
+end
 function AIOptimiserTabClass:StartReferenceValidation()
 	if not self.controls.reference_validation.enabled() then return end
 	local prior=self.referenceContribution
@@ -1470,9 +1581,10 @@ function AIOptimiserTabClass:StartReferenceValidation()
 	self.referenceContributionPage=true;self.referenceCompensationPage=false;self.referenceMarketPage=false
 end
 function AIOptimiserTabClass:DrawReferenceValidation(x,y,width,run)
-	local v=run.validation
-	drawWrapped(x,y+108,width,"Automated native validation of the approved reference. Keep this panel open. No saved-build changes or market requests.")
+	local v=run.validation or run.validationResult
+	drawWrapped(x,y+108,width,"Automated native validation. Keep the AI Optimiser tab open; you can browse its result views. No saved-build changes or market requests.")
 	drawRow(x,y+166,width,"Validation stage",v.stage)
+	drawRow(x,y+176,width,"Local progress report",v.progressPublished and "Available" or "Not published yet")
 	drawRow(x,y+186,width,"Equipment experiments",number(#run.results).."/"..number(#run.candidates))
 	local mod=run.modifiers
 	if mod then
@@ -1485,9 +1597,9 @@ function AIOptimiserTabClass:DrawReferenceValidation(x,y,width,run)
 	local variants=run.validationVariants
 	if variants then drawRow(x,y+266,width,"Related item variants",number(#variants.results).."/"..number(#variants.candidates)) end
 	if v.stage=="complete" or v.stage=="blocked" then
-		drawWrapped(x,y+306,width,v.published and "Local report saved to the private session; retrieve with the validation CLI." or "Report unavailable; do not infer validation success.")
+		drawWrapped(x,y+306,width,v.published and "Final report saved to the private session; retrieve with the validation CLI." or "Final report unavailable; do not infer validation success.")
 		if v.reason then drawRow(x,y+346,width,"Stop reason",v.reason) end
-	else drawWrapped(x,y+306,width,"Automatically scheduling native experiments; exact-cache hits are reused.") end
+	else drawWrapped(x,y+306,width,"Automatically scheduling native experiments; exact-cache hits are reused. The validation CLI can retrieve current progress.") end
 end
 function AIOptimiserTabClass:OpenReferenceContribution()
 	self.referenceContributionPage=true;self.referenceCompensationPage=false;self.referenceMarketPage=false
@@ -1544,7 +1656,6 @@ function AIOptimiserTabClass:DrawReferenceAlternatives(x,y,width,run)
 	drawWrapped(x,y+246,width,"No purchases, recommendations or savings confirmed. One catalogue hypothesis per independent slot; price unknown.")
 	for i,c in ipairs(alt.candidates) do
 		local yy=y+286+(i-1)*36
-		if yy>self.y+self.height-50 then break end
 		local r=alt.results[i]
 		local status=r and r.status or (i==alt.index and alt.state=="calculating" and "Calculating" or "Pending")
 		if r and r.dps then status=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",r.dpsPct,r.ehpPct,r.status) end
@@ -1552,7 +1663,7 @@ function AIOptimiserTabClass:DrawReferenceAlternatives(x,y,width,run)
 		local e=c.mechanicalEvidence
 		local detail=c.catalogueBase..(c.changes and " | atomic pair" or "")..(e and (" | native overlap "..number(e.matched).."/"..number(e.required).." | critical missing "..number(e.criticalMissing or 0).." | compound "..number(e.compoundMatched or 0)) or (" | role keyword matches "..number(c.roleMatches))).." | price unknown"
 		if r and r.diagnostic then detail=detail.." | "..r.diagnostic end
-		DrawString(x+8,yy+15,"LEFT",12,"VAR","^8"..fitText(detail,width-12))
+		referenceText(x+8,yy+15,"LEFT",12,"VAR","^8"..fitText(detail,width-12))
 	end
 end
 function AIOptimiserTabClass:OpenReferenceModifiers()
@@ -1596,31 +1707,28 @@ function AIOptimiserTabClass:DrawReferenceModifiers(x,y,width,run)
 		drawRow(x,y+266,width,"Unresolved rows",number(#rows).." | no unsupported edits")
 		for i=mod.reviewOffset,#rows do
 			local yy=y+286+(i-mod.reviewOffset)*28
-			if yy>self.y+self.height-36 then break end
 			local row=rows[i]
 			local special=require("Modules.AIReferenceModifiers").structural(row.line)
 			drawRow(x,yy,width,row.slot.." | "..row.kind,special or (row.state=="evaluated" and "unmeasured" or row.state))
 			local detail=row.line..(row.result and row.result.diagnostic and (" | "..row.result.diagnostic) or "")
-			DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(detail,width-12))
+			referenceText(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(detail,width-12))
 		end
 		return
 	end
 	if mod.compoundActive then
 		for i,row in ipairs(mod.compoundRows) do
 			local yy=y+286+(i-1)*28
-			if yy>self.y+self.height-36 then break end
 			local r=row.result
 			local status=row.requirement and row.requirement.classification or row.state
 			if r and r.dps then status=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",r.dpsPct,r.ehpPct,status) end
 			drawRow(x,yy,width,row.line,status)
 			local detail=number(#row.members).." isolated member(s) | "..(r and r.diagnostic or "native joint scenario")
-			DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(detail,width-12))
+			referenceText(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(detail,width-12))
 		end
 		return
 	end
 	for i,c in ipairs(mod.candidates) do
 		local yy=y+286+(i-1)*28
-		if yy>self.y+self.height-36 then break end
 		local row=mod.rows[c.rowIndex]
 		local r=row.result
 		local status=row.requirement and row.requirement.classification or (i==mod.index and mod.state=="calculating" and "Calculating" or "Pending")
@@ -1628,7 +1736,7 @@ function AIOptimiserTabClass:DrawReferenceModifiers(x,y,width,run)
 		drawRow(x,yy,width,row.slot.." | "..row.kind,status)
 		local text=row.line.." | "..table.concat(row.hints,", ")
 		if r and r.diagnostic then text=text.." | "..r.diagnostic end
-		DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(text,width-12))
+		referenceText(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(text,width-12))
 	end
 end
 function AIOptimiserTabClass:ReferenceMarketScope()
@@ -1638,7 +1746,7 @@ function AIOptimiserTabClass:ReferenceMarketScope()
 	if not league or league=="" then run.marketNotice="Select the replication league in Settings first.";return end
 	local controls={}
 	local previous=run.marketContext
-	local notice="Planning scope only; this does not authorise a network request."
+	local notice="Planning only; no network permission."
 	controls.league=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,18,0,16},"Replication league: "..league)
 	controls.realmLabel=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,48,0,16},"Realm (pc, xbox or sony)")
 	controls.realm=new("EditControl"):EditControl({"TOPLEFT",nil,"TOPLEFT"},{260,44,170,workspaceFieldHeight},previous and previous.realm or "pc",nil,"%c",8)
@@ -1658,7 +1766,7 @@ function AIOptimiserTabClass:ReferenceMarketScope()
 		main:ClosePopup()
 	end)
 	controls.cancel=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{190,151,120,26},"Cancel",function() main:ClosePopup() end)
-	main:OpenPopup(660,200,"Reference market scope",controls,nil,nil,"cancel")
+	main:OpenPopup(math.min(660,math.max(450,self.width-24)),200,"Reference market scope",controls,nil,nil,"cancel")
 end
 function AIOptimiserTabClass:ConfirmReferenceCurrency()
 	local channel=require("Modules.AIReferenceCurrencyChannel")
@@ -1672,10 +1780,11 @@ function AIOptimiserTabClass:ConfirmReferenceCurrency()
 		or self.replicationPreferences.league~=context.league then return end
 	local hour=math.floor(os.time()/3600)*3600-3600
 	local controls={}
-	local notice="One read-only public currency request. No item or account data is transmitted."
+	local notice="One read-only public currency request."
 	controls.info=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,18,0,16},notice)
-	controls.scope=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,48,0,16},context.league.." / "..context.realm.." / "..context.patch.." (patch label unverified)")
-	controls.hour=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,78,0,16},"Source: GGG historical exchange | UTC hour: "..os.date("!%Y-%m-%d %H:%M",hour))
+	controls.privacy=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,40,0,16},"No item or account data transmitted.")
+	controls.scope=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,62,0,16},context.league.." / "..context.realm.." / "..context.patch.." (unverified)")
+	controls.hour=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,86,0,16},"GGG exchange UTC: "..os.date("!%Y-%m-%d %H:%M",hour))
 	controls.error=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,108,0,16},function() return notice end)
 	controls.confirm=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{20,145,170,26},"Authorise one fetch",function()
 		local valid,target,current=pcall(self.ReferenceContributionContext,self)
@@ -1693,7 +1802,7 @@ function AIOptimiserTabClass:ConfirmReferenceCurrency()
 		main:ClosePopup()
 	end)
 	controls.cancel=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{205,145,120,26},"Cancel",function() main:ClosePopup() end)
-	main:OpenPopup(760,195,"Confirm historical currency retrieval",controls,nil,nil,"cancel")
+	main:OpenPopup(math.min(760,math.max(450,self.width-24)),195,"Confirm historical currency retrieval",controls,nil,nil,"cancel")
 end
 function AIOptimiserTabClass:PollReferenceCurrency(run,snapshot)
 	local market=require("Modules.AIReferenceMarket")
@@ -1811,29 +1920,27 @@ function AIOptimiserTabClass:DrawReferenceSearch(x,y,width,run)
 	drawWrapped(x,y+266,width,"Exact fingerprint first; same item relaxed rolls second; functional alternatives third. Critical functions never relaxed; all require native retest.")
 	local yy=y+306
 	local history=h and h.history[q.fingerprint]
-	if history and yy<=self.y+self.height-36 then
+	if history then
 		drawRow(x,yy,width,"Manual same-fingerprint history",string.format("%d days | median %.2fc | latest %.2fc",history.days,history.median,history.latest))
 		yy=yy+28
 	end
-	if cheap and yy<=self.y+self.height-36 then
+	if cheap then
 		drawRow(x,yy,width,"Manual price anomaly (unverified)",string.format("%.2fc vs %.2fc peer median",cheap.askingChaos,cheap.peerMedianChaos))
 		yy=yy+28
 	end
 	for _,v in ipairs(q.variants) do
-		if yy>self.y+self.height-36 then return end
 		local e=v.evidence
 		local hint=c and c.rows[v]
 		local price=hint and string.format("context %.2f-%.2fc",hint.low,hint.high) or "price unknown"
 		drawRow(x,yy,width,v.name,v.relation.." | "..price)
-		DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(e and ("native overlap "..number(e.matched).."/"..number(e.required).." | critical missing "..number(e.criticalMissing or 0).." | premium reason unverified") or "native comparison unavailable",width-12))
+		referenceText(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(e and ("native overlap "..number(e.matched).."/"..number(e.required).." | critical missing "..number(e.criticalMissing or 0).." | premium reason unverified") or "native comparison unavailable",width-12))
 		yy=yy+28
 	end
 	for _,f in ipairs(q.required) do
-		if yy>self.y+self.height-36 then break end
 		drawRow(x,yy,width,fitText(f.line,math.floor(width*.60)),f.critical and "critical" or "preserve / compensate")
 		local desc=f.provisionalId or "mapping required"
 		if f.minimums then desc=desc.." | proposed floors "..table.concat(f.minimums," / ") end
-		DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(desc,width-12))
+		referenceText(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(desc,width-12))
 		yy=yy+28
 	end
 end
@@ -1890,12 +1997,12 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 	elseif run.marketNotice then drawWrapped(x,y+286,width,run.marketNotice) end
 	for i,r in ipairs(requests) do
 		local yy=y+314+(i-1)*28
-		if yy>self.y+self.height-36 then break end
 		local name=r.name or r.base
 		local partners={};for p in pairs(r.partners) do partners[#partners+1]=p end;table.sort(partners)
 		local text=r.rarity.." | "..name
 		if #partners>0 then text=text.." | jointly with "..table.concat(partners,", ") end
 		local function bound(s)
+			if referenceCanvas then return s end
 			if DrawStringWidth(12,"VAR",s)<=width-12 then return s end
 			while #s>0 and DrawStringWidth(12,"VAR",s.."...")>width-12 do s=s:sub(1,-2) end
 			return s.."..."
@@ -1936,7 +2043,7 @@ function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 		end
 		if group and #group.roles>0 then text=text.." | needs "..table.concat(group.roles,", ") end
 		drawRow(x,yy,width,prefix..". "..r.slot,r.classification:gsub("_"," ").." | "..value)
-		DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..bound(text))
+		referenceText(x+8,yy+14,"LEFT",12,"VAR","^8"..bound(text))
 	end
 end
 function AIOptimiserTabClass:ReferencePriceEstimates()
@@ -1949,10 +2056,10 @@ function AIOptimiserTabClass:ReferencePriceEstimates()
 	end
 	local controls={}
 	local current=run.manualPrices and run.manualPrices.league==league and run.manualPriceText or ""
-	local notice="Enter slot=amount currency, separated by semicolons. Blank clears estimates."
+	local notice="Use semicolons; blank clears estimates."
 	controls.help=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,18,0,16},"Manual estimates only; league: "..league)
 	controls.example=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,44,0,16},"Example: Weapon 1=12 divine; Ring 1=3 mirror")
-	controls.entry=new("EditControl"):EditControl({"TOPLEFT",nil,"TOPLEFT"},{20,76,620,workspaceFieldHeight},current,nil,"%c",2048)
+	controls.entry=new("EditControl"):EditControl({"TOPLEFT",nil,"TOPLEFT"},{20,76,math.min(660,math.max(420,self.width-24))-40,workspaceFieldHeight},current,nil,"%c",2048)
 	controls.notice=new("LabelControl"):LabelControl({"TOPLEFT",nil,"TOPLEFT"},{20,108,0,16},function() return notice end)
 	controls.apply=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{20,144,140,26},"Apply estimates",function()
 		local ok,t=pcall(self.ReferenceContributionContext,self)
@@ -1966,7 +2073,7 @@ function AIOptimiserTabClass:ReferencePriceEstimates()
 		main:ClosePopup()
 	end)
 	controls.cancel=workspaceButton({"TOPLEFT",nil,"TOPLEFT"},{170,144,120,26},"Cancel",function() main:ClosePopup() end)
-	main:OpenPopup(660,190,"Reference price estimates",controls,nil,nil,"cancel")
+	main:OpenPopup(math.min(660,math.max(420,self.width-24)),190,"Reference price estimates",controls,nil,nil,"cancel")
 end
 function AIOptimiserTabClass:DrawReferenceCompensation(x,y,width,run)
 	if not self.referenceCompensationFixture.ok or not run or run.state~="complete" then
@@ -1976,6 +2083,7 @@ function AIOptimiserTabClass:DrawReferenceCompensation(x,y,width,run)
 	local ok,plan=pcall(require("Modules.AIReferenceCompensation").plan,run,league,run.manualPrices)
 	if not ok then drawWrapped(x,y+108,width,"Compensation evidence unavailable.");return end
 	local function bounded(s)
+			if referenceCanvas then return s end
 		if DrawStringWidth(12,"VAR",s)<=width-12 then return s end
 		while #s>0 and DrawStringWidth(12,"VAR",s.."...")>width-12 do s=s:sub(1,-2) end
 		return s.."..."
@@ -1985,10 +2093,9 @@ function AIOptimiserTabClass:DrawReferenceCompensation(x,y,width,run)
 	drawRow(x,y+186,width,"Market league",league or "Not selected")
 	drawRow(x,y+206,width,"Cost priority",plan.priced>0 and "Within currency only; no FX or savings claim" or "Unavailable: no estimates")
 	drawRow(x,y+226,width,"Plan status","Hypotheses only; sustained and replacement viability unverified")
-	if run.priceNotice then DrawString(x+8,y+247,"LEFT",12,"VAR","^8"..bounded(run.priceNotice)) end
+	if run.priceNotice then referenceText(x+8,y+247,"LEFT",12,"VAR","^8"..bounded(run.priceNotice)) end
 	for i,p in ipairs(plan.investigation) do
 		local yy=y+268+(i-1)*43
-		if yy>self.y+self.height-50 then break end
 		local o=p.primary
 		local price=p.price and (" | "..number(p.price.amount).." "..p.price.currency.." #"..number(p.priceRank)) or " | price unknown"
 		drawRow(x,yy,width,number(p.investigationRank)..". "..p.slot,o.classification..price)
@@ -2001,11 +2108,11 @@ function AIOptimiserTabClass:DrawReferenceCompensation(x,y,width,run)
 		end
 		for partner in pairs(p.partners) do partners[#partners+1]=partner end;table.sort(partners)
 		local deficit=o.measured and string.format(" | deficits: DPS %.2f / EHP %.2f",o.dpsDeficit,o.ehpDeficit) or " | not measured"
-		DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..bounded(o.kind..": "..table.concat(roles,", ")..deficit))
-		DrawString(x+8,yy+27,"LEFT",12,"VAR","^8"..bounded("Investigate: "..table.concat(actions,", ")..(#partners>0 and (" | jointly with "..table.concat(partners,", ")) or "")))
+		referenceText(x+8,yy+14,"LEFT",12,"VAR","^8"..bounded(o.kind..": "..table.concat(roles,", ")..deficit))
+		referenceText(x+8,yy+27,"LEFT",12,"VAR","^8"..bounded("Investigate: "..table.concat(actions,", ")..(#partners>0 and (" | jointly with "..table.concat(partners,", ")) or "")))
 	end
 end
-function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
+function AIOptimiserTabClass:PollReferenceExperiments()
 	local run=self.referenceContribution
 	-- Throttle exact-file checks to the established receipt polling cadence.
 	if run and (not run.nextPoll or GetTime()>=run.nextPoll) then
@@ -2022,8 +2129,15 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 				local advanced=pcall(module.tick,v,run,why,liveTargetVersion,treeVersions,require("Modules.AIReferenceChannel"))
 				if not advanced then v.stage="blocked";v.reason="validation_exception" end
 			end
-			if not v.publishAttempted and (v.stage=="complete" or v.stage=="blocked") then
+			local terminal=v.stage=="complete" or v.stage=="blocked"
+			if terminal or not v.nextProgress or GetTime()>=v.nextProgress then
+				v.nextProgress=GetTime()+5000
+				local wrote,valid=pcall(referenceWorkspace.publishProgress,v,run)
+				v.progressPublished=wrote and valid or false
+			end
+			if terminal then
 				v.publishAttempted=true;local wrote,valid=pcall(module.publish,v,run);v.published=wrote and valid or false
+				run.validationResult=v;run.validation=nil
 			end
 		elseif run.state=="complete" then
 			if run.marketJob or run.marketReceipt then self:PollReferenceCurrency(run,why) end
@@ -2042,15 +2156,10 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 			if not advanced then run.state="blocked" end
 		end
 	end
-	if run and run.validation then self:DrawReferenceValidation(x,y,width,run);return end
-	if self.referenceMarketPage then
-		if run and run.searchPage then self:DrawReferenceSearch(x,y,width,run)
-		elseif run and run.modifierPage then self:DrawReferenceModifiers(x,y,width,run)
-		elseif run and run.alternativePage then self:DrawReferenceAlternatives(x,y,width,run)
-		else self:DrawReferenceMarket(x,y,width,run) end
-		return
-	end
-	if self.referenceCompensationPage then self:DrawReferenceCompensation(x,y,width,run);return end
+	return run
+end
+function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
+	local run=self.referenceContribution
 	drawWrapped(x,y+108,width,"Equipment contribution: removals and same-base weapon controls. No build changes, offers or recommendations.")
 	if not run then
 		drawWrapped(x,y+166,width,"Analysis unavailable. Confirm approved targets and equipment-analysis self-checks.")
@@ -2073,7 +2182,6 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 		defence_evidence="defence",ordinary_grant="passive grant",aura_flag="aura restriction",ring_reflection="ring reflection"}
 	for i,candidate in ipairs(run.candidates) do
 		local yy=y+272+(i-1)*42
-		if yy>self.y+self.height-50 then break end
 		local row=run.results[i]
 		local detail=row and row.status or (i==run.index and run.state=="calculating" and "Checking cache / native" or "Pending")
 		if row and row.dps then detail=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",row.dpsPct,row.ehpPct,row.status)..(row.cached and " | Cached" or " | Native") end
@@ -2082,11 +2190,11 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 		for _,entry in ipairs(candidate.functions) do f[#f+1]=(names[entry.kind] or entry.kind).." ("..number(entry.count)..")" end
 		local cost=candidate.replacementId and (candidate.baseName.." | Experimental, price unknown") or candidate.cost.status=="saved_note" and (number(candidate.cost.amount).." "..candidate.cost.currency.." (saved note)") or "Price unknown"
 		local text=(#f>0 and table.concat(f,", ") or "No direct classified source links").." | "..cost
-		if DrawStringWidth(12,"VAR",text)>width-12 then
+		if not referenceCanvas and DrawStringWidth(12,"VAR",text)>width-12 then
 			while #text>0 and DrawStringWidth(12,"VAR",text.."...")>width-12 do text=text:sub(1,-2) end
 			text=text.."..."
 		end
-		DrawString(x+8,yy+15,"LEFT",12,"VAR","^8"..text)
+		referenceText(x+8,yy+15,"LEFT",12,"VAR","^8"..text)
 		if row then
 			local names={AttributeRequirementsMet="attributes",MainSkillManaAffordable="mana activation",
 				AIGemRequirementsMet="gem requirements",AIGemSocketsMet="sockets",AIGemSupportsMet="supports",
@@ -2101,16 +2209,15 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 			if row.skillCoverageChanged then parts[#parts+1]="Skill coverage changed" end
 			if row.diagnostic then parts[#parts+1]=row.diagnostic end
 			local reason=table.concat(parts," | ")
-			if DrawStringWidth(12,"VAR",reason)>width-12 then
+			if not referenceCanvas and DrawStringWidth(12,"VAR",reason)>width-12 then
 				while #reason>0 and DrawStringWidth(12,"VAR",reason.."...")>width-12 do reason=reason:sub(1,-2) end
 				reason=reason.."..."
 			end
-			DrawString(x+8,yy+28,"LEFT",12,"VAR","^8"..reason)
+			referenceText(x+8,yy+28,"LEFT",12,"VAR","^8"..reason)
 		end
 	end
 end
-function AIOptimiserTabClass:DrawReference(x,y,width)
-	if self.referenceContributionPage then self:DrawReferenceContribution(x,y,width);return end
+function AIOptimiserTabClass:DrawReferenceDetails(x,y,width)
 	self:RestoreRememberedReference()
 	local v=self:GetReferenceView()
 	self:RestoreReferencePreview(v)
@@ -2135,28 +2242,8 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	local filename=draft:match("([^/\\]+)$") or ""
 	filename=filename:gsub("[%c%^]","?")
 	if filename=="" then filename="No file selected" end
-	local fitted=filename
-	if DrawStringWidth(16,"VAR",fitted)>width-20 then
-		repeat
-			local cut=#fitted
-			while cut>1 and fitted:byte(cut)>=128 and fitted:byte(cut)<192 do cut=cut-1 end
-			fitted=fitted:sub(1,cut-1)
-		until fitted=="" or DrawStringWidth(16,"VAR",fitted.."...")<=width-20
-		fitted=fitted.."..."
-	end
-	-- Draw a read-only, high-contrast two-line status field.
-	SetDrawColor(0.08,0.08,0.08)
-	DrawImage(nil,x,y+108,width,52)
-	if loaded then SetDrawColor(0.30,0.66,0.36)
-	elseif state=="failed" or state=="unavailable" then SetDrawColor(0.72,0.32,0.30)
-	else SetDrawColor(0.55,0.55,0.55) end
-	DrawImage(nil,x,y+108,width,1)
-	DrawImage(nil,x,y+159,width,1)
-	DrawImage(nil,x,y+108,1,52)
-	DrawImage(nil,x+width-1,y+108,1,52)
-	SetDrawColor(1,1,1)
-	DrawString(x+10,y+116,"LEFT",16,"VAR",(loaded and "^2" or "^7")..labels[state])
-	DrawString(x+10,y+137,"LEFT",16,"VAR","^7"..fitted)
+	drawRow(x,y+108,width,"Reference file",filename)
+	drawRow(x,y+137,width,"Import status",(loaded and "^2" or "^7")..labels[state])
 	local detail
 	if loaded then
 		detail=state=="verified" and (v.probeDiagnostic=="cached_native_evidence" and "Exact cached native evidence reused." or (self.referencePersistenceNotice or "Automatically verified at import.")) or "Reference captured in this session; not the active build."
@@ -2178,9 +2265,7 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 		end
 	else
 		drawWrapped(x,y+170,width,detail)
-		if loaded and self.width<824 then
-			drawRow(x,y+198,width,"Normalisation preview","Enlarge window for Preview correction")
-		elseif loaded then
+		if loaded then
 			drawRow(x,y+198,width,"Normalisation checks",number(self.referenceNormalisationFixture.passed).."/22")
 		end
 	end
@@ -2211,7 +2296,7 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	if not self.referenceTargetFixture.ok then status="Target self-check failed" end
 	drawRow(x,y+378,width,"Targets ("..number(self.referenceTargetFixture.passed).."/12 checks)",status)
 	-- Explicit configured target approval is not a sustained-performance claim.
-	if ready and self.height>=580 then
+	if ready then
 		local r=metrics.resources
 		local function resource(k)
 			return r and type(r[k])=="number" and string.format("%.2f",r[k]) or "Unknown"
@@ -2234,14 +2319,14 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 		else
 			drawRow(x,y+458,width,"Mana cost / payable pool",resource("ManaCost").." / "..resource("ManaCostPayablePool"))
 		end
-		if self.height>=620 then
+		do
 			local evidence=mechanics and (number(mechanics.fixturePassed).."/"..number(mechanics.fixtureTotal)) or "Unknown"
 			drawRow(x,y+478,width,"Resource mechanic checks / eligible attacks",evidence.." / "..number(exceptions))
 		end
-		if self.height>=640 then
+		do
 			drawRow(x,y+498,width,"Activation / nominal / mechanic-aware stress",gate(metrics.activationGate).." / "..gate(metrics.resourceGate).." / "..gate(r and r.AIReferenceConfiguredResourceStatus))
 		end
-		if self.height>=660 then
+		do
 			drawRow(x,y+518,width,"Required / exception-eligible nominal mana/s",
 				ratesKnown and string.format("%.2f / %.2f",required,optional) or "Unknown")
 		end
@@ -2270,21 +2355,20 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 		end
 		local extra=0
 		for _,row in ipairs(socketRows) do
-			if self.height<680+extra*20 then break end
 			drawRow(x,y+538+extra*20,width,row.label,row.detail)
 			extra=extra+1
 		end
-		if self.height>=680+extra*20 then
+		do
 			drawRow(x,y+538+extra*20,width,"Sustained / burst uptime","Not validated")
 			extra=extra+1
 		end
 		-- Only approved reference evidence, never the original invalid preview.
-		if v.targets=="approved" and self.height>=680+extra*20 then
+		if v.targets=="approved" then
 			local d=v.dependencies
 			local detail=d and d.status=="partial" and ("Partial: "..number(d.items).." items / "..number(d.skills).." skills") or "Unavailable"
 			drawRow(x,y+538+extra*20,width,"Approved dependency inventory",detail)
 			extra=extra+1
-			if d and d.status=="partial" and self.height>=680+extra*20 then
+			if d and d.status=="partial" then
 				drawRow(x,y+538+extra*20,width,"Applied mana / socket | unresolved",number(d.mana).." / "..number(d.socket).." | "..number(d.unresolved))
 				extra=extra+1
 			end
@@ -2306,14 +2390,13 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 				rows[#rows+1]={label="Functional analysis readiness",detail=q.readiness=="configured_analysis" and "Configured evidence only" or q.readiness=="conditional_analysis" and "Conditional; unknown sources" or q.readiness=="review_required" and "Dependency review required" or "Unavailable"}
 			end
 			for _,row in ipairs(rows) do
-				if self.height<680+extra*20 then break end
 				drawRow(x,y+538+extra*20,width,row.label,row.detail)
 				extra=extra+1
 			end
 		end
 		if v.targets=="approved" and v.dependencies and v.dependencies.status=="partial" then
 			local s=v.dependencies.expansion
-			if self.height>=680+extra*20 then
+			do
 				drawRow(x,y+538+extra*20,width,"Strength / native modifier evidence",s and s.status=="partial" and (number(s.strength).." / "..number(s.scaling)) or ("Unavailable ("..(s and s.reason or "not_captured")..")"))
 				extra=extra+1
 			end
@@ -2324,7 +2407,6 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 					{label="Independent skill links / total",detail=number(s.resolved).." / "..number(s.skills)},
 					{label="Independent mana exceptions / unresolved",detail=number(s.mana).." / "..number(s.unresolved)}
 				}) do
-					if self.height<680+extra*20 then break end
 					drawRow(x,y+538+extra*20,width,row.label,row.detail)
 					extra=extra+1
 				end
@@ -2343,7 +2425,6 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 				rows[#rows+1]={label="Tree / defence diagnostics",detail=t.issues~="" and t.issues or "No section failures"}
 			end
 			for _,row in ipairs(rows) do
-				if self.height<680+extra*20 then break end
 				drawRow(x,y+538+extra*20,width,row.label,row.detail)
 				extra=extra+1
 			end
@@ -2359,14 +2440,12 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 				rows[#rows+1]={label="Unlinked conquest nodes / diagnostics",detail=number(c.unlinkedConquest).." / "..(c.issues~="" and c.issues or "No section failures")}
 			end
 			for _,row in ipairs(rows) do
-				if self.height<680+extra*20 then break end
 				drawRow(x,y+538+extra*20,width,row.label,row.detail)
 				extra=extra+1
 			end
 		end
 		-- Show individual candidate results when vertical space permits.
 		for _,row in ipairs(n and n.results or {}) do
-			if self.height<680+extra*20 then break end
 			local label="Socket "..number(row.position).." -> "..row.to.." ("..row.status..")"
 			drawRow(x,y+538+extra*20,width,label,string.format("%.2f / %.2f",row.dps,row.ehp))
 			extra=extra+1
@@ -2374,7 +2453,7 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 		-- Prioritise unresolved skill activations in the visible area. All native
 		-- rows are retained in the bounded private session receipt.
 		for i,row in ipairs(blocked) do
-			if self.height<680+(extra+i-1)*20 or i>8 then break end
+			if i>8 then break end
 			local skill=row.skill:gsub("%^","?")
 			if #skill>32 then skill=skill:sub(1,29).."..." end
 			local detail=row.manaReason==0 and "Mana deficit" or row.unsupported==1 and "Unsupported costs"
@@ -2394,6 +2473,142 @@ function AIOptimiserTabClass:DrawReference(x,y,width)
 	if not (loaded and calc=="failed" and v.probeDiagnostic) then
 		if not ready then drawWrapped(x,y+402,width,"Native diagnostics only. Matched context required before setting targets.") end
 	end
+end
+function AIOptimiserTabClass:DrawReferenceInventory(x,y,width,run,mode)
+	local m=run and run.modifiers
+	drawWrapped(x,y+108,width,"Native modifier evidence; unmeasured and deferred mechanics are not treated as equivalent.")
+	if not m then drawWrapped(x,y+166,width,"No modifier evidence. Run analysis or select a diagnostic action.");return end
+	local module=require("Modules.AIReferenceModifiers")
+	local q=module.summary(m)
+	drawRow(x,y+166,width,"Inventory / measured / deferred",number(q.total).." / "..number(q.measured).." / "..number(q.deferred))
+	drawRow(x,y+186,width,"Preserve or compensate / review / pending",number(q.requirePreservation).." / "..number(q.review).." / "..number(q.pending))
+	drawRow(x,y+206,width,"Unavailable items / verified zero DPS",number(q.unavailableItems).." / "..number(q.zeroDPS))
+	local rows=mode=="dependencies" and (m.compoundRows or {}) or mode=="unresolved" and module.deferred(m) or m.rows
+	for i,row in ipairs(rows) do
+		local yy=y+242+(i-1)*42
+		local r=row.result
+		local status=row.requirement and row.requirement.classification or row.state
+		if r and r.dps then status=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",r.dpsPct,r.ehpPct,status) end
+		drawRow(x,yy,width,(row.slot and row.slot.." | " or "")..(row.kind or "Compound"),status)
+		referenceText(x+8,yy+15,"LEFT",12,"VAR","^8"..row.line)
+		if r and r.diagnostic then referenceText(x+8,yy+28,"LEFT",12,"VAR","^8"..r.diagnostic) end
+	end
+end
+function AIOptimiserTabClass:DrawReferenceVariants(x,y,width,run)
+	drawWrapped(x,y+108,width,"Related unique variants: separate native counterfactuals, not proof of price or legality.")
+	local v=run and run.validationVariants
+	if not v then drawWrapped(x,y+166,width,"No variant evidence. Run analysis first.");return end
+	drawRow(x,y+166,width,"Variant experiments",number(#v.results).."/"..number(#v.candidates).." | "..v.state)
+	for i,c in ipairs(v.candidates) do
+		local yy=y+206+(i-1)*42
+		local r=v.results[i]
+		local status=r and r.status or "Pending"
+		if r and r.dps then status=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",r.dpsPct,r.ehpPct,status) end
+		drawRow(x,yy,width,c.slot.." | "..c.catalogueName,status)
+		local e=c.mechanicalEvidence
+		if e then referenceText(x+8,yy+15,"LEFT",12,"VAR","^8".."Required / matched / critical missing: "..number(e.required).." / "..number(e.matched).." / "..number(e.criticalMissing)) end
+		if r and r.diagnostic then referenceText(x+8,yy+28,"LEFT",12,"VAR","^8"..r.diagnostic) end
+	end
+end
+function AIOptimiserTabClass:DrawReferencePage(x,y,width)
+	local run=self.referenceContribution
+	local page=self.referencePage
+	if page=="details" then self:DrawReferenceDetails(x,y,width)
+	elseif page=="validation" then
+		if run and (run.validation or run.validationResult) then self:DrawReferenceValidation(x,y,width,run)
+		else drawWrapped(x,y+108,width,"No automated analysis started. Select Run analysis after targets are approved.") end
+	elseif page=="equipment" then self:DrawReferenceContribution(x,y,width)
+	elseif page=="compensation" then self:DrawReferenceCompensation(x,y,width,run)
+	elseif page=="market" then self:DrawReferenceMarket(x,y,width,run)
+	elseif page=="search" then
+		if run then self:DrawReferenceSearch(x,y,width,run) else drawWrapped(x,y+108,width,"Run analysis and set market scope before preparing search plans.") end
+	elseif page=="modifiers" or page=="dependencies" or page=="unresolved" then self:DrawReferenceInventory(x,y,width,run,page)
+	elseif page=="alternatives" then
+		if run then self:DrawReferenceAlternatives(x,y,width,run) else drawWrapped(x,y+108,width,"No alternative experiments yet.") end
+	elseif page=="variants" then self:DrawReferenceVariants(x,y,width,run)
+	else
+		drawWrapped(x,y+108,width,"Advanced diagnostics: select an individual test or market action, then Apply action. Approval and provider confirmation remain explicit.")
+		drawRow(x,y+166,width,"Layout / progress checks",self.referenceWorkspaceFixture.ok and "19/19" or "Failed")
+		drawRow(x,y+186,width,"Validation runner checks",self.referenceValidationFixture.ok and "15/15" or "Failed")
+		drawRow(x,y+206,width,"Modifier / alternative checks",self.referenceModifierFixture.ok and self.referenceAlternativesFixture.ok and "Passed" or "Failed")
+		drawRow(x,y+226,width,"Search checks",self.referenceSearchFixture.ok and "27/27" or "Failed")
+	end
+end
+local function referenceLines(text,size,width)
+	local plain=StripEscapes(tostring(text or ""))
+	local out,line={},""
+	local function flush() if line~="" then out[#out+1]=line;line="" end end
+	for word in plain:gmatch("%S+") do
+		local nextLine=line=="" and word or line.." "..word
+		if DrawStringWidth(size,"VAR",nextLine)<=width then line=nextLine
+		else
+			flush()
+			while DrawStringWidth(size,"VAR",word)>width do
+				local cut=1
+				while cut<#word do
+					local nextCut=cut+1
+					while nextCut<=#word and word:byte(nextCut)>=128 and word:byte(nextCut)<192 do nextCut=nextCut+1 end
+					if DrawStringWidth(size,"VAR",word:sub(1,nextCut-1))>width then break end
+					cut=nextCut
+				end
+				local take=math.max(1,cut-1)
+				while take<#word and word:byte(take+1)>=128 and word:byte(take+1)<192 do take=take+1 end
+				out[#out+1]=word:sub(1,take);word=word:sub(take+1)
+			end
+			line=word
+		end
+	end
+	flush();if #out==0 then out[1]="" end
+	return out
+end
+function AIOptimiserTabClass:DrawReferenceWorkspace(layout,inputEvents)
+	local body=layout.body
+	local w,h=body[3],body[4]
+	-- Capture text once; existing pure view builders retain their data and
+	-- local planning behavior. Reset the scoped canvas even on exceptions.
+	local rows={}
+	referenceCanvas=rows
+	local ok=pcall(self.DrawReferencePage,self,0,-108,w)
+	referenceCanvas=nil
+	if not ok then rows={{y=0,order=1,kind="text",text="Reference view unavailable. Return to Reference details or Advanced diagnostics.",size=16}} end
+	table.sort(rows,function(a,b) return a.y==b.y and a.order<b.order or a.y<b.y end)
+	local lines,cursor,previous={},4,nil
+	local function emit(x,y,size,align,value) lines[#lines+1]={x=x,y=y,size=size,align=align,value=value} end
+	local function wrap(text,size,indent)
+		if DrawStringWidth(size,"VAR",tostring(text))<=w-indent-4 then
+			emit(indent,cursor,size,"LEFT",text);cursor=cursor+size+3
+		else
+			for _,l in ipairs(referenceLines(text,size,w-indent-4)) do emit(indent,cursor,size,"LEFT",l);cursor=cursor+size+3 end
+		end
+	end
+	for _,r in ipairs(rows) do
+		if previous then cursor=cursor+math.max(1,math.min(10,r.y-previous-18)) end
+		previous=r.y
+		if r.kind=="row" then
+			local label,value=tostring(r.text),tostring(r.value)
+			if DrawStringWidth(14,"VAR",label)+DrawStringWidth(14,"VAR",value)+16<=w then
+				emit(0,cursor,14,"LEFT","^7"..label);emit(w-4,cursor,14,"RIGHT_X","^7"..value);cursor=cursor+18
+			else wrap("^7"..label,14,0);wrap("^8"..value,14,12) end
+		else wrap(tostring(r.text),r.size or 16,0) end
+	end
+	local bar=self.controls.reference_scroll
+	bar:SetContentDimension(cursor+8,h)
+	local cx,cy=GetCursorPos()
+	local dropdown=self.controls.reference_view.dropped or self.controls.reference_action.dropped
+	if not dropdown and cx>=self.x+body[1] and cx<self.x+body[1]+w and cy>=self.y+body[2] and cy<self.y+body[2]+h then
+		for id,e in pairs(inputEvents) do
+			if e.type=="KeyUp" and (e.key=="WHEELDOWN" or e.key=="WHEELUP") then
+				bar:Scroll(e.key=="WHEELDOWN" and 1 or -1);inputEvents[id]=nil
+			end
+		end
+	end
+	SetViewport(self.x+body[1],self.y+body[2],w,h)
+	SetDrawColor(1,1,1)
+	for _,l in ipairs(lines) do
+		local y=l.y-bar.offset
+		if y+l.size>=0 and y<h then DrawString(l.x,y,l.align,l.size,"VAR",l.value) end
+	end
+	SetViewport()
 end
 function AIOptimiserTabClass:GetRecoveryView()
 	local trade=self.build.itemsTab and self.build.itemsTab.tradeQuery
@@ -2597,9 +2812,18 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	-- On very narrow viewports show a safe compact notice rather than
 	-- overlapping buttons or clipping the native sidebar.
 	local wide = self.width >= minWorkspaceWidth and self.height >= minWorkspaceHeight
+	local layout=referenceWorkspace.layout(self.width,self.height)
+	local refVisible=layout and self.panelId=="reference" and self.referenceWorkspaceFixture.ok
+	local sidebar=wide or (refVisible and not layout.compact)
 	for _, panel in ipairs(panels) do
-		self.controls["panel_"..panel.id].shown = wide
+		self.controls["panel_"..panel.id].shown = sidebar
 	end
+	local compactNav=self.controls.reference_compact_nav
+	compactNav.shown=layout~=nil and not sidebar
+	if compactNav.shown then
+		compactNav.width=self.width-28;compactNav:CheckDroppedWidth(false);compactNav:SelByValue(self.panelId,"id")
+	end
+	if self.referenceContribution and (self.panelId=="reference" or self.referenceContribution.validation) then self:PollReferenceExperiments() end
 	for _,id in ipairs({"overview","checks","integration"}) do
 		self.controls["dashboard_"..id].shown=wide and self.panelId=="dashboard"
 	end
@@ -2643,67 +2867,46 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 			return wide and self.panelId=="workflow" and self.workflowPage=="copy"
 		end
 	end
-	for _,id in ipairs({"path","browse","capture","clear","targets"}) do
-		self.controls["reference_"..id].shown=function() return wide and self.panelId=="reference" end
+	for _,id in ipairs({"capture","clear","targets","normalise","contribution","plan","prices","market","modifiers","alternatives","search","validation","currency","details"}) do
+		self.controls["reference_"..id].shown=false
 	end
-	self.controls.reference_normalise.shown=function() return wide and self.panelId=="reference" and self.width>=824 and not self.referenceContributionPage end
-	self.controls.reference_contribution.shown=function()
-		return wide and self.panelId=="reference" and self.width>=824 and not (self.referenceContributionPage
-			and self.referenceContribution and self.referenceContribution.state=="complete" and self.referenceCompensationFixture.ok)
-	end
-	self.controls.reference_plan.shown=function()
-		return wide and self.panelId=="reference" and self.width>=824 and self.referenceContributionPage
-			and self.referenceContribution and self.referenceContribution.state=="complete" and self.referenceCompensationFixture.ok
-	end
-	self.controls.reference_prices.shown=function()
-		return wide and self.panelId=="reference" and self.width>=1004 and self.referenceContributionPage and self.referenceCompensationPage
-	end
-	self.controls.reference_market.shown=function()
-		return wide and self.panelId=="reference" and self.width>=1004 and self.referenceContributionPage and not self.referenceCompensationPage
-			and self.referenceContribution and self.referenceContribution.state=="complete" and self.referenceMarketFixture.ok
-	end
-	self.controls.reference_modifiers.shown=function()
-		return wide and self.panelId=="reference" and self.width>=1184 and self.referenceContributionPage and self.referenceMarketPage
-			and self.referenceContribution and self.referenceContribution.state=="complete"
-	end
-	self.controls.reference_alternatives.shown=function()
-		return wide and self.panelId=="reference" and self.width>=1184 and self.referenceContributionPage and self.referenceMarketPage
-			and self.referenceContribution and self.referenceContribution.state=="complete"
-	end
-	self.controls.reference_search.shown=function()
-		return wide and self.panelId=="reference" and self.width>=1364 and self.referenceContributionPage and self.referenceMarketPage
-			and self.referenceContribution and self.referenceContribution.state=="complete"
-	end
-	self.controls.reference_validation.shown=function()
-		return wide and self.panelId=="reference" and self.width>=1364
-	end
-	self.controls.reference_currency.shown=function()
-		return wide and self.panelId=="reference" and self.width>=1004 and self.referenceContributionPage and self.referenceMarketPage
-			and self.referenceContribution and self.referenceContribution.state=="complete"
-	end
-	self.controls.reference_details.shown=function() return wide and self.panelId=="reference" and self.width>=824 and self.referenceContributionPage end
-	-- Keep ordinary experiment controls out of the single-flight validation page.
-	if self.referenceContribution and self.referenceContribution.validation then
-		for _,id in ipairs({"contribution","plan","prices","market","modifiers","alternatives","search","currency","details"}) do
-			self.controls["reference_"..id].shown=false
+	for _,id in ipairs({"path","browse","view","action","apply","primary","scroll"}) do self.controls["reference_"..id].shown=not not refVisible end
+	if refVisible then
+		local function place(control,rect)
+			control.x,control.y,control.width,control.height=unpack(rect)
+			if control.CheckDroppedWidth then control:CheckDroppedWidth(false) end
 		end
+		place(self.controls.reference_path,layout.path);place(self.controls.reference_browse,layout.browse)
+		place(self.controls.reference_view,layout.page);place(self.controls.reference_primary,layout.run)
+		place(self.controls.reference_action,layout.action);place(self.controls.reference_apply,layout.apply)
+		place(self.controls.reference_scroll,layout.scroll)
 	end
+	-- Release a now-hidden control after a page or window size change.
+	if self.selControl and not self.selControl:IsShown() then
+		if self.selControl.dropped then self.selControl.dropped=false end
+		self:SelectControl()
+	end
+	local previousPanel=self.panelId
 	self:ProcessControlsInput(inputEvents,viewPort)
+	if previousPanel~=self.panelId then return end
 	SetDrawColor(1,1,1)
-	if not wide then
+	if not wide and not refVisible then
 		drawWrapped(self.x+8,self.y+12,math.max(1,self.width-16),
-			"AI Optimiser: enlarge the window to at least 660 x 580 for the workspace.")
+			"AI Optimiser: enlarge to 660 x 580 for other panels. Reference workspace supports 480 x 380.")
+		self:DrawControls(viewPort)
 		return
 	end
 	DrawString(self.x+12,self.y+12,"LEFT",22,"VAR","AI Optimiser")
 	DrawString(self.x+12,self.y+40,"LEFT",16,"VAR","^8Read-only analysis / session preferences")
 	SetDrawColor(0.22,0.22,0.22)
-	DrawImage(nil,self.x+184,self.y+72,self.width-196,self.height-84)
+	if refVisible and layout.compact then DrawImage(nil,self.x+4,self.y+98,self.width-8,self.height-106)
+	else DrawImage(nil,self.x+184,self.y+72,self.width-196,self.height-84) end
 	SetDrawColor(1,1,1)
 	local panel = self.panels[self.panelId] or self.panels.dashboard
-	DrawString(self.x+196,self.y+84,"LEFT",18,"VAR",panel.label)
+	if not (refVisible and layout.compact) then DrawString(self.x+196,self.y+84,"LEFT",18,"VAR",panel.label) end
 	if panel.id=="reference" then
-		self:DrawReference(self.x+196,self.y+110,self.width-220)
+		if refVisible then self:DrawReferenceWorkspace(layout,inputEvents)
+		else drawWrapped(self.x+196,self.y+110,self.width-220,"Reference workspace self-check failed.") end
 		self:DrawControls(viewPort)
 		return
 	end

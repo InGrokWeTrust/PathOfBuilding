@@ -6,6 +6,8 @@ This is not a target approval, a live market receipt or independent proof.
 """
 import argparse
 import json
+from itertools import islice
+import stat
 import math
 import os
 from pathlib import Path
@@ -145,21 +147,98 @@ def collect(directory, root, commit, now=None):
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
         return False
 
+PROGRESS_FIELDS = {"version","status","sourceCommit","inputSHA256","startedAt","observedAt",
+                   "steps","batchAttempted","batchTotal","modifierRows","modifierInventory",
+                   "cachedCoverage","authoritativeTargets","marketConfirmed"}
+
+def validate_progress(value, commit, now):
+    exact(value, PROGRESS_FIELDS)
+    if (type(value["version"]) is not int or value["version"] != 1
+            or value["status"] not in (*STAGES,"complete","blocked")
+            or not hex_value(commit,40) or value["sourceCommit"] != commit
+            or not hex_value(value["inputSHA256"],64)
+            or not integer(value["startedAt"],1,now+60)
+            or not integer(value["observedAt"],value["startedAt"],now+60)
+            or not integer(value["steps"],0,20001)
+            or not integer(value["batchTotal"],0,128)
+            or not integer(value["batchAttempted"],0,value["batchTotal"])
+            or not integer(value["modifierInventory"],0,1024)
+            or not integer(value["modifierRows"],0,value["modifierInventory"])
+            or not integer(value["cachedCoverage"],0,2048)
+            or value["authoritativeTargets"] is not False
+            or not integer(value["marketConfirmed"],0,0)):
+        raise ValueError("progress_schema")
+    return value
+
+def plain_directory(path):
+    st=path.lstat()
+    return (stat.S_ISDIR(st.st_mode) and not path.is_symlink()
+            and not getattr(st,"st_file_attributes",0)&0x400)
+
+def read_progress(root,commit,now):
+    """Read the two bounded progress slots; never read XML, approval or logs.
+
+    Keep a live snapshot separate from the final validated report. A stale
+    nonterminal snapshot is not evidence that a worker is still running.
+    """
+    root=Path(root)
+    if not plain_directory(root):
+        return None
+    newest=None
+    for directory in islice(root.iterdir(),2048):
+        try:
+            if not re.fullmatch(r"reference-session-[A-Za-z0-9_-]+",directory.name) or not plain_directory(directory):
+                continue
+        except OSError:
+            continue
+        for slot in (1,2):
+            try:
+                p=directory/f"validation-progress-{slot}.json"
+                if not regular(p):
+                    continue
+                with p.open("rb") as f:
+                    raw=f.read(4097)
+                if not 0<len(raw)<=4096:
+                    continue
+                value=validate_progress(json.loads(raw,object_pairs_hook=unique,parse_constant=bad_constant),commit,now)
+                limit=3600 if value["status"] in ("complete","blocked") else 60
+                if now-value["observedAt"]>limit:
+                    continue
+                key=(value["startedAt"],value["observedAt"],value["steps"])
+                if newest is None or key>newest[0]:
+                    newest=(key,value)
+            except (OSError,ValueError,TypeError,KeyError,OverflowError):
+                continue
+    return newest[1] if newest else None
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--expected-commit",required=True)
+    p.add_argument("--progress",action="store_true",help="Show current local progress even before completion")
     args=p.parse_args()
     try:
         if not hex_value(args.expected_commit,40):
             raise ValueError("commit")
         root=Path(os.environ["LOCALAPPDATA"])/"PoBTradeBridge"
         # Do not create a directory or read approval state in this CLI.
-        if not root.is_dir() or root.is_symlink():
+        if not plain_directory(root):
             raise ValueError("root")
         now=int(time.time())
-        value=read_file(root/REPORT,args.expected_commit,now)
-        if now-value["finishedAt"]>86400:
-            raise ValueError("stale")
+        progress=read_progress(root,args.expected_commit,now)
+        value=None
+        try:
+            value=read_file(root/REPORT,args.expected_commit,now)
+            if now-value["finishedAt"]>86400:
+                value=None
+        except (OSError,ValueError,TypeError,KeyError,OverflowError):
+            pass
+        if progress and (args.progress or value is None or progress["startedAt"]>value["startedAt"]):
+            print(json.dumps(dict(progress,reportKind="progress",
+                                  finalReportAvailable=bool(value and value["startedAt"]==progress["startedAt"])),
+                             indent=2,allow_nan=False))
+            return 0 if progress["status"] not in ("blocked",) else 1
+        if value is None:
+            raise ValueError("report_unavailable")
         print(json.dumps(value,indent=2,allow_nan=False))
         return 0 if value["status"]=="complete" else 1
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
