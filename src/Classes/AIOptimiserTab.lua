@@ -308,6 +308,8 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.referenceAlternativesFixture={ok=altok and altp==30 and altt==30}
 	local modok,modp,modt=pcall(require("Modules.AIReferenceModifiers").fixture)
 	self.referenceModifierFixture={ok=modok and modp==52 and modt==52}
+	local searchOK,searchP,searchT=pcall(require("Modules.AIReferenceSearch").fixture)
+	self.referenceSearchFixture={ok=searchOK and searchP==27 and searchT==27}
 	local cok3,cp3,ct3=pcall(require("Modules.AIReferenceCurrencyChannel").fixture)
 	self.referenceCurrencyFixture={ok=cok3 and cp3==18 and ct3==18}
 	self.referenceContributionFixture={ok=cok and cfp==26 and cft==26
@@ -337,10 +339,10 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	self.controls.reference_market=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{820,185,170,26},function()
 			local run=self.referenceContribution
-			return self.referenceMarketPage and (run and run.modifierPage and "Market results" or "Market scope") or "Market intelligence"
+			return self.referenceMarketPage and (run and (run.modifierPage or run.searchPage) and "Market results" or "Market scope") or "Market intelligence"
 		end,function()
 			local run=self.referenceContribution
-			if self.referenceMarketPage and run and run.modifierPage then run.modifierPage=false
+			if self.referenceMarketPage and run and (run.modifierPage or run.searchPage) then run.modifierPage=false;run.searchPage=false
 			elseif self.referenceMarketPage then self:ReferenceMarketScope() else self:OpenReferenceMarket() end
 		end)
 	self.controls.reference_market.enabled=function()
@@ -371,6 +373,18 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			or (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating")) then return false end
 		if not run.modifierPage or not run.modifiers then return true end
 		return run.modifiers.state=="complete"
+	end
+	self.controls.reference_search=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{1180,149,170,26},function()
+			local run=self.referenceContribution
+			return run and run.searchPage and "Next search slot" or "Search plan"
+		end,function() self:OpenReferenceSearch() end)
+	self.controls.reference_search.enabled=function()
+		local run=self.referenceContribution
+		return self.referenceSearchFixture.ok and run and run.state=="complete" and run.marketView and run.marketView.scope
+			and run.modifierRequirements and not run.marketJob
+			and not (run.modifiers and (run.modifiers.state=="ready" or run.modifiers.state=="calculating"))
+			and not (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating"))
 	end
 	self.controls.reference_currency=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{820,149,170,26},"Fetch currency",function() self:ConfirmReferenceCurrency() end)
@@ -1447,7 +1461,7 @@ function AIOptimiserTabClass:OpenReferenceMarket()
 	else valid,result=pcall(market.inspect,run,snapshot,os.time()) end
 	run.marketView=valid and result or nil
 	run.economyHint=nil;run.economyNextPoll=nil
-	self.referenceCompensationPage=false;self.referenceMarketPage=true;run.alternativePage=false;run.modifierPage=false
+	self.referenceCompensationPage=false;self.referenceMarketPage=true;run.alternativePage=false;run.modifierPage=false;run.searchPage=false
 end
 function AIOptimiserTabClass:OpenReferenceAlternatives()
 	local run=self.referenceContribution
@@ -1456,7 +1470,7 @@ function AIOptimiserTabClass:OpenReferenceAlternatives()
 	local ok,target,snapshot=pcall(self.ReferenceContributionContext,self)
 	if not ok or target~=run.target then return end
 	if run.alternativePage then run.alternativePage=false;return end
-	run.modifierPage=false;run.alternativePage=true
+	run.modifierPage=false;run.alternativePage=true;run.searchPage=false
 	if run.alternatives and run.alternatives.modifierRequirements==run.modifierRequirements then return end
 	local made,alternatives=pcall(require("Modules.AIReferenceAlternatives").nativeStart,snapshot,run,liveTargetVersion,treeVersions)
 	run.alternatives=made and alternatives or nil
@@ -1492,7 +1506,7 @@ function AIOptimiserTabClass:OpenReferenceModifiers()
 	if not ok or target~=run.target then return end
 	local module=require("Modules.AIReferenceModifiers")
 	local prior=run.modifierPage
-	run.alternativePage=false;run.modifierPage=true
+	run.alternativePage=false;run.modifierPage=true;run.searchPage=false
 	if not run.modifiers then
 		local made,modifiers=pcall(module.nativeStart,snapshot,run,liveTargetVersion,treeVersions)
 		run.modifiers=made and modifiers or nil
@@ -1675,6 +1689,96 @@ function AIOptimiserTabClass:PollReferenceEconomy(run,view,league)
 	local hint=run.economyHint
 	if hint and (now<hint.validatedAt or now-hint.validatedAt>1800) then run.economyHint=nil end
 	return run.economyHint
+end
+function AIOptimiserTabClass:OpenReferenceSearch()
+	local run=self.referenceContribution
+	if not self.referenceSearchFixture.ok or not run or not run.marketView or not run.marketView.scope
+		or not run.modifierRequirements or run.marketJob then return end
+	local ok,target=pcall(self.ReferenceContributionContext,self)
+	if not ok or target~=run.target then return end
+	local scope=run.marketView.scope
+	local league=self.replicationPreferences and self.replicationPreferences.league
+	if scope.league~=league then return end
+	local module=require("Modules.AIReferenceSearch")
+	if run.searchPage and run.searchPlan and run.searchView==run.marketView and run.searchRequirements==run.modifierRequirements then
+		run.searchIndex=run.searchIndex+1
+		if run.searchIndex<=#run.searchRows then return end
+		run.searchPage=false;return
+	end
+	run.searchPage=true;run.modifierPage=false;run.alternativePage=false
+	run.searchPlan=nil;run.searchRows={};run.searchIndex=1;run.searchHistory=nil;run.searchContext=nil
+	local made,plan=pcall(module.nativePlan,run.marketView,run.modifierRequirements)
+	if not made then return end
+	run.searchPlan=plan;run.searchView=run.marketView;run.searchRequirements=run.modifierRequirements
+	for _,g in ipairs(plan.groups) do for _,q in ipairs(g.items) do
+		run.searchRows[#run.searchRows+1]=q
+	end end
+	local now=os.time()
+	local read,batch=pcall(module.read)
+	if read and batch then
+		local valid,h=pcall(module.priceResearch,plan,batch,now)
+		if valid then run.searchHistory=h;run.searchHistoryAt=now else plan.historyStatus="rejected" end
+	end
+	local read2,data=pcall(require("Modules.AIReferenceEconomy").read)
+	if read2 and data then
+		local valid,h=pcall(module.variantContext,plan,data,now)
+		if valid then run.searchContext=h end
+	end
+end
+function AIOptimiserTabClass:DrawReferenceSearch(x,y,width,run)
+	local plan=run.searchPlan
+	local league=self.replicationPreferences and self.replicationPreferences.league
+	drawWrapped(x,y+108,width,"Local search intents only. Stat IDs provisional; live provider not connected. No listing retrieval or recommendation.")
+	if not plan or run.searchView~=run.marketView or run.searchRequirements~=run.modifierRequirements
+		or not plan.scope or plan.scope.league~=league then
+		drawWrapped(x,y+166,width,"Search plan unavailable or scope changed. Return to market results and reopen.");return
+	end
+	local q=run.searchRows[run.searchIndex]
+	if not q then return end
+	local now=os.time()
+	local h=run.searchHistory
+	local c=run.searchContext
+	if h and (now<run.searchHistoryAt or now-run.searchHistoryAt>1800) then h=nil end
+	if c and (not c.validatedAt or now<c.validatedAt or now-c.validatedAt>1800) then c=nil end
+	drawRow(x,y+166,width,"Equipment search plan",number(run.searchIndex).."/"..number(#run.searchRows).." | "..q.slot.." | "..(q.name or q.base))
+	drawRow(x,y+186,width,"Required / mapped (provisional) / critical",number(plan.filters).." / "..number(plan.mapped).." / "..number(plan.critical))
+	local count,cheap=0,nil
+	if h and now<h.leagueEnd then for _,o in ipairs(h.opportunities) do
+		if o.slot==q.slot and now>=o.observedAt and now-o.observedAt<=1800 then
+			count=count+1;if not cheap or o.askingChaos<cheap.askingChaos then cheap=o end
+		end
+	end end
+	drawRow(x,y+206,width,"History / opportunity flags",h and (h.phase.." (manual dates) / "..number(count).." slot flags") or plan.historyStatus)
+	drawRow(x,y+226,width,"Related variants / context bands",number(plan.variants).." / "..number(c and c.hinted or 0))
+	drawRow(x,y+246,width,"Slot constraints",number(q.compound).." compound | "..number(q.construction).." construction | "..number(q.linked).." linked | "..number(q.conditional).." conditional")
+	drawWrapped(x,y+266,width,"Exact fingerprint first; same item relaxed rolls second; functional alternatives third. Critical functions never relaxed; all require native retest.")
+	local yy=y+306
+	local history=h and h.history[q.fingerprint]
+	if history and yy<=self.y+self.height-36 then
+		drawRow(x,yy,width,"Manual same-fingerprint history",string.format("%d days | median %.2fc | latest %.2fc",history.days,history.median,history.latest))
+		yy=yy+28
+	end
+	if cheap and yy<=self.y+self.height-36 then
+		drawRow(x,yy,width,"Manual price anomaly (unverified)",string.format("%.2fc vs %.2fc peer median",cheap.askingChaos,cheap.peerMedianChaos))
+		yy=yy+28
+	end
+	for _,v in ipairs(q.variants) do
+		if yy>self.y+self.height-36 then return end
+		local e=v.evidence
+		local hint=c and c.rows[v]
+		local price=hint and string.format("context %.2f-%.2fc",hint.low,hint.high) or "price unknown"
+		drawRow(x,yy,width,v.name,v.relation.." | "..price)
+		DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(e and ("native overlap "..number(e.matched).."/"..number(e.required).." | critical missing "..number(e.criticalMissing or 0).." | premium reason unverified") or "native comparison unavailable",width-12))
+		yy=yy+28
+	end
+	for _,f in ipairs(q.required) do
+		if yy>self.y+self.height-36 then break end
+		drawRow(x,yy,width,fitText(f.line,math.floor(width*.60)),f.critical and "critical" or "preserve / compensate")
+		local desc=f.provisionalId or "mapping required"
+		if f.minimums then desc=desc.." | proposed floors "..table.concat(f.minimums," / ") end
+		DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(desc,width-12))
+		yy=yy+28
+	end
 end
 function AIOptimiserTabClass:DrawReferenceMarket(x,y,width,run)
 	if not run or run.state~="complete" or not self.referenceMarketFixture.ok then
@@ -1872,7 +1976,8 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 		end
 	end
 	if self.referenceMarketPage then
-		if run and run.modifierPage then self:DrawReferenceModifiers(x,y,width,run)
+		if run and run.searchPage then self:DrawReferenceSearch(x,y,width,run)
+		elseif run and run.modifierPage then self:DrawReferenceModifiers(x,y,width,run)
 		elseif run and run.alternativePage then self:DrawReferenceAlternatives(x,y,width,run)
 		else self:DrawReferenceMarket(x,y,width,run) end
 		return
@@ -2495,6 +2600,10 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 	end
 	self.controls.reference_alternatives.shown=function()
 		return wide and self.panelId=="reference" and self.width>=1184 and self.referenceContributionPage and self.referenceMarketPage
+			and self.referenceContribution and self.referenceContribution.state=="complete"
+	end
+	self.controls.reference_search.shown=function()
+		return wide and self.panelId=="reference" and self.width>=1364 and self.referenceContributionPage and self.referenceMarketPage
 			and self.referenceContribution and self.referenceContribution.state=="complete"
 	end
 	self.controls.reference_currency.shown=function()
