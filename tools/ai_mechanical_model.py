@@ -94,12 +94,15 @@ def project_graph(graph):
 def capability_boundaries(service):
     # Derive the operation names and exact config reduction allowlist from the
     # installed service, not a new native calculation or validation engine.
-    return {'operations':sorted(service.OPERATIONS), 'configurationReductions':{k:list(v) for k,v in sorted(service.RULES.items())},
+    result={'operations':sorted(service.OPERATIONS), 'configurationReductions':{k:list(v) for k,v in sorted(service.RULES.items())},
             'itemisation':'reference_gloves_life_or_attack_speed_only', 'passive_tree':'ordinary_funded_edits_up_to_two_refunds',
             'skill_gems':'single_existing_support_edit_with_native_identity_validation', 'combined':'explicit_reference_relative_plan',
             'trade':'offline_native_glove_query_only', 'nativePlanValidator':'ai_native_service.validate_plan',
             'requestLimit':service.MAX_JOBS,'sessionSeconds':service.SESSION_SECONDS,'idleSeconds':service.IDLE_SECONDS,
             'arbitraryEquipment':False,'marketAccess':False,'automaticApply':False,'approvalMutation':False}
+    if 'equipment' in service.OPERATIONS:
+        result['fullItemReplacement']={'slots':sorted(service.EQUIPMENT_SLOTS),'scope':'single_occupied_ordinary_slot_same_socket_layout','candidateAuthenticity':'not_verified','combinedEquipment':False,'dependencyCoverage':'partial_native_capture'}
+    return result
 
 def build_model(ready, graph, identity, engine, expected, capabilities):
     """Pure projection; caller must validate native receipt and reconciler first.

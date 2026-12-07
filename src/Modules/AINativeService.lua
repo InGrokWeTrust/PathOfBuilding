@@ -99,7 +99,8 @@ return function(build, rawXML, assessment)
         if n~=#edits then return nil,10 end
         return true
     end
-    local function capture(b,env)
+    local captureSlot,capturedEquipment
+    local function capture(b,env,uuid)
         local context=ctx.capture(b,env)
         local d=dep.capture(env,true)
         assert(d.status=="captured")
@@ -132,6 +133,18 @@ return function(build, rawXML, assessment)
                 end
             end
             sourceEvidence[k]=counts
+        end
+        if captureSlot then
+            local selected=assert(env.player.itemList[captureSlot])
+            local identityId=assert(selected.id)
+            local present=false
+            for _,v in ipairs(d.graph.items) do if v.slot==captureSlot and v.itemId==identityId then present=true end end
+            assert(present)
+            local scaling=assert(require('Modules.AIReferenceScaling').capture(env,d.graph,uuid,nil,b,tree))
+            local rows,defence={},{}
+            for _,v in ipairs(scaling.rows) do if v.slot==captureSlot and v.itemId==identityId then rows[#rows+1]=v end end
+            for _,v in ipairs(tree.modifiers) do if v.slot==captureSlot and v.source=='equipment' and v.id==identityId then defence[#defence+1]=v end end
+            capturedEquipment={nativeItemId=identityId,strength=scaling.strength,scalingRows=rows,defenceRows=defence,ringLinks=scaling.links,scalingIssues=scaling.issues,coverage='partial_native_capture'}
         end
         return {flags=flags,stats=stats,capabilities=capabilities,sourceEvidence=sourceEvidence,issues=issues,uptime="unverified"}
     end
@@ -279,17 +292,22 @@ return function(build, rawXML, assessment)
 
     local refNative,refConditions,refMechanics
     local evKeys={"AttributeRequirementsMet","AIGemSocketsMet","AIGemMainSkillMet","AIGemItemsMet","AIGemResourceActivationMet","AIGemResourceReservationMet","AIResourceSkillCount","AIResourceCalculatedCount","AIGemResourceStatus","MainSkillManaAffordable","ManaCost","ManaCostPayablePool","AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIGemSupportsMet","AIGemChanges","AIGemChangedSupports","AIGemAppliedChangedSupports","AIGemLostSupports"}
-    local function calculate(p,item)
-        local out,native,override,details=calc.getAIN2CombinedOutput(build,item,p and p.tree,p and p.gem,capture)
+    local function calculate(p,item,replacementSlot)
+        local out,native,override,details=calc.getAIN2CombinedOutput(build,item,p and p.tree,p and p.gem,capture,replacementSlot)
         if not out then return nil,native end
         if not native.referenceContext or not native.referenceContext.flags then return nil,123 end
         if not refNative then refNative=native;refConditions=native.referenceContext end
         -- Compare the exact intended effective item set, not candidate against itself.
         local expected=copyTable(refNative,true);expected.effectiveItems=copyTable(refNative.effectiveItems,true)
-        if item then expected.effectiveItems.Gloves=item end
+        if item then expected.effectiveItems[replacementSlot or "Gloves"]=item end
         local evidence,mechanics=trade:AIN2GemEvidence(build,out,native,override,expected)
         if evidence.AIGemItemsMet~=1 or evidence.AIGemMainSkillMet~=1 then return nil,124 end
         local ev={};for _,k in ipairs(evKeys) do if finite(evidence[k]) then ev[k]=evidence[k] end end
+        if replacementSlot then
+            for _,k in ipairs({'AIGemRequirementsMet','AIGemAttributesMet','AIGemActiveSkillsMet','AIGemTriggersMet','AIGemDisabledSkills','AIGemChangedTriggerGroups'}) do
+                if finite(evidence[k]) then ev[k]=evidence[k] end
+            end
+        end
         assert(mechanics.complete==1 and #mechanics.rows==ev.AIResourceSkillCount and ev.AIResourceSkillCount==ev.AIResourceCalculatedCount)
         local mainRow
         for _,m in ipairs(mechanics.rows) do if m.main==1 then assert(not mainRow);mainRow=m end end
@@ -308,6 +326,7 @@ return function(build, rawXML, assessment)
     local function record(row,x,base)
         row.metrics=project(x.output);row.evidence=x.evidence;row.mechanics=x.mechanics;row.conditions=x.conditions;row.inputs=x.inputs;row.points=x.points;row.dependencyChecks=x.dependencyChecks
         row.nativeTradeScore=score(base or x.output,x.output,weights)
+        row.equipmentEvidence=x.equipmentEvidence
     end
     local function baseline() return calculate(nil,nil) end
     local originalRaw=identity.originalItem
@@ -332,12 +351,24 @@ return function(build, rawXML, assessment)
     end
     local ref,baseRow=guarded(baseline);assert(ref and baseRow.status=='measured');record(baseRow,ref)
     assert(baseRow.metrics.CombinedDPS>0 and baseRow.metrics.TotalEHP>0 and baseRow.evidence.AIGemSocketsMet==1)
-    local opFields={calcs={},reset={},close={},itemisation={item=true},passive_tree={tree=true},skill_gems={gem=true},configuration={edits=true},combined={item=true,tree=true,gem=true,edits=true},trade={item=true,tree=true,gem=true,edits=true}}
+    local opFields={calcs={},reset={},close={},itemisation={item=true},equipment={replacement=true},passive_tree={tree=true},skill_gems={gem=true},configuration={edits=true},combined={item=true,tree=true,gem=true,edits=true},trade={item=true,tree=true,gem=true,edits=true}}
+    local equipmentSlots={['Weapon 1']=true,['Weapon 2']=true,Helmet=true,['Body Armour']=true,Gloves=true,Boots=true,Amulet=true,['Ring 1']=true,['Ring 2']=true,Belt=true}
+    local function replacementValid(q)
+        if not exact(q,{slot=true,raw=true,itemSHA256=true}) or type(q.slot)~='string' or not equipmentSlots[q.slot] or not hex(q.itemSHA256,64) then return false end
+        local raw=q.raw
+        if type(raw)~='string' or #raw<16 or #raw>8192 or raw:find('[^ -~\n]') or require('sha2').sha256(raw)~=q.itemSHA256 then return false end
+        local rarity=raw:match('^Rarity: ([A-Z]+)\n[^\n]+\n')
+        if rarity~='NORMAL' and rarity~='MAGIC' and rarity~='RARE' and rarity~='UNIQUE' then return false end
+        local _,lines=raw:gsub('\n','');if lines>127 then return false end
+        if raw:find('Custom Modifiers',1,true) or raw:lower():find('{custom',1,true) or raw:find('{variant:',1,true) or raw:find('{range:',1,true) then return false end
+        return true
+    end
     local function planValid(op,p)
         if type(p)~='table' or (getmetatable(p) and getmetatable(p).__jsontype=='array') or not opFields[op] then return false end
         local count=0;for k in pairs(p) do if not opFields[op][k] then return false end;count=count+1 end
         if op~='trade' and op~='combined' and not exact(p,opFields[op]) then return false end
         if op=='combined' and count<2 then return false end
+        if p.replacement~=nil and not replacementValid(p.replacement) then return false end
         if p.item~=nil then
             local q=p.item;if not exact(q,{kind=true,value=true}) then return false end
             if not ((q.kind=='life' and integer(q.value,100,128)) or (q.kind=='attack_speed' and integer(q.value,12,16))) then return false end
@@ -386,8 +417,43 @@ return function(build, rawXML, assessment)
         if #p.edits>0 then return withConfig(p.edits,operation) end
         return operation()
     end
+    -- Full-item diagnostics: keep saved lists and selected groups unchanged.
+    -- Initial expansion supports a single ordinary slot, no socket relocation,
+    -- no combined equipment edits, and no implicit adjustment of configuration.
+    local function equipment(q)
+        local actual=q.slot
+        if (actual=='Weapon 1' or actual=='Weapon 2') and tab.activeItemSet.useSecondWeaponSet then actual=actual..' Swap' end
+        local control=tab.slots[actual];local old=control and tab.items[control.selItemId]
+        if not old or type(old.sockets)~='table' then return nil,130 end
+        local parsed,candidate=pcall(function() return new('Item'):Item(q.raw) end)
+        if not parsed or not candidate or not candidate.base or type(candidate.sockets)~='table' then return nil,131 end
+        -- Give the detached item its own bounded native source identity, not
+        -- the reference item's ID or the parser's shared -1 placeholder.
+        local id=999999
+        while tab.items[id] and id>999000 do id=id-1 end
+        if tab.items[id] then return nil,132 end
+        candidate.id=id;candidate:BuildModList()
+        if #old.sockets~=#candidate.sockets or (not not old.sockets.colourAlwaysMatches)~=(not not candidate.sockets.colourAlwaysMatches) then return nil,133 end
+        for i,s in ipairs(old.sockets) do local t=candidate.sockets[i];if s.color~=t.color or s.group~=t.group then return nil,133 end end
+        local unparsed=0
+        for _,key in ipairs({'implicitModLines','explicitModLines','enchantModLines','scourgeModLines','crucibleModLines','classRequirementModLines'}) do
+            for _,line in ipairs(candidate[key] or {}) do if line.extra and not line.disabled then unparsed=unparsed+1 end end
+        end
+        captureSlot=q.slot;capturedEquipment=nil
+        local ok,x,why=pcall(calculate,nil,candidate,q.slot)
+        captureSlot=nil
+        local captured=capturedEquipment;capturedEquipment=nil
+        if not ok then error(x,0) end
+        if not x then return nil,why end
+        if not captured or captured.nativeItemId~=id then return nil,134 end
+        if not finite(x.output.CombinedDPS) or x.output.CombinedDPS<=0 or not finite(x.output.TotalEHP) or x.output.TotalEHP<=0 then return nil,135 end
+        captured.slot=q.slot;captured.itemSHA256=q.itemSHA256;captured.unparsedModifiers=unparsed
+        x.equipmentEvidence=captured
+        return x
+    end
     local function execute(op,p)
         if op=='calcs' or op=='reset' or op=='close' then return baseline() end
+        if op=='equipment' then return equipment(p.replacement) end
         local q,reason=prepare(p);if not q then return nil,reason end
         return apply(q.plan,function()
             if op=='trade' then

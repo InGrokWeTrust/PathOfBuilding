@@ -28,7 +28,7 @@ MAX_JOBS = 128
 SESSION_SECONDS = 900
 IDLE_SECONDS = 120
 OPERATIONS = {'calcs': set(), 'reset': set(), 'close': set(),
-              'itemisation': {'item'}, 'passive_tree': {'tree'},
+              'itemisation': {'item'}, 'equipment': {'replacement'}, 'passive_tree': {'tree'},
               'skill_gems': {'gem'}, 'configuration': {'edits'},
               'combined': {'item', 'tree', 'gem', 'edits'},
               'trade': {'item', 'tree', 'gem', 'edits'}}
@@ -86,11 +86,38 @@ def encode(v,limit=MAX_REQUEST):
     raw=json.dumps(v,ensure_ascii=True,sort_keys=True,separators=(',',':'),allow_nan=False).encode('ascii')
     require(len(raw)<=limit,'json_size');return raw
 
+EQUIPMENT_SLOTS = frozenset(('Weapon 1','Weapon 2','Helmet','Body Armour','Gloves','Boots','Amulet','Ring 1','Ring 2','Belt'))
+
+def validate_replacement(r):
+    require(exact(r,('slot','raw','itemSHA256')) and type(r['slot']) is str and r['slot'] in EQUIPMENT_SLOTS,'replacement_fields')
+    raw=r['raw'];require(type(raw) is str and 16<=len(raw)<=8192 and re.fullmatch(r'[\x20-\x7e\n]+',raw) is not None,'replacement_text')
+    require(re.match(r'Rarity: (NORMAL|MAGIC|RARE|UNIQUE)\n[^\n]+\n',raw) is not None and len(raw.splitlines())<=128 and raw.count('\n')<=127,'replacement_header')
+    require('Custom Modifiers' not in raw and '{custom' not in raw.lower() and '{variant:' not in raw and '{range:' not in raw,'replacement_unresolved')
+    require(hexid(r['itemSHA256'],64) and sha(raw.encode('ascii'))==r['itemSHA256'],'replacement_digest')
+    return r
+
+def validate_equipment_evidence(e):
+    require(exact(e,('slot','itemSHA256','nativeItemId','strength','scalingRows','defenceRows','ringLinks','scalingIssues','unparsedModifiers','coverage')),'equipment_evidence')
+    require(type(e['slot']) is str and e['slot'] in EQUIPMENT_SLOTS and hexid(e['itemSHA256'],64) and integer(e['nativeItemId'],1,1000000),'equipment_identity')
+    require(finite(e['strength']) and e['strength']>=0 and integer(e['unparsedModifiers'],0,512) and e['coverage']=='partial_native_capture','equipment_capture')
+    def rows(k,limit):
+        v=e[k];require(v=={} or (type(v) is list and len(v)<=limit),'equipment_rows');return [] if v=={} else v
+    def name(v):return type(v) is str and re.fullmatch(r'[A-Za-z0-9_]+',v) is not None and len(v)<=128
+    for r in rows('scalingRows',256):
+        require(exact(r,('kind','scope','value','divisor','slot','itemId')) and name(r['kind']) and name(r['scope']) and finite(r['value']) and finite(r['divisor']) and r['slot']==e['slot'] and r['itemId']==e['nativeItemId'],'equipment_scaling')
+    for r in rows('defenceRows',512):
+        require(exact(r,('kind','type','value','source','id','slot')) and name(r['kind']) and name(r['type']) and finite(r['value']) and r['source']=='equipment' and r['slot']==e['slot'] and r['id']==e['nativeItemId'],'equipment_defence')
+    for r in rows('ringLinks',1):
+        require(exact(r,('kind','slot','itemId','partnerSlot','partnerId','copyCount')) and r['kind']=='ring_reflection' and {r['slot'],r['partnerSlot']}=={'Ring 1','Ring 2'} and integer(r['itemId'],1,1000000) and integer(r['partnerId'],1,1000000) and integer(r['copyCount'],1,256),'equipment_ring')
+    require(all(name(x) for x in rows('scalingIssues',7)),'equipment_issues')
+    return e
+
 def validate_plan(op,p):
     require(type(op) is str and op in OPERATIONS and type(p) is dict,'operation')
     allowed=OPERATIONS[op]
     require(set(p)<=allowed and (op in ('trade','combined') or set(p)==allowed),'plan_fields')
     require(op!='combined' or len(p)>=2,'combined_scope')
+    if 'replacement' in p: validate_replacement(p['replacement'])
     if 'item' in p:
         x=p['item'];require(exact(x,('kind','value')),'item_fields')
         require((x['kind']=='life' and integer(x['value'],100,128)) or (x['kind']=='attack_speed' and integer(x['value'],12,16)),'item_roll')
@@ -221,6 +248,8 @@ def validate_row(row,op):
     if op=='trade':
         require(set(row)==base|{'query'},'query_row');validate_query(row['query']);return row
     req=base|{'metrics','evidence','mechanics','conditions','inputs','dependencyChecks','nativeTradeScore'}
+    if op=='equipment':
+        req=req|{'equipmentEvidence'};validate_equipment_evidence(row.get('equipmentEvidence'))
     require(set(row) in (req,req|{'points'}),'metric_row')
     m=row['metrics'];require(exact(m,METRICS) and all(finite(x) for x in m.values()) and m['CombinedDPS']>0 and m['TotalEHP']>0,'metrics')
     e=row['evidence'];require(type(e) is dict and STABLE<=set(e) and all(finite(v) for v in e.values()),'evidence')
@@ -375,6 +404,8 @@ class NativeService:
             require(exact(r,set(self.identity)|{'sequence','candidateId','operation','requestSHA256','row','authoritativeTargets','recommendationEligible','marketNetwork'}) and all(r[k]==v for k,v in self.identity.items()) and r['sequence']==self.sequence and r['candidateId']==candidate_id and r['operation']==op and r['requestSHA256']==digest and r['authoritativeTargets'] is False and r['recommendationEligible'] is False and r['marketNetwork']=='disabled','response_identity')
             self.ioPhase='validate_result'
             row=validate_row(r['row'],op);require(row['status']!='blocked','native_guard')
+            if op=='equipment' and row['status']=='measured':
+                require(all(row['equipmentEvidence'][k]==plan['replacement'][k] for k in ('slot','itemSHA256')),'replacement_result_identity')
             self.ioPhase='verify_after_request'
             require(not self.cancelled.is_set(),'cancelled');self.verify_context()
             self.ioPhase='scratch_reference_read'

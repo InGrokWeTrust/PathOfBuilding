@@ -848,8 +848,9 @@ local function aiN2SameSocketLayout(original, replacement)
     end
     return true
 end
-function calcs.getAIN2CombinedOutput(build, item, tree, gem, capture)
+function calcs.getAIN2CombinedOutput(build, item, tree, gem, capture, replacementSlot)
     assert(AI_NATIVE_SERVICE_V1==true)
+    if replacementSlot and (not item or tree or gem or not aiCombinationSlots[replacementSlot]) then return nil, 129 end
     local groups=aiDetachedSkillGroups(build)
     local override={aiSkillGroups=groups,aiCharacterLevel=build.characterLevel}
     local details
@@ -859,7 +860,7 @@ function calcs.getAIN2CombinedOutput(build, item, tree, gem, capture)
         details=why;override.addNodes,override.removeNodes=t.addNodes,t.removeNodes
     end
     if item then
-        local items,why=aiPrepareCombinationItems(build,{Gloves=item})
+        local items,why=aiPrepareCombinationItems(build,{[replacementSlot or "Gloves"]=item})
         if not items then return nil,why end
         override.repItems=items
     end
