@@ -292,8 +292,8 @@ return function(build, rawXML, assessment)
 
     local refNative,refConditions,refMechanics
     local evKeys={"AttributeRequirementsMet","AIGemSocketsMet","AIGemMainSkillMet","AIGemItemsMet","AIGemResourceActivationMet","AIGemResourceReservationMet","AIResourceSkillCount","AIResourceCalculatedCount","AIGemResourceStatus","MainSkillManaAffordable","ManaCost","ManaCostPayablePool","AIManaFullPoolBurstMargin","AIManaAllRatesCombatMargin","AIGemSupportsMet","AIGemChanges","AIGemChangedSupports","AIGemAppliedChangedSupports","AIGemLostSupports"}
-    local function calculate(p,item,replacementSlot)
-        local out,native,override,details=calc.getAIN2CombinedOutput(build,item,p and p.tree,p and p.gem,capture,replacementSlot)
+    local function calculate(p,item,replacementSlot,resourceMode)
+        local out,native,override,details=calc.getAIN2CombinedOutput(build,item,p and p.tree,p and p.gem,capture,replacementSlot,resourceMode)
         if not out then return nil,native end
         if not native.referenceContext or not native.referenceContext.flags then return nil,123 end
         if not refNative then refNative=native;refConditions=native.referenceContext end
@@ -351,7 +351,7 @@ return function(build, rawXML, assessment)
     end
     local ref,baseRow=guarded(baseline);assert(ref and baseRow.status=='measured');record(baseRow,ref)
     assert(baseRow.metrics.CombinedDPS>0 and baseRow.metrics.TotalEHP>0 and baseRow.evidence.AIGemSocketsMet==1)
-    local opFields={calcs={},reset={},close={},itemisation={item=true},equipment={replacement=true},passive_tree={tree=true},skill_gems={gem=true},configuration={edits=true},combined={item=true,tree=true,gem=true,edits=true},trade={item=true,tree=true,gem=true,edits=true}}
+    local opFields={calcs={},reset={},close={},itemisation={item=true},equipment={replacement=true},equipment_compensation={replacement=true,tree=true,gem=true,edits=true},passive_tree={tree=true},skill_gems={gem=true},configuration={edits=true},combined={item=true,tree=true,gem=true,edits=true},trade={item=true,tree=true,gem=true,edits=true}}
     local equipmentSlots={['Weapon 1']=true,['Weapon 2']=true,Helmet=true,['Body Armour']=true,Gloves=true,Boots=true,Amulet=true,['Ring 1']=true,['Ring 2']=true,Belt=true}
     local function replacementValid(q)
         if not exact(q,{slot=true,raw=true,itemSHA256=true}) or type(q.slot)~='string' or not equipmentSlots[q.slot] or not hex(q.itemSHA256,64) then return false end
@@ -366,8 +366,9 @@ return function(build, rawXML, assessment)
     local function planValid(op,p)
         if type(p)~='table' or (getmetatable(p) and getmetatable(p).__jsontype=='array') or not opFields[op] then return false end
         local count=0;for k in pairs(p) do if not opFields[op][k] then return false end;count=count+1 end
-        if op~='trade' and op~='combined' and not exact(p,opFields[op]) then return false end
+        if op~='trade' and op~='combined' and op~='equipment_compensation' and not exact(p,opFields[op]) then return false end
         if op=='combined' and count<2 then return false end
+        if op=='equipment_compensation' and (not p.replacement or count<2) then return false end
         if p.replacement~=nil and not replacementValid(p.replacement) then return false end
         if p.item~=nil then
             local q=p.item;if not exact(q,{kind=true,value=true}) then return false end
@@ -419,8 +420,8 @@ return function(build, rawXML, assessment)
     end
     -- Full-item diagnostics: keep saved lists and selected groups unchanged.
     -- Initial expansion supports a single ordinary slot, no socket relocation,
-    -- no combined equipment edits, and no implicit adjustment of configuration.
-    local function equipment(q)
+    -- no implicit adjustment of configuration. New composition is explicitly scoped.
+    local function equipment(q,p)
         local actual=q.slot
         if (actual=='Weapon 1' or actual=='Weapon 2') and tab.activeItemSet.useSecondWeaponSet then actual=actual..' Swap' end
         local control=tab.slots[actual];local old=control and tab.items[control.selItemId]
@@ -440,7 +441,10 @@ return function(build, rawXML, assessment)
             for _,line in ipairs(candidate[key] or {}) do if line.extra and not line.disabled then unparsed=unparsed+1 end end
         end
         captureSlot=q.slot;capturedEquipment=nil
-        local ok,x,why=pcall(calculate,nil,candidate,q.slot)
+        local ok,x,why=pcall(function()
+            if p then return apply(p,function() return calculate(p,candidate,q.slot,true) end) end
+            return calculate(nil,candidate,q.slot)
+        end)
         captureSlot=nil
         local captured=capturedEquipment;capturedEquipment=nil
         if not ok then error(x,0) end
@@ -454,6 +458,10 @@ return function(build, rawXML, assessment)
     local function execute(op,p)
         if op=='calcs' or op=='reset' or op=='close' then return baseline() end
         if op=='equipment' then return equipment(p.replacement) end
+        if op=='equipment_compensation' then
+            local q,reason=prepare(p);if not q then return nil,reason end
+            return equipment(p.replacement,q.plan)
+        end
         local q,reason=prepare(p);if not q then return nil,reason end
         return apply(q.plan,function()
             if op=='trade' then

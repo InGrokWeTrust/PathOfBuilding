@@ -28,7 +28,8 @@ MAX_JOBS = 128
 SESSION_SECONDS = 900
 IDLE_SECONDS = 120
 OPERATIONS = {'calcs': set(), 'reset': set(), 'close': set(),
-              'itemisation': {'item'}, 'equipment': {'replacement'}, 'passive_tree': {'tree'},
+              'itemisation': {'item'}, 'equipment': {'replacement'},
+              'equipment_compensation': {'replacement', 'tree', 'gem', 'edits'}, 'passive_tree': {'tree'},
               'skill_gems': {'gem'}, 'configuration': {'edits'},
               'combined': {'item', 'tree', 'gem', 'edits'},
               'trade': {'item', 'tree', 'gem', 'edits'}}
@@ -115,8 +116,10 @@ def validate_equipment_evidence(e):
 def validate_plan(op,p):
     require(type(op) is str and op in OPERATIONS and type(p) is dict,'operation')
     allowed=OPERATIONS[op]
-    require(set(p)<=allowed and (op in ('trade','combined') or set(p)==allowed),'plan_fields')
+    require(set(p)<=allowed and (op in ('trade','combined','equipment_compensation') or set(p)==allowed),'plan_fields')
     require(op!='combined' or len(p)>=2,'combined_scope')
+    if op=='equipment_compensation':
+        require('replacement' in p and ('gem' in p or 'tree' in p or 'edits' in p),'compensation_scope')
     if 'replacement' in p: validate_replacement(p['replacement'])
     if 'item' in p:
         x=p['item'];require(exact(x,('kind','value')),'item_fields')
@@ -248,7 +251,7 @@ def validate_row(row,op):
     if op=='trade':
         require(set(row)==base|{'query'},'query_row');validate_query(row['query']);return row
     req=base|{'metrics','evidence','mechanics','conditions','inputs','dependencyChecks','nativeTradeScore'}
-    if op=='equipment':
+    if op in ('equipment','equipment_compensation'):
         req=req|{'equipmentEvidence'};validate_equipment_evidence(row.get('equipmentEvidence'))
     require(set(row) in (req,req|{'points'}),'metric_row')
     m=row['metrics'];require(exact(m,METRICS) and all(finite(x) for x in m.values()) and m['CombinedDPS']>0 and m['TotalEHP']>0,'metrics')
@@ -404,7 +407,7 @@ class NativeService:
             require(exact(r,set(self.identity)|{'sequence','candidateId','operation','requestSHA256','row','authoritativeTargets','recommendationEligible','marketNetwork'}) and all(r[k]==v for k,v in self.identity.items()) and r['sequence']==self.sequence and r['candidateId']==candidate_id and r['operation']==op and r['requestSHA256']==digest and r['authoritativeTargets'] is False and r['recommendationEligible'] is False and r['marketNetwork']=='disabled','response_identity')
             self.ioPhase='validate_result'
             row=validate_row(r['row'],op);require(row['status']!='blocked','native_guard')
-            if op=='equipment' and row['status']=='measured':
+            if op in ('equipment','equipment_compensation') and row['status']=='measured':
                 require(all(row['equipmentEvidence'][k]==plan['replacement'][k] for k in ('slot','itemSHA256')),'replacement_result_identity')
             self.ioPhase='verify_after_request'
             require(not self.cancelled.is_set(),'cancelled');self.verify_context()

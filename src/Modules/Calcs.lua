@@ -848,11 +848,13 @@ local function aiN2SameSocketLayout(original, replacement)
     end
     return true
 end
-function calcs.getAIN2CombinedOutput(build, item, tree, gem, capture, replacementSlot)
+function calcs.getAIN2CombinedOutput(build, item, tree, gem, capture, replacementSlot, resourceMode)
     assert(AI_NATIVE_SERVICE_V1==true)
-    if replacementSlot and (not item or tree or gem or not aiCombinationSlots[replacementSlot]) then return nil, 129 end
+    if resourceMode and (resourceMode~=true or not replacementSlot) then return nil, 129 end
+    if replacementSlot and (not item or not aiCombinationSlots[replacementSlot] or ((tree or gem) and resourceMode~=true)) then return nil, 129 end
     local groups=aiDetachedSkillGroups(build)
     local override={aiSkillGroups=groups,aiCharacterLevel=build.characterLevel}
+    if resourceMode==true then override.aiResourceCompensation=true end
     local details
     if tree then
         local t,why=calcs.getAIPassiveChangeOverride(build,tree.adds,tree.removes,0,2)
@@ -872,9 +874,9 @@ function calcs.getAIN2CombinedOutput(build, item, tree, gem, capture, replacemen
         -- Empower is in the replaced glove slot in scenario B. Native
         -- preparation's original-socket evidence remains applicable only
         -- if the proposed glove has the exact same socket layout and rules.
-        if item and groups[gem.groupIndex].slot=='Gloves' then
+        if item and groups[gem.groupIndex].slot==(replacementSlot or 'Gloves') then
             local tab=build.itemsTab
-            local slot=tab.slots.Gloves
+            local slot=tab.slots[replacementSlot or 'Gloves']
             local original=slot and tab.items[slot.selItemId]
             if not aiN2SameSocketLayout(original,item) then return nil,120 end
         end
@@ -1516,6 +1518,13 @@ function calcs.getAIResourceProbe(build, override, expectedMain, gemEvidence, me
 						triggered=selected.skillData.triggered and 1 or 0}
 					for _,key in ipairs({"ManaCost","ManaCostPayablePool","ManaPerSecondCost","LifeCost","LifeUnreserved","LifePerSecondCost"}) do
 						if valid(out[key]) then row[key]=out[key] end
+					end
+					-- Add evidence only for the new isolated composition operation.
+					-- Existing baseline receipt shape and activation policy remain intact.
+					if override and override.aiResourceCompensation==true then
+						for _,key in ipairs({"EnergyShield","ESCost","ESPerSecondCost","ManaPercentCost","ManaPercentPerSecondCost","LifePercentCost","LifePercentPerSecondCost","RageCost","RagePerSecondCost","SoulCost"}) do
+							if valid(out[key]) then row[key]=out[key] end
+						end
 					end
 					t_insert(mechanicEvidence.rows,row)
 					-- Process-local native identity; the reference worker removes it before encoding.

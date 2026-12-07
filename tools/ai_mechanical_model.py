@@ -102,6 +102,8 @@ def capability_boundaries(service):
             'arbitraryEquipment':False,'marketAccess':False,'automaticApply':False,'approvalMutation':False}
     if 'equipment' in service.OPERATIONS:
         result['fullItemReplacement']={'slots':sorted(service.EQUIPMENT_SLOTS),'scope':'single_occupied_ordinary_slot_same_socket_layout','candidateAuthenticity':'not_verified','combinedEquipment':False,'dependencyCoverage':'partial_native_capture'}
+    if 'equipment_compensation' in service.OPERATIONS:
+        result['resourceCompensation']={'scope':'one_full_item_plus_bounded_existing_edits','payment':'native_per_skill_evidence_only','energyShieldPayment':'unsupported_review_required','uptime':'unverified','automaticApply':False}
     return result
 
 def build_model(ready, graph, identity, engine, expected, capabilities):
