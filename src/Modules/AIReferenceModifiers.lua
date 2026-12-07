@@ -106,6 +106,40 @@ local function nativeNames(m)
     table.sort(out)
     return out
 end
+-- Strict mechanical identity for critical lines. Native stat names alone
+-- omit tags, conditions, types and scaling divisors. Canonicalise the complete
+-- parsed mod payload (except the item instance's provenance source).
+-- Unknown/complex non-serialisable values fail closed.
+local function canonical(value,depth,seen,budget,rootMod)
+    assert(depth<=12 and budget.n<2048);budget.n=budget.n+1
+    local t=type(value)
+    if t=="string" then assert(#value<=2048);return "s"..#value..":"..value end
+    if t=="number" then assert(value==value and math.abs(value)<math.huge);return "n"..string.format("%.17g",value)..";" end
+    if t=="boolean" then return value and "t" or "f" end
+    assert(t=="table" and not seen[value]);seen[value]=true
+    local entries={}
+    for k,v in pairs(value) do
+        if not (rootMod and k=="source") then
+            assert(type(k)=="string" or type(k)=="number")
+            entries[#entries+1]=canonical(k,depth+1,seen,budget,false)..canonical(v,depth+1,seen,budget,false)
+        end
+    end
+    table.sort(entries);seen[value]=nil
+    return "{"..table.concat(entries).."}"
+end
+function M.signature(m)
+    local ok,s=pcall(function()
+        assert(type(m.line)=="string" and #m.line<=2048 and not m.disabled and not m.extra
+            and type(m.modList)=="table" and #m.modList>0 and #m.modList<=64)
+        local parts={}
+        for _,mod in ipairs(m.modList) do
+            parts[#parts+1]=canonical(mod,0,{}, {n=0},true)
+        end
+        table.sort(parts)
+        return hash(trim(m.line:lower():gsub("%s+"," ")).."\0"..table.concat(parts))
+    end)
+    return ok and s or nil
+end
 local function kind(key,m,item)
     if m.vestigial then return "vestigial" end
     if m.fractured then return "fractured" end
@@ -268,7 +302,7 @@ function M.inventory(snapshot,view,parseItem)
                 for i,m in ipairs(item[key] or {}) do
                     local h=M.hints(m.line)
                     result[#result+1]={slot=r.slot,itemId=r.itemId,list=key,lineIndex=i,line=m.line,
-                        itemHash=hash(raw),kind=kind(key,m,item),hints=h,nativeStats=nativeNames(m),
+                        itemHash=hash(raw),kind=kind(key,m,item),hints=h,nativeStats=nativeNames(m),signature=M.signature(m),
                         priority=highPriority(h),functionalRank=r.functionalRank,partners=r.partners,
                         construction={prefixLimit=item.prefixes and item.prefixes.limit,
                             suffixLimit=item.suffixes and item.suffixes.limit,implicitLocked=item.implicitsCannotBeChanged==true},
@@ -412,7 +446,7 @@ function M.requirements(run)
         end
         assert(slot.itemId==r.itemId)
         local q=r.requirement
-        local evidence={line=r.line,kind=r.kind,nativeStats=r.nativeStats,hints=r.hints,
+        local evidence={line=r.line,kind=r.kind,nativeStats=r.nativeStats,hints=r.hints,signature=r.signature,
             itemHash=r.itemHash,list=r.list,lineIndex=r.lineIndex,state=r.state,
             diagnostic=r.result and r.result.diagnostic,
             dpsDelta=q and q.dpsDelta,ehpDelta=q and q.ehpDelta,
@@ -469,11 +503,12 @@ function M.catalogueEvidence(requirements,item)
     out.construction=#(requirements.construction or {});out.linked=#(requirements.linked or {})
     out.conditional=#(requirements.conditional or {});out.compound=#(requirements.compound or {})
     out.criticalMissing=0;out.compoundMatched=0
-    local names={}
+    local names,signatures={},{}
     for _,key in ipairs(lists) do
         for _,m in ipairs(item[key] or {}) do
             if not m.disabled and not unsupported(key,m,item) then
                 for _,n in ipairs(nativeNames(m)) do names[n]=true end
+                local sig=M.signature(m);if sig then signatures[sig]=true end
             end
         end
     end
@@ -481,9 +516,11 @@ function M.catalogueEvidence(requirements,item)
         out.required=out.required+1
         local match=#r.nativeStats>0
         for _,n in ipairs(r.nativeStats) do if not names[n] then match=false end end
+        local critical=r.classification=="zero_dps_dependency" or r.classification=="new_viability_failure"
+        if critical then match=match and type(r.signature)=="string" and signatures[r.signature]==true end
         if match then out.matched=out.matched+1 else
             out.unresolved=out.unresolved+1
-            if r.classification=="zero_dps_dependency" then out.criticalMissing=out.criticalMissing+1 end
+            if critical then out.criticalMissing=out.criticalMissing+1 end
         end
     end
     -- Compound evidence is a group-level requirement; no additive loss or
@@ -691,6 +728,22 @@ function M.fixture()
         local item=magnitudeParser(s,node);item.modMagnitudeMods={{quality=50,tags={"suffix"}}};return item
     end
     check(not pcall(M.compoundCandidate,magSnap,{mag},"3_0",versions,badMagnitude))
+    local critical={line="Adds 1 to 90 Chaos Damage to Attacks per 80 Strength",modList={{name="ChaosMax",type="BASE",value=90,
+        flags=1,{type="Multiplier",var="Str",div=80}}}}
+    local sig=M.signature(critical)
+    check(type(sig)=="string" and #sig==64)
+    local slot={itemId=7,required={{nativeStats={"ChaosMax"},signature=sig,classification="zero_dps_dependency"}},review={},unmeasured={}}
+    local function evidence(m) return M.catalogueEvidence(slot,{explicitModLines={m}}) end
+    check(evidence(critical).criticalMissing==0 and evidence(critical).matched==1)
+    local wrong={line=critical.line,modList={{name="ChaosMax",type="BASE",value=90,flags=1,{type="Multiplier",var="Str",div=40}}}}
+    check(evidence(wrong).criticalMissing==1 and evidence(wrong).matched==0)
+    wrong.modList[1][1].div=80;wrong.line="Adds 1 to 90 Chaos Damage to Attacks"
+    check(evidence(wrong).criticalMissing==1)
+    wrong.line=critical.line;wrong.modList[1].source="Item:other"
+    check(evidence(wrong).criticalMissing==0)
+    wrong.disabled=true;check(evidence(wrong).criticalMissing==1)
+    wrong.disabled=nil;wrong.modList[1].value=89;check(evidence(wrong).criticalMissing==1)
+    slot.required[1].signature=nil;check(evidence(critical).criticalMissing==1)
     return n,n
 end
 return M

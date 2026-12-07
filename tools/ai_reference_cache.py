@@ -13,6 +13,8 @@ from pathlib import Path
 import platform
 import re
 import stat
+import sqlite3
+from contextlib import closing
 import sys
 import tempfile
 
@@ -22,6 +24,9 @@ FORMAT = 1
 MAX_ENTRIES = 128
 MAX_FILE = MAX_REPORT + 8192
 CACHE_DIR = "reference-calculations-v1"
+KNOWLEDGE_DIR = "reference-knowledge-v1"
+MAX_KNOWLEDGE_ENTRIES = 4096
+MAX_KNOWLEDGE_BYTES = 512 * 1024 * 1024
 ENGINE_ENV = "POB_AI_REFERENCE_ENGINE"
 REPORT_FIELDS = {"version", "status", "mode", "level", "metrics", "context",
                  "resources", "mechanics", "dependencies"}
@@ -43,6 +48,15 @@ REVIEWED_EQUIVALENCE = {
 REVIEWED_ADDITIONS = {"src/Modules/AIReferenceEconomy.lua": "2cda839509c61ee3b4926b5652c8f7f47ca1792c", "src/Modules/AIReferenceComparable.lua": "cf3728d313b41cad013f3ecc57c84c55bf366ec6", "src/Modules/AIReferenceAcquisition.lua": "61cc03a7d6f03c50316abc06838cb72915ee310a", "src/Modules/AIReferenceAlternatives.lua": "243d676b96400e7e5623a4133c6b12d1144d7020", "src/Modules/AIReferenceModifiers.lua": "ab893c2e13e3a2f99b48f3e0b8d4ee85e2f77a26"}
 # V16 exact market display and aggregate context projection only.
 REVIEWED_ADDITION_EQUIVALENCE = {"src/Modules/AIReferenceEconomy.lua": {"1d5b20264fd5b077e775fc339b5e606e219f1078": "2cda839509c61ee3b4926b5652c8f7f47ca1792c", "7c85fb3c8ae81cd8e1558175c78a26adc00e60f9": "2cda839509c61ee3b4926b5652c8f7f47ca1792c"}}
+
+
+# V22d exact reviewed planning/display changes; native engine/data unchanged.
+REVIEWED_V22D_EQUIVALENCE = {
+    "src/Classes/AIOptimiserTab.lua": {"2df27c52b6ce2358bc881571dbc6abfece2d4ab9": "ca32c5a7950ef9f8ea1c4aab56fcbcc724ae00dd"},
+    "src/Modules/AIReferenceModifiers.lua": {"00bc30d10f9a366424b96c0858aad04bf89f718d": "f181b117a0d98d439536f1beb12df26eb49e37c6"},
+    "src/Modules/AIReferenceAlternatives.lua": {"ec45c529d5012ff699f90c083c9fb7f2a4ece42a": "a59f63dc7ba8ba7601db78fa925b4044f2490df0"},
+}
+REVIEWED_V22D_ADDITIONS = {"src/Modules/AIReferenceValidation.lua": "d3271b06554a204e7e11233a665e3e8a171614ba"}
 
 
 def digest(data):
@@ -104,6 +118,10 @@ def engine_identity(checkout, commit):
         paths.add(path.casefold())
         if mode=="100644" and REVIEWED_ADDITIONS.get(path)==REVIEWED_ADDITION_EQUIVALENCE.get(path,{}).get(oid,oid):
             continue
+        if mode == "100644" and REVIEWED_V22D_ADDITIONS.get(path) == oid:
+            continue
+        if mode == "100644":
+            oid = REVIEWED_V22D_EQUIVALENCE.get(path, {}).get(oid, oid)
         canonical = REVIEWED_EQUIVALENCE.get(path, {}).get(oid, oid)
         if not hex_value(canonical, 40):
             raise ValueError("manifest")
@@ -148,6 +166,100 @@ def report_from_receipt(value, raw, commit, job):
     return validate_report({k: value[k] for k in REPORT_FIELDS})
 
 
+def decode_payload(data):
+    """Validate archived/hot receipt bytes without assuming the current engine."""
+    if not isinstance(data, bytes) or not 0 < len(data) <= MAX_FILE:
+        raise ValueError("cache_size")
+    obj = json.loads(data, object_pairs_hook=unique, parse_constant=bad_constant)
+    if type(obj) is not dict or set(obj) != {"payload", "checksum"}:
+        raise ValueError("cache_schema")
+    value = obj["payload"]
+    if type(value) is not dict or set(value) != {
+            "format", "engine", "inputSHA256", "inputBytes", "producerCommit", "report"}:
+        raise ValueError("cache_schema")
+    if (digest(encode(value)) != obj["checksum"] or type(value["format"]) is not int
+            or value["format"] != FORMAT or not hex_value(value["engine"],64)
+            or not hex_value(value["inputSHA256"],64) or not hex_value(value["producerCommit"],40)
+            or type(value["inputBytes"]) is not int or not 0 < value["inputBytes"] <= 8*1024*1024):
+        raise ValueError("cache_identity")
+    report = validate_report(value["report"])
+    if report["status"] != "probe_ok":
+        raise ValueError("cache_status")
+    key = digest(encode({"engine":value["engine"],"inputSHA256":value["inputSHA256"],
+                         "inputBytes":value["inputBytes"],"format":FORMAT}))
+    return key,value
+
+
+class KnowledgeArchive:
+    """Durable validated receipt history. Never widens cache-hit identity.
+
+    No XML, paths, approval records or market data. Existing hot entries are
+    migrated without reassigning engine or producer. Capacity exhaustion
+    stops archive insertion, not native work; no silent archive eviction.
+    """
+    def __init__(self, root):
+        self.directory = Path(root)/KNOWLEDGE_DIR
+        checked_directory(self.directory)
+        self.path = self.directory/"calculations.sqlite3"
+        with closing(self.connect()) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS receipts (key TEXT PRIMARY KEY, engine TEXT NOT NULL, input_sha TEXT NOT NULL, producer TEXT NOT NULL, payload BLOB NOT NULL)")
+            db.execute("CREATE INDEX IF NOT EXISTS receipt_engine ON receipts(engine,input_sha)")
+
+    def connect(self):
+        checked_directory(self.directory)
+        for suffix in ("","-journal","-wal","-shm"):
+            p=Path(str(self.path)+suffix)
+            if p.exists() or p.is_symlink():
+                if not regular(p):
+                    raise ValueError("archive_path")
+        db=sqlite3.connect(self.path,timeout=2)
+        try:
+            if not regular(self.path):
+                raise ValueError("archive_path")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA temp_store=MEMORY")
+            db.execute("PRAGMA journal_mode=DELETE")
+            page=db.execute("PRAGMA page_size").fetchone()[0]
+            db.execute("PRAGMA max_page_count=%d" % (MAX_KNOWLEDGE_BYTES//page))
+            return db
+        except Exception:
+            db.close()
+            raise
+
+    def save(self, data, expected_key):
+        key,value=decode_payload(data)
+        if key!=expected_key:
+            raise ValueError("archive_key")
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM receipts WHERE key=?",(key,)).fetchone():
+                return
+            if db.execute("SELECT count(*) FROM receipts").fetchone()[0]>=MAX_KNOWLEDGE_ENTRIES:
+                raise ValueError("archive_capacity")
+            db.execute("INSERT INTO receipts VALUES (?,?,?,?,?)",
+                       (key,value["engine"],value["inputSHA256"],value["producerCommit"],data))
+
+    def read(self,key):
+        if not hex_value(key,64):
+            return None
+        with closing(self.connect()) as db:
+            row=db.execute("SELECT payload FROM receipts WHERE key=? AND length(payload)<=?",(key,MAX_FILE)).fetchone()
+        if row is None:
+            return None
+        actual,_=decode_payload(row[0])
+        return row[0] if actual==key else None
+
+    def migrate(self, directory):
+        for p in list(directory.iterdir())[:MAX_ENTRIES*2]:
+            try:
+                if re.fullmatch(r"[0-9a-f]{64}\.json",p.name) and regular(p):
+                    with p.open("rb") as f:
+                        data=f.read(MAX_FILE+1)
+                    self.save(data,p.stem)
+            except Exception:
+                continue
+
+
 class CalculationCache:
     def __init__(self, root, checkout, commit, *, identity=engine_identity):
         self.directory = Path(root) / CACHE_DIR
@@ -158,6 +270,12 @@ class CalculationCache:
         self.engine = identity(self.checkout, commit)
         if not hex_value(self.engine, 64):
             raise ValueError("engine")
+        self.archive=None
+        try:
+            self.archive=KnowledgeArchive(root)
+            self.archive.migrate(self.directory)
+        except Exception:
+            self.archive=None  # Existing cache remains available.
 
     def current(self):
         return self.identity(self.checkout, self.commit) == self.engine
@@ -169,27 +287,20 @@ class CalculationCache:
     def read(self, raw, job):
         path = self.directory / (self.key(raw) + ".json")
         try:
-            if not regular(path):
+            if path.exists() or path.is_symlink():
+                if not regular(path):
+                    return None
+                with path.open("rb") as f:
+                    data=f.read(MAX_FILE+1)
+            elif self.archive is not None:
+                data=self.archive.read(self.key(raw))
+            else:
                 return None
-            with path.open("rb") as f:
-                data = f.read(MAX_FILE+1)
-            if not 0 < len(data) <= MAX_FILE:
+            key,value=decode_payload(data)
+            if (key!=self.key(raw) or value["engine"]!=self.engine
+                    or value["inputSHA256"]!=digest(raw) or value["inputBytes"]!=len(raw)):
                 return None
-            obj = json.loads(data, object_pairs_hook=unique, parse_constant=bad_constant)
-            if type(obj) is not dict or set(obj) != {"payload", "checksum"}:
-                return None
-            value = obj["payload"]
-            if digest(encode(value)) != obj["checksum"] or type(value) is not dict or set(value) != {
-                    "format", "engine", "inputSHA256", "inputBytes", "producerCommit", "report"}:
-                return None
-            if (type(value["format"]) is not int or value["format"] != FORMAT
-                    or value["engine"] != self.engine or value["inputSHA256"] != digest(raw)
-                    or type(value["inputBytes"]) is not int or value["inputBytes"] != len(raw)
-                    or not hex_value(value["producerCommit"],40)):
-                return None
-            report = validate_report(value["report"])
-            if report["status"] != "probe_ok":
-                return None
+            report=validate_report(value["report"])
             # Report is diagnostics only, not a target approval. Preserve origin
             # in the explicit cache evidence, rather than claiming a new run.
             result = {**report, "job":job, "sourceCommit":self.commit,
@@ -223,6 +334,11 @@ class CalculationCache:
                 os.fsync(f.fileno())
             os.replace(draft,path)
             draft = None
+            if self.archive is not None:
+                try:
+                    self.archive.save(data,self.key(raw))
+                except Exception:
+                    pass  # Hot cache and native result remain valid.
             self.prune()
         finally:
             if draft is not None:

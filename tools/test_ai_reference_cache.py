@@ -1,11 +1,14 @@
 """Offline reference cache tests using real validated receipt schemas."""
 import json
+import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from ai_reference_cache import CalculationCache, digest, encode, CACHE_DIR, engine_identity, REVIEWED_EQUIVALENCE, REVIEWED_ADDITIONS, REVIEWED_ADDITION_EQUIVALENCE
+from ai_reference_cache import REVIEWED_V22D_EQUIVALENCE, REVIEWED_V22D_ADDITIONS
 from ai_reference_probe import METRICS
 
 
@@ -144,6 +147,55 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(self.fresh.call_count,2)
 
 
+    def test_archive_reuses_evicted_hot_receipt_after_restart(self):
+        with patch("ai_reference_cache.MAX_ENTRIES",2):
+            for i in range(4):
+                self.path.write_bytes(self.raw+str(i).encode())
+                self.calc(i+1)
+        self.assertEqual(len(self.files()),2)
+        self.cache=CalculationCache(self.root,self.root,self.commit,identity=self.identity)
+        self.path.write_bytes(self.raw+b"0")
+        hit=self.calc(8)
+        self.assertEqual(hit["cacheEvidence"]["producerCommit"],self.commit)
+        self.assertEqual(self.fresh.call_count,4)
+
+    def test_archive_migrates_legacy_hot_receipt(self):
+        self.cache.archive=None
+        self.calc()
+        self.cache=CalculationCache(self.root,self.root,self.commit,identity=self.identity)
+        self.files()[0].unlink()
+        self.assertIn("cacheEvidence",self.calc(2))
+        self.fresh.assert_called_once()
+
+    def test_archive_does_not_reuse_other_engine(self):
+        self.calc()
+        self.files()[0].unlink()
+        self.engine="f"*64
+        self.cache=CalculationCache(self.root,self.root,self.commit,identity=self.identity)
+        self.assertNotIn("cacheEvidence",self.calc(2))
+        self.assertEqual(self.fresh.call_count,2)
+        with closing(sqlite3.connect(self.cache.archive.path)) as db, db:
+            self.assertEqual(db.execute("SELECT count(*) FROM receipts").fetchone()[0],2)
+
+    def test_archive_corrupt_receipt_falls_back(self):
+        self.calc()
+        self.files()[0].unlink()
+        with closing(sqlite3.connect(self.cache.archive.path)) as db, db:
+            db.execute("UPDATE receipts SET payload=?",(b'{"invalid":true}',))
+        self.assertNotIn("cacheEvidence",self.calc(2))
+        self.assertEqual(self.fresh.call_count,2)
+
+    def test_archive_capacity_keeps_old_evidence(self):
+        self.calc()
+        with patch("ai_reference_cache.MAX_KNOWLEDGE_ENTRIES",1):
+            self.path.write_bytes(self.raw+b" ")
+            self.assertEqual(self.calc(2)["status"],"probe_ok")
+        self.path.write_bytes(self.raw)
+        for p in self.files():
+            p.unlink()
+        self.assertIn("cacheEvidence",self.calc(3))
+        self.assertEqual(self.fresh.call_count,2)
+
 
 class EngineEquivalenceTests(unittest.TestCase):
     def identity(self, commit, blobs, dirty=False):
@@ -162,6 +214,17 @@ class EngineEquivalenceTests(unittest.TestCase):
             raise AssertionError(args)
         with patch("ai_reference_cache.git",side_effect=git):
             return engine_identity(Path("."),commit)
+
+    def test_v22d_exact_orchestration_changes_preserve_identity(self):
+        before={p:next(iter(m.values())) for p,m in REVIEWED_V22D_EQUIVALENCE.items()}
+        after={p:next(iter(m)) for p,m in REVIEWED_V22D_EQUIVALENCE.items()}
+        after.update(REVIEWED_V22D_ADDITIONS)
+        self.assertEqual(self.identity("a"*40,before),self.identity("b"*40,after))
+        for path in after:
+            changed=dict(after,**{path:"f"*40})
+            self.assertNotEqual(self.identity("a"*40,before),self.identity("b"*40,changed))
+        self.assertNotEqual(self.identity("a"*40,before),
+                            self.identity("b"*40,dict(after,**{"src/Modules/CalcSetup.lua":"f"*40})))
 
     def test_v12_v13_exact_reviewed_equivalence(self):
         self.assertEqual(len(REVIEWED_EQUIVALENCE),5)

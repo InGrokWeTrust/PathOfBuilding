@@ -305,11 +305,13 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	local aok,ap,at=pcall(require("Modules.AIReferenceAcquisition").fixture)
 	self.referenceAcquisitionFixture={ok=aok and ap==32 and at==32}
 	local altok,altp,altt=pcall(require("Modules.AIReferenceAlternatives").fixture)
-	self.referenceAlternativesFixture={ok=altok and altp==30 and altt==30}
+	self.referenceAlternativesFixture={ok=altok and altp==33 and altt==33}
 	local modok,modp,modt=pcall(require("Modules.AIReferenceModifiers").fixture)
-	self.referenceModifierFixture={ok=modok and modp==52 and modt==52}
+	self.referenceModifierFixture={ok=modok and modp==60 and modt==60}
 	local searchOK,searchP,searchT=pcall(require("Modules.AIReferenceSearch").fixture)
 	self.referenceSearchFixture={ok=searchOK and searchP==27 and searchT==27}
+	local vOK,vp,vt=pcall(require("Modules.AIReferenceValidation").fixture)
+	self.referenceValidationFixture={ok=vOK and vp==15 and vt==15}
 	local cok3,cp3,ct3=pcall(require("Modules.AIReferenceCurrencyChannel").fixture)
 	self.referenceCurrencyFixture={ok=cok3 and cp3==18 and ct3==18}
 	self.referenceContributionFixture={ok=cok and cfp==26 and cft==26
@@ -385,6 +387,21 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 			and run.modifierRequirements and not run.marketJob
 			and not (run.modifiers and (run.modifiers.state=="ready" or run.modifiers.state=="calculating"))
 			and not (run.alternatives and (run.alternatives.state=="ready" or run.alternatives.state=="calculating"))
+	end
+	self.controls.reference_validation=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
+		{1180,185,170,26},function()
+			local run=self.referenceContribution
+			return run and run.validation and "Close validation" or "Run validation"
+		end,function() self:StartReferenceValidation() end)
+	self.controls.reference_validation.enabled=function()
+		local run=self.referenceContribution
+		if run and run.validation then return run.validation.stage=="complete" or run.validation.stage=="blocked" end
+		return not self.referenceValidationUsed and self.referenceValidationFixture.ok and self.referenceContributionFixture.ok and self.referenceModifierFixture.ok
+			and self.referenceAlternativesFixture.ok and self.referenceMarketFixture.ok
+			and self:GetReferenceView().targets=="approved"
+			and (not run or (run.state=="complete" and not run.validation and not run.marketJob
+				and (not run.modifiers or run.modifiers.state=="complete")
+				and (not run.alternatives or run.alternatives.state=="complete")))
 	end
 	self.controls.reference_currency=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{820,149,170,26},"Fetch currency",function() self:ConfirmReferenceCurrency() end)
@@ -1432,6 +1449,46 @@ function AIOptimiserTabClass:ReferenceContributionContext()
 	if not snapshot or not metrics or hash(snapshot.raw)~=t.inputSHA256 then return nil end
 	return t,snapshot,metrics
 end
+
+-- Explicit one-click development validation. The isolated worker, reference
+-- verification, native receipts and target gates are unchanged.
+function AIOptimiserTabClass:StartReferenceValidation()
+	if not self.controls.reference_validation.enabled() then return end
+	local prior=self.referenceContribution
+	if prior and prior.validation then
+		-- Leave the completed suite in memory; normal experiment pages remain usable.
+		prior.validationResult=prior.validation;prior.validation=nil
+		return
+	end
+	local ok,target,snapshot,metrics=pcall(self.ReferenceContributionContext,self)
+	if not ok or not target then return end
+	local made,run=pcall(require("Modules.AIReferenceContribution").start,snapshot,target,metrics,liveTargetVersion,treeVersions,require("Modules.AIReferenceReplacement").nativeControl)
+	if not made then return end
+	local valid,suite=pcall(require("Modules.AIReferenceValidation").start,run)
+	if not valid then return end
+	run.validation=suite;self.referenceContribution=run;self.referenceValidationUsed=true
+	self.referenceContributionPage=true;self.referenceCompensationPage=false;self.referenceMarketPage=false
+end
+function AIOptimiserTabClass:DrawReferenceValidation(x,y,width,run)
+	local v=run.validation
+	drawWrapped(x,y+108,width,"Automated native validation of the approved reference. Keep this panel open. No saved-build changes or market requests.")
+	drawRow(x,y+166,width,"Validation stage",v.stage)
+	drawRow(x,y+186,width,"Equipment experiments",number(#run.results).."/"..number(#run.candidates))
+	local mod=run.modifiers
+	if mod then
+		local s=require("Modules.AIReferenceModifiers").summary(mod)
+		drawRow(x,y+206,width,"Modifier inventory / measured / pending",number(s.total).." / "..number(s.measured).." / "..number(s.pending))
+		drawRow(x,y+226,width,"Compound scenarios",number(#(mod.compoundRows or {})))
+	end
+	local alt=run.alternatives
+	if alt then drawRow(x,y+246,width,"Catalogue alternatives",number(#alt.results).."/"..number(#alt.candidates)) end
+	local variants=run.validationVariants
+	if variants then drawRow(x,y+266,width,"Related item variants",number(#variants.results).."/"..number(#variants.candidates)) end
+	if v.stage=="complete" or v.stage=="blocked" then
+		drawWrapped(x,y+306,width,v.published and "Local report saved to the private session; retrieve with the validation CLI." or "Report unavailable; do not infer validation success.")
+		if v.reason then drawRow(x,y+346,width,"Stop reason",v.reason) end
+	else drawWrapped(x,y+306,width,"Automatically scheduling native experiments; exact-cache hits are reused.") end
+end
 function AIOptimiserTabClass:OpenReferenceContribution()
 	self.referenceContributionPage=true;self.referenceCompensationPage=false;self.referenceMarketPage=false
 	if not self.referenceContributionFixture.ok then return end
@@ -1958,6 +2015,16 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 			-- Do not dispatch or accept while another native operation is busy.
 		elseif not ok or target~=run.target then
 			self.referenceContribution=nil;run=nil
+		elseif run.validation then
+			local module=require("Modules.AIReferenceValidation")
+			local v=run.validation
+			if v.stage~="complete" and v.stage~="blocked" then
+				local advanced=pcall(module.tick,v,run,why,liveTargetVersion,treeVersions,require("Modules.AIReferenceChannel"))
+				if not advanced then v.stage="blocked";v.reason="validation_exception" end
+			end
+			if not v.publishAttempted and (v.stage=="complete" or v.stage=="blocked") then
+				v.publishAttempted=true;local wrote,valid=pcall(module.publish,v,run);v.published=wrote and valid or false
+			end
 		elseif run.state=="complete" then
 			if run.marketJob or run.marketReceipt then self:PollReferenceCurrency(run,why) end
 			local mod=run.modifiers
@@ -1975,6 +2042,7 @@ function AIOptimiserTabClass:DrawReferenceContribution(x,y,width)
 			if not advanced then run.state="blocked" end
 		end
 	end
+	if run and run.validation then self:DrawReferenceValidation(x,y,width,run);return end
 	if self.referenceMarketPage then
 		if run and run.searchPage then self:DrawReferenceSearch(x,y,width,run)
 		elseif run and run.modifierPage then self:DrawReferenceModifiers(x,y,width,run)
@@ -2606,11 +2674,20 @@ function AIOptimiserTabClass:Draw(viewPort,inputEvents)
 		return wide and self.panelId=="reference" and self.width>=1364 and self.referenceContributionPage and self.referenceMarketPage
 			and self.referenceContribution and self.referenceContribution.state=="complete"
 	end
+	self.controls.reference_validation.shown=function()
+		return wide and self.panelId=="reference" and self.width>=1364
+	end
 	self.controls.reference_currency.shown=function()
 		return wide and self.panelId=="reference" and self.width>=1004 and self.referenceContributionPage and self.referenceMarketPage
 			and self.referenceContribution and self.referenceContribution.state=="complete"
 	end
 	self.controls.reference_details.shown=function() return wide and self.panelId=="reference" and self.width>=824 and self.referenceContributionPage end
+	-- Keep ordinary experiment controls out of the single-flight validation page.
+	if self.referenceContribution and self.referenceContribution.validation then
+		for _,id in ipairs({"contribution","plan","prices","market","modifiers","alternatives","search","currency","details"}) do
+			self.controls["reference_"..id].shown=false
+		end
+	end
 	self:ProcessControlsInput(inputEvents,viewPort)
 	SetDrawColor(1,1,1)
 	if not wide then

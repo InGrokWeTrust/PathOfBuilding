@@ -11,6 +11,7 @@ from ai_reference_probe import MAX_REPORT, ProbeError, git, probe, read_xml, val
 import subprocess
 from ai_reference_currency_session import CurrencySession, AGENT_ENV, PERMISSION_ENV, READY_ENV
 from ai_reference_cache import CalculationCache, ENGINE_ENV
+from ai_reference_validation import collect as collect_validation
 from ai_reference_economy_mirror import EconomyMirror, ENABLED_ENV, REPO_ENV
 
 MAX_JOBS = 128
@@ -74,6 +75,7 @@ class ReferenceSession:
         self.cache = None
         self.economy = None
         self.stop = threading.Event()
+        self.validation_collected = False
 
     def __enter__(self):
         try:
@@ -121,10 +123,18 @@ class ReferenceSession:
                 env[READY_ENV] = "1"
         return env
 
+    def collect_validation(self):
+        if not self.validation_collected and self.directory is not None and self.commit:
+            try:
+                self.validation_collected=collect_validation(self.directory,self.root,self.commit)
+            except Exception:
+                pass  # Reporting never blocks native jobs or normal mailbox polling.
+
     def run(self):
         for job in range(1, MAX_JOBS + 1):
             path = self.directory / f"job-{job}.xml"
             while not self.stop.is_set() and not path.is_file():
+                self.collect_validation()
                 self.stop.wait(0.25)
             if self.stop.is_set():
                 return
@@ -144,6 +154,10 @@ class ReferenceSession:
                 path.unlink()
             except (OSError, ValueError):
                 return
+        # At the bounded job ceiling, permit the terminal report to arrive.
+        while not self.stop.is_set() and not self.validation_collected:
+            self.collect_validation()
+            self.stop.wait(0.25)
 
     def close(self):
         self.stop.set()
@@ -156,6 +170,7 @@ class ReferenceSession:
         if self.thread is not None and self.thread.is_alive():
             self.thread.join()
         self.thread = None
+        self.collect_validation()
         self.directory = None
         self.commit = None
         self.cache = None

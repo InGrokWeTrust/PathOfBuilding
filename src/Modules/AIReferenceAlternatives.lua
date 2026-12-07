@@ -246,6 +246,78 @@ function M.nativeStart(snapshot,reference,gameVersion,versions)
         return item
     end)
 end
+-- Explicit related-unique counterfactuals are not constrained by the
+-- top-12 catalogue ranking. No linked group is split for this experiment.
+function M.selectVariants(snapshot,view,gameVersion,versions,catalogue,bases,parseItem,requirements)
+    local out,seen,skipped={}, {},0
+    for _,group in ipairs(view.groups) do
+        if #group.rows==1 then
+            local row=group.rows[1];local d=row.descriptor
+            if d.rarity=="UNIQUE" and d.name then
+                local family=d.name:gsub("^Replica ","")
+                local entries,count={},0
+                for _,list in pairs(catalogue) do if type(list)=="table" then
+                    for _,raw in ipairs(list) do
+                        count=count+1;assert(count<=20000)
+                        local name,base=header(raw)
+                        if name and name~=d.name and name:gsub("^Replica ","")==family and base==d.base
+                            and not raw:lower():find("no longer obtainable",1,true)
+                            and not raw:lower():find("unreleased:",1,true) then
+                            entries[#entries+1]={name=name,base=base,raw=raw}
+                        end
+                    end
+                end end
+                table.sort(entries,function(a,b)return a.raw<b.raw end)
+                for _,entry in ipairs(entries) do
+                    if #out>=12 then skipped=skipped+1;break end
+                    local evidence
+                    local req=requirements and requirements.bySlot[row.slot]
+                    if req then assert(req.itemId==row.itemId) end
+                    local ok,c=pcall(require("Modules.AIReferenceContribution").replacement,snapshot,
+                        {slot=row.slot,itemId=row.itemId,functions={}},gameVersion,versions,
+                        function(original)
+                            local raw=M.render(entry,original,bases,parseItem)
+                            if raw then
+                                if req then
+                                    local valid,result=pcall(function()
+                                        return require("Modules.AIReferenceModifiers").catalogueEvidence(req,parseItem(raw))
+                                    end)
+                                    if valid then evidence=result end
+                                end
+                                return raw,entry.name
+                            end
+                        end,"catalogue_candidate")
+                    if ok and c and not seen[c.hash] then
+                        seen[c.hash]=true;c.catalogueName=entry.name;c.catalogueBase=entry.base;c.roleMatches=0;c.mechanicalEvidence=evidence
+                        out[#out+1]=c
+                    else skipped=skipped+1 end
+                end
+            end
+        else skipped=skipped+1 end
+    end
+    return out,skipped
+end
+function M.variantStart(snapshot,reference,gameVersion,versions,catalogue,bases,parseItem)
+    local t,b=reference.target,reference.baseline
+    assert(reference.state=="complete" and t.sourceCommit==b.sourceCommit
+        and t.inputSHA256==b.hash and hash(snapshot.raw)==t.inputSHA256
+        and t.minimumDPS==b.dps and t.minimumEHP==b.ehp and t.assumptions==b.context.assumptions
+        and b.stats.AIAssessmentPreservation==7 and b.stats.AIAssessmentReferenceMet==1)
+    local view=require("Modules.AIReferenceMarket").inspect(reference,snapshot,1)
+    local req=reference.modifierRequirements
+    if req then assert(req.sourceCommit==t.sourceCommit and req.inputSHA256==t.inputSHA256
+        and req.needsWholeBuildRetest and req.recommendationEligible==0) end
+    local out,skipped=M.selectVariants(snapshot,view,gameVersion,versions,catalogue,bases,parseItem,req)
+    return {target=t,baseline=b,native=reference.native,candidates=out,results={},index=1,
+        state=#out>0 and "ready" or "complete",pairedGroupsDeferred=skipped,marketConfirmed=0,recommendationEligible=0}
+end
+function M.nativeVariants(snapshot,reference,gameVersion,versions)
+    return M.variantStart(snapshot,reference,gameVersion,versions,data.uniques,data.itemBases,function(raw)
+        local item=new("Item"):Item(raw)
+        if item.base then item:BuildModList() end
+        return item
+    end)
+end
 function M.advance(run,channel)
     require("Modules.AIReferenceContribution").advance(run,channel)
 end
@@ -364,6 +436,15 @@ function M.fixture()
     run.results[1].failed={};run.results[1].ehp=199;check(M.summary(run).configuredEquivalent==0)
     run.results[1].ehp=200;run.results[1].preservation=6;check(M.summary(run).configuredEquivalent==0)
     check(s.marketConfirmed==0 and s.recommendationEligible==0)
+    local vrow={slot="Helmet",itemId=7,descriptor={base="Hat",name="Old Hat",rarity="UNIQUE"}}
+    local vv={groups={{rows={vrow}}}}
+    local variants={helmet={"Replica Old Hat\nHat\n+20 to Strength","Old Hat\nHat\n+10 to Strength","Replica Old Hat\nCap\n+10 to Strength","Replica Old Hat\nHat\nUnreleased: true"}}
+    local vc,vs=M.selectVariants(snap,vv,"3_0",versions,variants,bases,parse,evidence)
+    check(#vc==1 and vs==0 and vc[1].catalogueName=="Replica Old Hat" and vc[1].mechanicalEvidence.unresolved==1)
+    check(vc[1].snapshot.raw:find('name="Helmet" itemId="9"',1,true) and snap.raw==raw)
+    vv.groups[1].rows[2]=second
+    vc,vs=M.selectVariants(snap,vv,"3_0",versions,variants,bases,parse,evidence)
+    check(#vc==0 and vs==1)
     return n,n
 end
 return M
