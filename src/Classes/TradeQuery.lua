@@ -6695,6 +6695,20 @@ function TradeQueryClass:AIStoreDashboardAssessment(build,report)
 	self.aiDashboardAssessment=cached
 end
 
+-- Native service only. Preserve all seven categories against the original context.
+function TradeQueryClass:AIN2ProbeGuard(build, evaluate, expected)
+    assert(AI_NATIVE_SERVICE_V1==true)
+    return bridgeGuardGemEvaluation(build,expected,evaluate,TradeQueryClass.AIProgressionPreservationSnapshot)
+end
+-- Reuse the complete existing gem compatibility and native resource probe.
+function TradeQueryClass:AIN2GemEvidence(build, output, native, override, reference)
+    assert(AI_NATIVE_SERVICE_V1==true)
+    local mechanics={version=1,complete=0,rows={}}
+    local stats=bridgeGemRankSnapshot(build,output,native,override,reference,mechanics).stats
+    -- Process-local identity keys must never enter the sidecar.
+    mechanics.identities=nil
+    return stats,mechanics
+end
 function TradeQueryClass:RunAIBuildAssessment(build,request,report,captureReferenceContext)
 	local progression=require("Modules.AIProgression")
 	local referenceContext,referenceResources,referenceMechanics

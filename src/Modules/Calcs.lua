@@ -833,6 +833,76 @@ local function aiPrepareGemChange(build, groups, groupIndex, gemIndex, expectedG
 end
 
 -- One native calculation for the complete detached skill view.
+
+-- Isolated native service composition; never called from live UI or mailbox.
+-- Native gem preparation reads the original equipped item's sockets. The
+-- same-slot case is safe only with an identical base and socket topology.
+local function aiN2SameSocketLayout(original, replacement)
+    if not original or not replacement or original.baseName~=replacement.baseName then return false end
+    local a,b=original.sockets,replacement.sockets
+    if type(a)~='table' or type(b)~='table' or #a==0 or #a~=#b
+        or (not not a.colourAlwaysMatches)~=(not not b.colourAlwaysMatches) then return false end
+    for i,x in ipairs(a) do
+        local y=b[i]
+        if type(x)~='table' or type(y)~='table' or x.color~=y.color or x.group~=y.group then return false end
+    end
+    return true
+end
+function calcs.getAIN2CombinedOutput(build, item, tree, gem, capture)
+    assert(AI_NATIVE_SERVICE_V1==true)
+    local groups=aiDetachedSkillGroups(build)
+    local override={aiSkillGroups=groups,aiCharacterLevel=build.characterLevel}
+    local details
+    if tree then
+        local t,why=calcs.getAIPassiveChangeOverride(build,tree.adds,tree.removes,0,2)
+        if not t then return nil,why end
+        details=why;override.addNodes,override.removeNodes=t.addNodes,t.removeNodes
+    end
+    if item then
+        local items,why=aiPrepareCombinationItems(build,{Gloves=item})
+        if not items then return nil,why end
+        override.repItems=items
+    end
+    local changed
+    if gem then
+        local why
+        changed,why=aiPrepareGemChange(build,groups,gem.groupIndex,gem.gemIndex,gem.expectedGemId,gem.gemId,gem.level,gem.quality,build.characterLevel)
+        if not changed then return nil,why end
+        -- Empower is in the replaced glove slot in scenario B. Native
+        -- preparation's original-socket evidence remains applicable only
+        -- if the proposed glove has the exact same socket layout and rules.
+        if item and groups[gem.groupIndex].slot=='Gloves' then
+            local tab=build.itemsTab
+            local slot=tab.slots.Gloves
+            local original=slot and tab.items[slot.selItemId]
+            if not aiN2SameSocketLayout(original,item) then return nil,120 end
+        end
+    end
+    if capture then override.aiReferenceDependencyCapture=true end
+    local output,reason,extra,native=aiPassiveOutput(build,override,nil,capture)
+    if not output then return nil,reason,extra,native end
+    local baselineExtra=build.calcsTab.mainEnv.modDB:Sum('BASE',nil,'ExtraPoints')
+    if extra~=baselineExtra or extra~=(build.calcsTab.mainOutput.ExtraPoints or 0)
+        or native.playerLevel~=build.characterLevel then return nil,121 end
+    local main=build.calcsTab.mainEnv.player.mainSkill
+    local mainIndex,mainGemIndex
+    for i,originalGroup in ipairs(build.skillsTab.socketGroupList) do
+        if main.socketGroup==originalGroup then
+            mainIndex=i
+            for j,originalGem in ipairs(originalGroup.gemList) do
+                if originalGem==main.activeEffect.srcInstance then mainGemIndex=j;break end
+            end
+            break
+        end
+    end
+    if not mainIndex or not mainGemIndex or not native.mainSkill
+        or native.mainSkill.activeEffect.grantedEffect~=main.activeEffect.grantedEffect
+        or native.mainSkill.socketGroup~=groups[mainIndex]
+        or native.mainSkill.activeEffect.srcInstance~=groups[mainIndex].gemList[mainGemIndex] then return nil,122 end
+    native.skillGroups=groups;native.changedGems=changed and {changed} or {};native.extraPoints=extra
+    return output,native,override,details
+end
+
 local function aiGemOutput(build, groups, changedGems, captureReservation, efficiency, characterLevel, preparedOverride)
 	local originalGroups = build.skillsTab.socketGroupList
 	local main = build.calcsTab.mainEnv and build.calcsTab.mainEnv.player.mainSkill
@@ -874,7 +944,7 @@ function calcs.getAIGemChangeOutput(build, groupIndex, gemIndex, expectedGemId, 
 	local groups = aiDetachedSkillGroups(build)
 	local changed, reason = aiPrepareGemChange(build, groups, groupIndex, gemIndex, expectedGemId, gemId, level, quality)
 	if not changed then return nil, reason end
-	local output, native, override, errorLine = aiGemOutput(build, groups, {changed})
+	local output, native, override, errorLine = aiGemOutput(build, groups, {changed}, nil, nil, AI_NATIVE_SERVICE_V1 and build.characterLevel or nil)
 	if not output then return nil, native, override, errorLine end
 	native.changedGem = changed
 	return output, native, override
