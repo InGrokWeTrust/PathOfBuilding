@@ -115,6 +115,19 @@ local function kind(key,m,item)
     if key=="implicitModLines" and item.corrupted then return "implicit_on_corrupted_item" end
     return key:gsub("ModLines$","")
 end
+-- Native parser-handled structural mechanics are not ordinary stat lines.
+local function structural(line)
+    local l=line:lower()
+    if l:match("^[%+%-]%d+ prefix modifiers? allowed$") then return "prefix_limit" end
+    if l:match("^[%+%-]%d+ suffix modifiers? allowed$") then return "suffix_limit" end
+    if l=="implicit modifiers cannot be changed" then return "implicit_lock" end
+    if l:match("^%d+%% increased suffix modifier magnitudes$") or
+        l:match("^%d+%% increased explicit modifier magnitudes$") then return "magnitude" end
+    if l=="reflects opposite ring" then return "reflection" end
+    if l:match("^melee hits have %d+%% chance to fortify$") then return "conditional_fortify" end
+    if l:gsub("%s+"," ")=="strength's damage bonus instead grants 3% increased melee physical damage per 10 strength" then return "strength_override" end
+end
+M.structural=structural
 local function unsupported(key,m,item)
     if m.disabled then return "already_disabled" end
     if key=="buffModLines" or key=="classRequirementModLines" then return "special_native_line" end
@@ -161,7 +174,7 @@ function M.disable(raw,id,line)
 end
 -- Compare the complete parsed item-node and native line inventory. No XML
 -- children, range values, socket layout, variant or item selection can drift.
-function M.candidate(snapshot,row,gameVersion,versions,parseItem)
+function M.candidate(snapshot,row,gameVersion,versions,parseItem,extended)
     local ref=require("Modules.AIReferenceReplication")
     local root=parse(snapshot.raw)
     local items=unique(root,"Items")
@@ -180,8 +193,28 @@ function M.candidate(snapshot,row,gameVersion,versions,parseItem)
     local old=parseItem(oldText,before)
     local op=projection(old)
     local mod=assert((old[row.list] or {})[row.lineIndex])
-    assert(mod.line==row.line and not unsupported(row.list,mod,old))
-    local raw=M.disable(snapshot.raw,row.itemId,row.line)
+    local special=structural(row.line)
+    local allowed=extended and (special=="magnitude" or special=="strength_override") and not mod.disabled
+        and not mod.addedFromBase and not mod.variantList and not mod.versionList
+        and not mod.variantGroupList and not old.usesVariantGroups and not mod.mutated and not mod.custom
+    assert(mod.line==row.line and (not unsupported(row.list,mod,old) or allowed))
+    local raw
+    if allowed and special=="strength_override" and row.line:find("\n",1,true) then
+        -- Exact two-line native modifier. Only the first physical line gets
+        -- disabled, and the complete parsed projection below must agree.
+        local first,second=row.line:match("^([^\r\n]+)\n([^\r\n]+)$")
+        assert(first and second and mod.modList and #mod.modList>0 and not mod.extra)
+        local a,b=span(snapshot.raw,row.itemId)
+        local body=snapshot.raw:sub(a,b)
+        local previous,count=nil,0
+        for l in body:gmatch("[^\r\n]+") do
+            local normalized=strip(decode(l))
+            if previous==first and normalized==second then count=count+1 end
+            previous=normalized
+        end
+        assert(count==1)
+        raw=M.disable(snapshot.raw,row.itemId,first)
+    else raw=M.disable(snapshot.raw,row.itemId,row.line) end
     local cm=assert(ref.inspect(raw,gameVersion,versions))
     for k,v in pairs(snapshot.meta) do if k~="bytes" then assert(cm[k]==v) end end
     local afterRoot=parse(raw)
@@ -195,6 +228,19 @@ function M.candidate(snapshot,row,gameVersion,versions,parseItem)
     local np=projection(new)
     op[row.list][row.lineIndex].disabled=true
     assert(equal(op,np))
+    if allowed and special=="magnitude" then
+        -- Item:ParseRaw records these in modMagnitudeMods, not modList.
+        -- Require precisely one native magnitude record to disappear.
+        assert(type(old.modMagnitudeMods)=="table" and type(new.modMagnitudeMods)=="table"
+            and #old.modMagnitudeMods==#new.modMagnitudeMods+1)
+        local matches=0
+        for i=1,#old.modMagnitudeMods do
+            local remaining={}
+            for j,v in ipairs(old.modMagnitudeMods) do if i~=j then remaining[#remaining+1]=v end end
+            if equal(remaining,new.modMagnitudeMods) then matches=matches+1 end
+        end
+        assert(matches==1)
+    end
     -- Restore the one changed string in the candidate tree and require
     -- structural equality, including all ModRange children and other items.
     local replaced=0
@@ -224,6 +270,8 @@ function M.inventory(snapshot,view,parseItem)
                     result[#result+1]={slot=r.slot,itemId=r.itemId,list=key,lineIndex=i,line=m.line,
                         itemHash=hash(raw),kind=kind(key,m,item),hints=h,nativeStats=nativeNames(m),
                         priority=highPriority(h),functionalRank=r.functionalRank,partners=r.partners,
+                        construction={prefixLimit=item.prefixes and item.prefixes.limit,
+                            suffixLimit=item.suffixes and item.suffixes.limit,implicitLocked=item.implicitsCannotBeChanged==true},
                         itemFunctions=r.requirements,state=plain and (unsupported(key,m,item) or "pending") or "variant_deferred",
                         recommendationEligible=0}
                 end
@@ -282,6 +330,11 @@ function M.classify(row,result,baseline)
     local out={classification="unmeasured",action="retain_until_evidenced",
         hints=row.hints,nativeStats=row.nativeStats,partners=row.partners,itemRequirements=row.itemFunctions,
         dependencyScope="item_level_hints",recommendationEligible=0}
+    if result and result.status=="native_unavailable" and result.diagnostic=="assessment_zero_dps" then
+        out.classification="zero_dps_dependency";out.action="preserve_damage_generation_or_prove_compensation"
+        out.diagnosticOnly=true;out.observedZeroDPS=true
+        return out
+    end
     if not result or type(result.dps)~="number" or type(result.ehp)~="number" or result.preservation~=7 then return out end
     out.dpsDelta=result.dpsDelta;out.ehpDelta=result.ehpDelta
     out.comparable=result.contextSame==true and result.skillSame==true and result.enemySame==true
@@ -311,23 +364,34 @@ function M.advance(run,channel)
     local before=#run.results
     require("Modules.AIReferenceContribution").advance(run,channel)
     for i=before+1,#run.results do
-        local row=run.rows[run.candidates[i].rowIndex]
+        local row=(run.compoundActive and run.compoundRows or run.rows)[run.candidates[i].rowIndex]
         row.result=run.results[i]
         row.requirement=M.classify(row,row.result,run.baseline)
         row.state="evaluated"
+        -- A single special-line probe can resolve its original deferred row.
+        -- Multi-member experiments never overwrite individual measurements.
+        if run.compoundActive and #row.members==1 and row.requirement.classification~="unmeasured" then
+            local m=row.members[1]
+            for _,original in ipairs(run.rows) do
+                if original.itemId==m.itemId and original.list==m.list and original.lineIndex==m.lineIndex then
+                    original.result=row.result;original.requirement=M.classify(original,row.result,run.baseline);original.state="evaluated"
+                end
+            end
+        end
     end
 end
 function M.summary(run)
     local out={total=#run.rows,pending=0,queued=0,evaluated=0,measured=0,deferred=0,
-        requirePreservation=0,review=0,unavailableItems=run.unavailableItems or 0,recommendationEligible=0}
+        requirePreservation=0,review=0,zeroDPS=0,unavailableItems=run.unavailableItems or 0,recommendationEligible=0}
     for _,r in ipairs(run.rows) do
         if r.state=="pending" then out.pending=out.pending+1
         elseif r.state=="queued" then out.queued=out.queued+1
         elseif r.state=="evaluated" then
             out.evaluated=out.evaluated+1
             local q=r.requirement
-            if q.classification~="unmeasured" then out.measured=out.measured+1 end
-            if q.classification=="new_viability_failure" or q.classification=="measured_performance_loss" then
+            if q.classification=="zero_dps_dependency" then out.zeroDPS=out.zeroDPS+1
+            elseif q.classification~="unmeasured" then out.measured=out.measured+1 end
+            if q.classification=="new_viability_failure" or q.classification=="measured_performance_loss" or q.classification=="zero_dps_dependency" then
                 out.requirePreservation=out.requirePreservation+1
             else out.review=out.review+1 end
         else out.deferred=out.deferred+1 end
@@ -338,11 +402,12 @@ end
 -- functional equivalence is inferred from text, a single ablation or price.
 function M.requirements(run)
     local out={sourceCommit=run.target.sourceCommit,inputSHA256=run.target.inputSHA256,
-        bySlot={},recommendationEligible=0,needsWholeBuildRetest=true,complete=false}
+        bySlot={},compound={},compoundComplete=run.compoundRows~=nil and run.state=="complete",
+        recommendationEligible=0,needsWholeBuildRetest=true,complete=false}
     for _,r in ipairs(run.rows) do
         local slot=out.bySlot[r.slot]
         if not slot then
-            slot={itemId=r.itemId,partners=r.partners,required={},review={},unmeasured={}}
+            slot={itemId=r.itemId,partners=r.partners,required={},review={},unmeasured={},construction={},linked={},conditional={},compound={}}
             out.bySlot[r.slot]=slot
         end
         assert(slot.itemId==r.itemId)
@@ -354,11 +419,32 @@ function M.requirements(run)
             comparable=q and q.comparable,newFailures=q and q.newFailures,
             classification=q and q.classification or r.state,
             action=q and q.action or "retain_until_evidenced"}
+        local special=structural(r.line)
         local bucket=not q or q.classification=="unmeasured" and true
-        if bucket then slot.unmeasured[#slot.unmeasured+1]=evidence
-        elseif q.classification=="new_viability_failure" or q.classification=="measured_performance_loss" then
+        if bucket and (special=="prefix_limit" or special=="suffix_limit" or special=="implicit_lock") then
+            evidence.constraint=special;evidence.nativeConstruction=r.construction;slot.construction[#slot.construction+1]=evidence
+        elseif bucket and special=="reflection" then
+            -- Reflection is name-driven in CalcSetup. Disabling the text
+            -- is not a valid experiment; evaluate the linked group instead.
+            evidence.action="atomic_linked_replacement_and_native_retest";slot.linked[#slot.linked+1]=evidence
+        elseif bucket and special=="conditional_fortify" then slot.conditional[#slot.conditional+1]=evidence
+        elseif bucket then slot.unmeasured[#slot.unmeasured+1]=evidence
+        elseif q.classification=="new_viability_failure" or q.classification=="measured_performance_loss" or q.classification=="zero_dps_dependency" then
             slot.required[#slot.required+1]=evidence
         else slot.review[#slot.review+1]=evidence end
+    end
+    for _,r in ipairs(run.compoundRows or {}) do
+        local q=r.requirement
+        local e={label=r.line,classification=q and q.classification or r.state,
+            action=q and q.action or "retain_until_evidenced",members=r.members,
+            dpsDelta=q and q.dpsDelta,ehpDelta=q and q.ehpDelta,
+            diagnostic=r.result and r.result.diagnostic,recommendationEligible=0}
+        out.compound[#out.compound+1]=e
+        local added={}
+        for _,m in ipairs(r.members) do
+            local slot=assert(out.bySlot[m.slot])
+            if not added[m.slot] then slot.compound[#slot.compound+1]=e;added[m.slot]=true end
+        end
     end
     return out
 end
@@ -380,6 +466,9 @@ function M.catalogueEvidence(requirements,item)
     local out={required=0,matched=0,unresolved=0,review=0,unmeasured=0,recommendationEligible=0}
     if not requirements then return out end
     out.review=#requirements.review;out.unmeasured=#requirements.unmeasured
+    out.construction=#(requirements.construction or {});out.linked=#(requirements.linked or {})
+    out.conditional=#(requirements.conditional or {});out.compound=#(requirements.compound or {})
+    out.criticalMissing=0;out.compoundMatched=0
     local names={}
     for _,key in ipairs(lists) do
         for _,m in ipairs(item[key] or {}) do
@@ -392,9 +481,98 @@ function M.catalogueEvidence(requirements,item)
         out.required=out.required+1
         local match=#r.nativeStats>0
         for _,n in ipairs(r.nativeStats) do if not names[n] then match=false end end
-        if match then out.matched=out.matched+1 else out.unresolved=out.unresolved+1 end
+        if match then out.matched=out.matched+1 else
+            out.unresolved=out.unresolved+1
+            if r.classification=="zero_dps_dependency" then out.criticalMissing=out.criticalMissing+1 end
+        end
+    end
+    -- Compound evidence is a group-level requirement; no additive loss or
+    -- claim of magnitude equivalence. Only rank native stat overlap.
+    for _,e in ipairs(requirements.compound or {}) do
+        if e.classification=="measured_performance_loss" or e.classification=="new_viability_failure" or e.classification=="zero_dps_dependency" then
+            for _,m in ipairs(e.members) do
+                if m.itemId==requirements.itemId and #m.nativeStats>0 then
+                    local match=true
+                    for _,n in ipairs(m.nativeStats) do if not names[n] then match=false end end
+                    if match then out.compoundMatched=out.compoundMatched+1 end
+                end
+            end
+        end
     end
     return out
+end
+
+-- Compose independently verified edits against the evolving isolated XML.
+-- All selected slot identities remain identical; the normal contribution
+-- evaluator therefore checks every equipped item, including the reflected ring.
+function M.compoundCandidate(snapshot,rows,gameVersion,versions,parseItem)
+    assert(#rows>=1 and #rows<=4)
+    local current=snapshot
+    local seen={}
+    for _,r in ipairs(rows) do
+        local key=r.itemId..":"..r.list..":"..r.lineIndex
+        assert(not seen[key]);seen[key]=true
+        local original=unique(unique(parse(snapshot.raw),"Items"),"Item",r.itemId)
+        assert(hash(itemText(original))==r.itemHash)
+        local copy={}
+        for k,v in pairs(r) do copy[k]=v end
+        local node=unique(unique(parse(current.raw),"Items"),"Item",r.itemId)
+        copy.itemHash=hash(itemText(node))
+        current=M.candidate(current,copy,gameVersion,versions,parseItem,true).snapshot
+    end
+    local first=rows[1]
+    return {slot=first.slot,itemId=first.itemId,replacementId=first.itemId,
+        hash=hash(current.raw),snapshot=current,cost={status="unknown",marketConfirmed=0},
+        functions=first.itemFunctions}
+end
+function M.startCompounds(run,snapshot,gameVersion,versions,parseItem)
+    assert(run.state=="complete" and not run.compoundRows and M.summary(run).pending==0
+        and hash(snapshot.raw)==run.target.inputSHA256)
+    run.compoundRows={};run.candidates={};run.results={};run.index=1;run.job=nil
+    run.compoundActive=true
+    local function add(label,rows)
+        if #rows==0 then return end
+        assert(#run.compoundRows<12)
+        local first=rows[1]
+        local member={}
+        for _,r in ipairs(rows) do
+            member[#member+1]={slot=r.slot,itemId=r.itemId,line=r.line,nativeStats=r.nativeStats,list=r.list,lineIndex=r.lineIndex}
+        end
+        local row={slot=first.slot,itemId=first.itemId,line=label,kind="compound",members=member,
+            hints=first.hints,nativeStats=first.nativeStats,partners=first.partners,
+            itemFunctions=first.itemFunctions,state="isolation_unverified"}
+        run.compoundRows[#run.compoundRows+1]=row
+        local ok,c=pcall(M.compoundCandidate,snapshot,rows,gameVersion,versions,parseItem)
+        if ok then c.rowIndex=#run.compoundRows;run.candidates[#run.candidates+1]=c;row.state="queued" end
+    end
+    local magnitudes,scaling,boot,override={},{},{},nil
+    for _,r in ipairs(run.rows) do
+        local special=structural(r.line)
+        if special=="magnitude" then magnitudes[#magnitudes+1]=r
+        elseif special=="strength_override" then override=r end
+        if r.state=="evaluated" then
+            local l=r.line:lower()
+            if l:match("^%+%d+ to strength$") then scaling[r.slot]=r
+            elseif not scaling[r.slot] and l:match("^%d+%% increased strength$") then scaling[r.slot]=r end
+            if r.slot=="Boots" and (l:find("cannot deal non-chaos damage",1,true) or
+                l:find("chaos damage to attacks per",1,true)) then boot[#boot+1]=r end
+        end
+    end
+    for _,r in ipairs(magnitudes) do
+        add(r.slot.." magnitude isolation",{r})
+        if scaling[r.slot] then add(r.slot.." magnitude + Strength",{r,scaling[r.slot]}) end
+    end
+    if override then add("Strength damage bonus override",{override}) end
+    if #boot==2 then add("Chaos generation + damage restriction",boot) end
+    local shared={}
+    for _,slot in ipairs({"Ring 1","Amulet","Body Armour","Belt"}) do
+        if scaling[slot] then shared[#shared+1]=scaling[slot] end
+    end
+    if #shared>=2 then add("Shared Strength sources (reflection retained)",shared) end
+    run.state=#run.candidates>0 and "ready" or "complete"
+end
+function M.nativeCompounds(run,snapshot,gameVersion,versions)
+    return M.startCompounds(run,snapshot,gameVersion,versions,nativeParse)
 end
 
 function M.fixture()
@@ -482,6 +660,37 @@ function M.fixture()
     check(ev.required==1 and ev.matched==1 and ev.unresolved==0 and ev.unmeasured==2 and ev.recommendationEligible==0)
     ev=M.catalogueEvidence(req.bySlot.Helmet,{})
     check(ev.required==1 and ev.matched==0 and ev.unresolved==1)
+    local zero=M.classify(rows[1],{status="native_unavailable",diagnostic="assessment_zero_dps"},b)
+    check(zero.classification=="zero_dps_dependency" and zero.observedZeroDPS and zero.dpsDelta==nil)
+    check(M.classify(rows[1],{status="native_unavailable",diagnostic="assessment_native_mismatch"},b).classification=="unmeasured")
+    check(M.structural("-2 Prefix Modifiers allowed")=="prefix_limit" and M.structural("Implicit Modifiers Cannot Be Changed")=="implicit_lock")
+    check(M.structural("Reflects opposite Ring")=="reflection" and M.structural("50% increased Suffix Modifier magnitudes")=="magnitude")
+    local joint=M.compoundCandidate(snapshot,{rows[1],rows[2]},"3_0",versions,parser)
+    check(joint.snapshot.raw:gsub("{disabled}","")==raw and #joint.snapshot.raw==#raw+20)
+    check(not pcall(M.compoundCandidate,snapshot,{rows[1],rows[1]},"3_0",versions,parser))
+    rows[1].requirement=zero;req=M.requirements(run)
+    check(req.bySlot.Helmet.required[1].classification=="zero_dps_dependency" and M.summary(run).zeroDPS==1)
+    check(M.catalogueEvidence(req.bySlot.Helmet,{}).criticalMissing==1)
+    local magRaw=raw:gsub("%+20 to Strength","50%% increased Suffix Modifier magnitudes\n+20 to Strength",1)
+    local magSnap={raw=magRaw,path=snapshot.path,meta=assert(require("Modules.AIReferenceReplication").inspect(magRaw,"3_0",versions))}
+    local function magnitudeParser(s,node)
+        local item=parser(s,node)
+        local disabled=s:find("{disabled}50%% increased Suffix Modifier magnitudes")~=nil
+        item.modMagnitudeMods=disabled and {} or {{quality=50,tags={"suffix"}}}
+        table.insert(item.implicitModLines,1,{line="50% increased Suffix Modifier magnitudes",
+            disabled=disabled,modList={},extra="50% increased Suffix Modifier magnitudes"})
+        return item
+    end
+    local magRows=M.inventory(magSnap,view,magnitudeParser)
+    local mag
+    for _,r in ipairs(magRows) do if M.structural(r.line)=="magnitude" then mag=r end end
+    check(mag and mag.state=="unparsed_or_structural")
+    local mc=M.compoundCandidate(magSnap,{mag},"3_0",versions,magnitudeParser)
+    check(mc.snapshot.raw:find("{disabled}50% increased",1,true) and mc.snapshot.raw:gsub("{disabled}","")==magRaw)
+    local function badMagnitude(s,node)
+        local item=magnitudeParser(s,node);item.modMagnitudeMods={{quality=50,tags={"suffix"}}};return item
+    end
+    check(not pcall(M.compoundCandidate,magSnap,{mag},"3_0",versions,badMagnitude))
     return n,n
 end
 return M

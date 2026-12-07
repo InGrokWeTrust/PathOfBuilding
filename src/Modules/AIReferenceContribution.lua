@@ -255,7 +255,25 @@ function M.evaluate(target,baseline,candidate,metrics,native)
     if type(s)~="table" or s.AIAssessmentPreservation~=7 or s.AIAssessmentReferenceMet~=1
         or type(c)~="table" or c.status~="captured" then return nil,"evidence" end
     local actual=graphItems(metrics.dependencies)
-    if not actual or actual[candidate.slot]~=candidate.replacementId or not sameMap(native,actual,candidate.slot) then return nil,"equipment_identity" end
+    if not actual then return nil,"equipment_identity" end
+    if candidate.changes then
+        -- Exactly two independently constructed ring replacements, never a
+        -- caller-supplied arbitrary set of exceptions to equipment identity.
+        if type(candidate.changes)~="table" or #candidate.changes~=2 then return nil,"equipment_identity" end
+        local expected,seen,ids={}, {},{}
+        for k,v in pairs(native) do expected[k]=v;ids[v]=true end
+        local primary=false
+        for _,change in ipairs(candidate.changes) do
+            if type(change)~="table" or (change.slot~="Ring 1" and change.slot~="Ring 2")
+                or seen[change.slot] or native[change.slot]~=change.itemId
+                or not int(change.replacementId) or ids[change.replacementId] then return nil,"equipment_identity" end
+            seen[change.slot]=true;ids[change.replacementId]=true
+            expected[change.slot]=change.replacementId
+            if change.slot==candidate.slot and change.itemId==candidate.itemId
+                and change.replacementId==candidate.replacementId then primary=true end
+        end
+        if not primary or not sameMap(expected,actual,nil) then return nil,"equipment_identity" end
+    elseif actual[candidate.slot]~=candidate.replacementId or not sameMap(native,actual,candidate.slot) then return nil,"equipment_identity" end
     if not finite(metrics.dps) or metrics.dps<0 or not finite(metrics.ehp) or metrics.ehp<0
         or metrics.dps~=s.CombinedDPS or metrics.ehp~=s.TotalEHP then return nil,"metric" end
     local failed,unknown={},{}
@@ -390,6 +408,13 @@ function M.fixture()
     run=M.start(snapshot,target,base,"3_0",{["3_30"]=true});channel.submit=function() return nil,"busy" end
     M.advance(run,channel);check(run.state=="blocked" and #run.results==0)
     base.dps=99;check(not pcall(M.start,snapshot,target,base,"3_0",{["3_30"]=true}))
+    local pair={slot="Ring 2",itemId=8,replacementId=10,hash=m.hash,snapshot=rows[1].snapshot,
+        changes={{slot="Ring 1",itemId=7,replacementId=9},{slot="Ring 2",itemId=8,replacementId=10}}}
+    local original={["Ring 1"]=7,["Ring 2"]=8,Helmet=11}
+    m.dependencies.graph.items={{slot="Ring 1",itemId=9},{slot="Ring 2",itemId=10},{slot="Helmet",itemId=11}}
+    check(M.evaluate(target,base,pair,m,original).status=="no_measured_loss")
+    m.dependencies.graph.items[3].itemId=12;check(M.evaluate(target,base,pair,m,original)==nil)
+    m.dependencies.graph.items[3].itemId=11;pair.changes[1].itemId=6;check(M.evaluate(target,base,pair,m,original)==nil)
     return n,n
 end
 function M.replacementFixture()

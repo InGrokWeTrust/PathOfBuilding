@@ -305,12 +305,12 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 	local aok,ap,at=pcall(require("Modules.AIReferenceAcquisition").fixture)
 	self.referenceAcquisitionFixture={ok=aok and ap==32 and at==32}
 	local altok,altp,altt=pcall(require("Modules.AIReferenceAlternatives").fixture)
-	self.referenceAlternativesFixture={ok=altok and altp==28 and altt==28}
+	self.referenceAlternativesFixture={ok=altok and altp==30 and altt==30}
 	local modok,modp,modt=pcall(require("Modules.AIReferenceModifiers").fixture)
-	self.referenceModifierFixture={ok=modok and modp==41 and modt==41}
+	self.referenceModifierFixture={ok=modok and modp==52 and modt==52}
 	local cok3,cp3,ct3=pcall(require("Modules.AIReferenceCurrencyChannel").fixture)
 	self.referenceCurrencyFixture={ok=cok3 and cp3==18 and ct3==18}
-	self.referenceContributionFixture={ok=cok and cfp==23 and cft==23
+	self.referenceContributionFixture={ok=cok and cfp==26 and cft==26
 		and rok2 and rp2==14 and rt2==14 and iok2 and ip2==12 and it2==12}
 	self.controls.reference_contribution=workspaceButton({"TOPLEFT",self,"TOPLEFT"},
 		{620,149,190,26},"Equipment analysis",function() self:OpenReferenceContribution() end)
@@ -360,7 +360,9 @@ function AIOptimiserTabClass:AIOptimiserTab(build)
 		{1000,185,170,26},function()
 			local run=self.referenceContribution
 			if run and run.modifierPage and run.modifiers and run.modifiers.state=="complete"
-				and require("Modules.AIReferenceModifiers").summary(run.modifiers).pending==0 then return "Review unresolved" end
+				and require("Modules.AIReferenceModifiers").summary(run.modifiers).pending==0 then
+				return run.modifiers.compoundRows and "Review unresolved" or "Test dependencies"
+			end
 			return run and run.modifierPage and "Next modifiers" or "Test modifiers"
 		end,function() self:OpenReferenceModifiers() end)
 	self.controls.reference_modifiers.enabled=function()
@@ -1475,9 +1477,9 @@ function AIOptimiserTabClass:DrawReferenceAlternatives(x,y,width,run)
 		local r=alt.results[i]
 		local status=r and r.status or (i==alt.index and alt.state=="calculating" and "Calculating" or "Pending")
 		if r and r.dps then status=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",r.dpsPct,r.ehpPct,r.status) end
-		drawRow(x,yy,width,c.slot.." | "..c.catalogueName,status)
+		drawRow(x,yy,width,(c.changes and "Ring pair" or c.slot).." | "..c.catalogueName,status)
 		local e=c.mechanicalEvidence
-		local detail=c.catalogueBase..(e and (" | native stat overlap "..number(e.matched).."/"..number(e.required).." | unresolved "..number(e.unmeasured)) or (" | role keyword matches "..number(c.roleMatches))).." | price unknown"
+		local detail=c.catalogueBase..(c.changes and " | atomic pair" or "")..(e and (" | native overlap "..number(e.matched).."/"..number(e.required).." | critical missing "..number(e.criticalMissing or 0).." | compound "..number(e.compoundMatched or 0)) or (" | role keyword matches "..number(c.roleMatches))).." | price unknown"
 		if r and r.diagnostic then detail=detail.." | "..r.diagnostic end
 		DrawString(x+8,yy+15,"LEFT",12,"VAR","^8"..fitText(detail,width-12))
 	end
@@ -1497,6 +1499,10 @@ function AIOptimiserTabClass:OpenReferenceModifiers()
 	elseif prior and run.modifiers.state=="complete" and module.summary(run.modifiers).pending>0 then
 		local made=pcall(module.nativeNext,run.modifiers,snapshot,liveTargetVersion,treeVersions)
 		if not made then run.modifiers.state="blocked" end
+	elseif prior and run.modifiers.state=="complete" and not run.modifiers.compoundRows then
+		local made=pcall(module.nativeCompounds,run.modifiers,snapshot,liveTargetVersion,treeVersions)
+		if not made then run.modifiers.state="blocked"
+		elseif run.modifiers.state=="complete" then run.modifierRequirements=module.requirements(run.modifiers) end
 	elseif prior and run.modifiers.state=="complete" then
 		local rows=module.deferred(run.modifiers)
 		local page=math.max(1,math.floor((self.height-370)/28))
@@ -1509,10 +1515,10 @@ function AIOptimiserTabClass:DrawReferenceModifiers(x,y,width,run)
 	local mod=run.modifiers
 	if not mod then drawWrapped(x,y+166,width,"Modifier inventory unavailable; no experiment dispatched.");return end
 	local summary=require("Modules.AIReferenceModifiers").summary(mod)
-	drawRow(x,y+166,width,"Current batch",number(#mod.results).."/"..number(#mod.candidates).." | "..mod.state)
+	drawRow(x,y+166,width,mod.compoundActive and "Dependency experiments" or "Current batch",number(#mod.results).."/"..number(#mod.candidates).." | "..mod.state)
 	drawRow(x,y+186,width,"Inventory / measured / deferred",number(summary.total).." / "..number(summary.measured).." / "..number(summary.deferred))
 	drawRow(x,y+206,width,"Preserve or compensate / review / pending",number(summary.requirePreservation).." / "..number(summary.review).." / "..number(summary.pending))
-	drawRow(x,y+226,width,"Items with unavailable inventory",number(summary.unavailableItems).." | ordinary equipment only")
+	drawRow(x,y+226,width,"Unavailable items / verified zero DPS",number(summary.unavailableItems).." / "..number(summary.zeroDPS))
 	drawWrapped(x,y+246,width,"Each row is a native line, not necessarily an affix. Linked dependencies and unmeasured effects require further testing.")
 	if (mod.reviewOffset or 0)>0 then
 		local rows=require("Modules.AIReferenceModifiers").deferred(mod)
@@ -1521,8 +1527,22 @@ function AIOptimiserTabClass:DrawReferenceModifiers(x,y,width,run)
 			local yy=y+286+(i-mod.reviewOffset)*28
 			if yy>self.y+self.height-36 then break end
 			local row=rows[i]
-			drawRow(x,yy,width,row.slot.." | "..row.kind,row.state=="evaluated" and "unmeasured" or row.state)
+			local special=require("Modules.AIReferenceModifiers").structural(row.line)
+			drawRow(x,yy,width,row.slot.." | "..row.kind,special or (row.state=="evaluated" and "unmeasured" or row.state))
 			local detail=row.line..(row.result and row.result.diagnostic and (" | "..row.result.diagnostic) or "")
+			DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(detail,width-12))
+		end
+		return
+	end
+	if mod.compoundActive then
+		for i,row in ipairs(mod.compoundRows) do
+			local yy=y+286+(i-1)*28
+			if yy>self.y+self.height-36 then break end
+			local r=row.result
+			local status=row.requirement and row.requirement.classification or row.state
+			if r and r.dps then status=string.format("DPS %+.2f%% / EHP %+.2f%% | %s",r.dpsPct,r.ehpPct,status) end
+			drawRow(x,yy,width,row.line,status)
+			local detail=number(#row.members).." isolated member(s) | "..(r and r.diagnostic or "native joint scenario")
 			DrawString(x+8,yy+14,"LEFT",12,"VAR","^8"..fitText(detail,width-12))
 		end
 		return

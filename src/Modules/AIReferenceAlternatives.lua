@@ -134,64 +134,90 @@ function M.render(entry,original,bases,parseItem)
     end)
     return ok and result or nil
 end
-function M.select(snapshot,view,gameVersion,versions,catalogue,bases,parseItem,requirements)
-    local priority=require("Modules.AIReferenceEconomy").prioritise(view,nil,1)
+-- A bounded single-slot search; each hypothesis already passed exact XML
+-- reconstruction. The paired route composes these edits before dispatch.
+local function choose(snapshot,row,gameVersion,versions,catalogue,bases,parseItem,requirements,seen,excludeName)
     local contribution=require("Modules.AIReferenceContribution")
-    local out,seen,skipped={}, {},0
-    for _,group in ipairs(priority.groups) do
-        if #group.rows~=1 then skipped=skipped+1
-        elseif #out<8 then
-            local row=group.rows[1]
-            local slotReq=requirements and requirements.bySlot[row.slot]
-            if slotReq then assert(slotReq.itemId==row.itemId) end
-            local options={}
-            for _,entry in ipairs(M.rank(row,catalogue,bases)) do
-                local ok,candidate=pcall(contribution.replacement,snapshot,
-                    {slot=row.slot,itemId=row.itemId,functions={}},gameVersion,versions,
-                    function(original)
-                        local generated=M.render(entry,original,bases,parseItem)
-                        if not generated then return nil end
-                        return generated,entry.name
-                    end,"catalogue_candidate")
-                if ok and candidate and not seen[candidate.hash] then
-                    seen[candidate.hash]=true
-                    candidate.catalogueName=entry.name;candidate.catalogueBase=entry.base
-                    candidate.roleMatches=entry.matches;candidate.cost={status="unknown",marketConfirmed=0}
-                    if slotReq then
-                        local items=require("Modules.AIReferenceModifiers")
-                        local generated=assert(candidate.snapshot.raw)
-                        -- Parse the exact rendered candidate, not the catalogue keywords.
-                        -- The candidate is already round-trip checked by M.render.
-                        local xml,err=common.xml.ParseXML(generated)
-                        if not err and xml and xml[1] then
-                            for _,node in ipairs(xml[1]) do
-                                if type(node)=="table" and node.elem=="Items" then
-                                    for _,item in ipairs(node) do
-                                        if type(item)=="table" and item.elem=="Item" and tonumber(item.attrib.id)==candidate.replacementId then
-                                            local raw=rawItem(item)
-                                            if raw then
-                                                local parsedOK,parsed=pcall(parseItem,raw)
-                                                if parsedOK and parsed then candidate.mechanicalEvidence=items.catalogueEvidence(slotReq,parsed) end
-                                            end
-                                        end
+    local slotReq=requirements and requirements.bySlot[row.slot]
+    if slotReq then assert(slotReq.itemId==row.itemId) end
+    local options={}
+    for _,entry in ipairs(M.rank(row,catalogue,bases)) do
+        local ok,candidate=pcall(contribution.replacement,snapshot,
+            {slot=row.slot,itemId=row.itemId,functions={}},gameVersion,versions,
+            function(original)
+                local generated=M.render(entry,original,bases,parseItem)
+                if not generated then return nil end
+                return generated,entry.name
+            end,"catalogue_candidate")
+        if ok and candidate and not seen[candidate.hash] and entry.name~=excludeName then
+            seen[candidate.hash]=true
+            candidate.catalogueName=entry.name;candidate.catalogueBase=entry.base
+            candidate.roleMatches=entry.matches;candidate.cost={status="unknown",marketConfirmed=0}
+            if slotReq then
+                local items=require("Modules.AIReferenceModifiers")
+                local generated=assert(candidate.snapshot.raw)
+                -- Parse the exact rendered candidate, not the catalogue keywords.
+                -- The candidate is already round-trip checked by M.render.
+                local xml,err=common.xml.ParseXML(generated)
+                if not err and xml and xml[1] then
+                    for _,node in ipairs(xml[1]) do
+                        if type(node)=="table" and node.elem=="Items" then
+                            for _,item in ipairs(node) do
+                                if type(item)=="table" and item.elem=="Item" and tonumber(item.attrib.id)==candidate.replacementId then
+                                    local raw=rawItem(item)
+                                    if raw then
+                                        local parsedOK,parsed=pcall(parseItem,raw)
+                                        if parsedOK and parsed then candidate.mechanicalEvidence=items.catalogueEvidence(slotReq,parsed) end
                                     end
                                 end
                             end
                         end
                     end
-                    options[#options+1]=candidate
-                    if not slotReq then break end
                 end
             end
-            -- Stable tie break: retain prior catalogue order. A stat-name
-            -- overlap is a research priority, never equivalence certification.
-            local best
-            for _,c in ipairs(options) do
-                if not best or (c.mechanicalEvidence and (not best.mechanicalEvidence or
-                    c.mechanicalEvidence.matched>best.mechanicalEvidence.matched)) then best=c end
-            end
-            if best then out[#out+1]=best end
+            options[#options+1]=candidate
+            if not slotReq then break end
         end
+    end
+    -- Stable tie break: retain prior catalogue order. A stat-name
+    -- overlap is a research priority, never equivalence certification.
+    local best
+    for _,c in ipairs(options) do
+        local a,b=c.mechanicalEvidence,best and best.mechanicalEvidence
+        if not best or (a and (not b or a.criticalMissing<b.criticalMissing or
+            (a.criticalMissing==b.criticalMissing and (a.matched>b.matched or
+            (a.matched==b.matched and a.compoundMatched>b.compoundMatched))))) then best=c end
+    end
+    return best
+end
+function M.select(snapshot,view,gameVersion,versions,catalogue,bases,parseItem,requirements)
+    local priority=require("Modules.AIReferenceEconomy").prioritise(view,nil,1)
+    local out,seen,skipped={}, {},0
+    for _,group in ipairs(priority.groups) do
+        if #group.rows==1 then
+            if #out<8 then
+                local best=choose(snapshot,group.rows[1],gameVersion,versions,catalogue,bases,parseItem,requirements,seen)
+                if best then out[#out+1]=best end
+            end
+        elseif #out<9 and requirements and requirements.compoundComplete==true and #group.rows==2
+            and group.slots[1]=="Ring 1" and group.slots[2]=="Ring 2" then
+            -- The reflection pair is a single scenario. Never dispatch the
+            -- intermediate one-ring replacement or add its individual delta.
+            local first,second=group.rows[1],group.rows[2]
+            local a=choose(snapshot,first,gameVersion,versions,catalogue,bases,parseItem,requirements,{})
+            local b=a and choose(a.snapshot,second,gameVersion,versions,catalogue,bases,parseItem,requirements,{},a.catalogueName)
+            if a and b and a.replacementId~=b.replacementId and not seen[b.hash] then
+                b.changes={{slot=a.slot,itemId=a.itemId,replacementId=a.replacementId},
+                    {slot=b.slot,itemId=b.itemId,replacementId=b.replacementId}}
+                b.catalogueName=a.catalogueName.." + "..b.catalogueName
+                b.catalogueBase=a.catalogueBase.." + "..b.catalogueBase
+                b.roleMatches=a.roleMatches+b.roleMatches
+                -- Keep each slot's evidence independent, not aggregated into
+                -- a purported functional equivalence score.
+                b.pairedEvidence={a.mechanicalEvidence or false,b.mechanicalEvidence or false}
+                seen[b.hash]=true;out[#out+1]=b
+            else skipped=skipped+1 end
+        else skipped=skipped+1 end
     end
     return out,skipped
 end
@@ -303,6 +329,30 @@ function M.fixture()
     row.partners={["Ring 1"]=true};view.rows[2]=second;view.groups[1].key="Helmet + Ring 1";view.groups[1].slots[2]="Ring 1";view.groups[1].rows[2]=second
     rows,skipped=M.select(snap,view,"3_0",versions,catalogue,bases,parse)
     check(#rows==0 and skipped==1)
+    local pairedRaw=raw:gsub('name="Helmet" itemId="7"','name="Ring 2" itemId="7"')
+    local pairedSnap={raw=pairedRaw,path=snap.path}
+    local rr1={slot="Ring 1",itemId=8,functionalRank=1,partners={["Ring 2"]=true},requirements={},
+        status="unknown",descriptor={base="Ring",name="Ring Thing"}}
+    local rr2={slot="Ring 2",itemId=7,functionalRank=2,partners={["Ring 1"]=true},requirements={},
+        status="unknown",descriptor={base="Hat",name="Old Hat"}}
+    local pv={rows={rr1,rr2},groups={{key="Ring 1 + Ring 2",slots={"Ring 1","Ring 2"},rows={rr1,rr2},
+        mechanicDisposition="evidence_review_required",priced=0,complete=false}},marketConfirmed=0,recommendationEligible=0}
+    -- Synthetic parse has two sockets on every item; the Ring base allows none,
+    -- so no partially generated pair can enter the calculation queue.
+    local paired,missing=M.select(pairedSnap,pv,"3_0",versions,catalogue,bases,parse,{bySlot={},compoundComplete=true})
+    check(#paired==0 and missing==1)
+    -- Complete pair: both native-rendered definitions appended, old items retained.
+    local realPair=pairedRaw:gsub("Old Hat\nHat\nSockets: R%-G\nImplicits: 1\n%+10 to Strength","Other Ring\nRing\nImplicits: 0")
+    rr2.descriptor={base="Ring",name="Other Ring"}
+    local rings={ring={"Ring Thing\nRing\n+10 to Strength","Other Ring\nRing\n+20 to Strength","Third Ring\nRing\n+30 to Strength"}}
+    local function ringParser(s)
+        local name,base=header(s:gsub("^Rarity: UNIQUE\n",""))
+        local item={title=name,baseName=base,base=bases[base],rarity="UNIQUE",sockets={},abyssalSocketCount=0}
+        function item:BuildRaw() return "Rarity: UNIQUE\n"..name.."\n"..base.."\nImplicits: 0" end
+        return item
+    end
+    paired,missing=M.select({raw=realPair,path=snap.path},pv,"3_0",versions,rings,bases,ringParser,{bySlot={},compoundComplete=true})
+    check(#paired==1 and missing==0 and #paired[1].changes==2 and paired[1].changes[1].replacementId~=paired[1].changes[2].replacementId)
     local run={target={minimumDPS=100,minimumEHP=200},results={}}
     local function measured(d,e,state)
         return {dps=d,ehp=e,status=state,preservation=7,contextSame=true,skillSame=true,enemySame=true,skillCoverageChanged=false,failed={},unknown={}}
